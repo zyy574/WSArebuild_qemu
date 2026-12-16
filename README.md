@@ -1,4 +1,4 @@
-# WSArebuild — Android on Windows 运行环境（主线源码包）
+# WSArebuild by qemu— Android on Windows 运行环境
 
 本目录是 WSArebuild 当前主线的完整源代码副本，用于对外开源发布。主线是一条在 Windows 上运行 Android（API 36）的技术路线：
 
@@ -9,7 +9,7 @@
 - **Guest 代理**：`AmHelper`（`p0am.dex`，shell 身份常驻）与 `hostime.apk`（输入法 + 目录服务）
 
 > 本包只包含**源码与构建脚本**，不包含编译产物、系统镜像、模拟器官方二进制和工具链，详见“未包含的内容”。
-
+> 本项目仍在**早期开发阶段**，源码刚整理出来可能残缺，release尚未整理好。
 ---
 
 ## 一、目录结构
