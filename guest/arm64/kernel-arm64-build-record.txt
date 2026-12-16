@@ -1,0 +1,7 @@
+kernel/common: stock commit d0c43a640eab attempt, fallback b66429556fb8 (see build.log head)
+kernelrelease: 6.6.66-android15-8-gd0c43a640eab-ab13812146-4k
+KernelSU: v3.3.2 (32767), built-in CONFIG_KSU=y (arm64, no x86 dispatcher)
+config base: kernel-arm64.stock.config (IKCONFIG from stock arm64 kernel-ranchu)
+toolchain: Ubuntu clang version 21.1.8 (6ubuntu1) / aarch64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+artifact sha256: 3bcd0d6bd934dadf7883316bbb0038cebc4dae79d80b66de9ac85415b2158adb
+built: 2026-12-16T11:27:50+08:00

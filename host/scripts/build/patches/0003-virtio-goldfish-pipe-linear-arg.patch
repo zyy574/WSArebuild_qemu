@@ -1,0 +1,23 @@
+# T1 Phase 2 source patch (port file, not upstream)
+
+File: `hw/misc/virtio-goldfish-pipe.cpp` (untracked port file)
+
+Problem: clang-cl build fails with
+  `error: too few arguments to function call, expected 6, have 5`
+at the `create_color_buffer_with_handle(...)` call, because the pinned
+`render-utils/virtio_gpu_ops.h` (gs36) declares:
+
+    typedef void (*create_color_buffer_with_handle_t)(uint32_t width, uint32_t height,
+                                                      uint32_t format, uint32_t fwkFormat,
+                                                      uint32_t handle, bool linear);
+
+Fix: pass the 6th argument `false` (non-linear), matching the official
+emu-36-1 call site in
+`output/emufork/qemu/android-qemu2-glue/emulation/virtio-goldfish-pipe.cpp:1001-1002`.
+
+Diff:
+@@ createResource / rcCreateColorBufferWithHandle @@
+         mVirtioGpuOps->create_color_buffer_with_handle(
+-            args->width, args->height, glformat, fwkformat, args->handle);
++            args->width, args->height, glformat, fwkformat, args->handle,
++            false /* linear; matches official emu-36-1 call site */);

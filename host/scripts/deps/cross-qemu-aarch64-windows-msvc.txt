@@ -1,0 +1,30 @@
+[binaries]
+# --target must stay in the compiler array: meson derives the linker's
+# /MACHINE from the raw compiler triple, and c_args-only target yields
+# /MACHINE:x64. The rc.exe arg leak this causes is handled by guarding the
+# .rc targets out on aarch64 in QEMU's meson.build files.
+c = ['clang-cl', '--target=aarch64-pc-windows-msvc']
+cpp = ['clang-cl', '--target=aarch64-pc-windows-msvc']
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/tools/pkgconf/PFiles64/pkgconf-3.0.11/pkg-config.exe'
+windres = 'rc'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+root = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/sysroot-arm64'
+needs_exe_wrapper = true
+
+[built-in options]
+# NOTE (M3): aemu/abseil header priority + arm64 static backend libs are
+# wired in qemu root meson.build (aarch64 branch) via project arguments,
+# NOT here: cross built-in options are only read at first meson setup,
+# so --reconfigure of an M1-era builddir would miss them. c_args below
+# keep the shim (needed from the very first setup) and NOMINMAX.
+c_args = ['-IF:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/msvc-shim', '-DNOMINMAX']
+cpp_args = ['-IF:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/msvc-shim', '-DNOMINMAX']

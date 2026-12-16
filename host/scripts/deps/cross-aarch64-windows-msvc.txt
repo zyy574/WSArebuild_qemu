@@ -1,0 +1,18 @@
+[binaries]
+# Native arm64 cl.exe from vcvarsx86_arm64 (no --target flag: meson would leak
+# it into rc.exe invocations for .rc files).
+c = 'C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231/bin/Hostx86/arm64/cl.exe'
+cpp = 'C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231/bin/Hostx86/arm64/cl.exe'
+ar = 'C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231/bin/Hostx86/arm64/lib.exe'
+strip = 'llvm-strip'
+pkg-config = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/tools/pkgconf/PFiles64/pkgconf-3.0.11/pkg-config.exe'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+root = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/sysroot-arm64'
+needs_exe_wrapper = true

@@ -1,0 +1,26 @@
+kernel/common commit: b66429556fb8 (android15-6.6, SUBLEVEL=66)
+kernelrelease: 6.6.66-android15-8-gb66429556fb8-ab13070261
+KernelSU: v3.3.2 (32767), built-in CONFIG_KSU=y, X86_PATCH_SYSCALL_DISPATCHER=y
+config base: kernel-ranchu.stock.config (IKCONFIG extracted from stock kernel-ranchu)
+patches: drivers/kernelsu integration; Kbuild KSU_VERSION 16->32767; libbpf const cast; WERROR/KVM_WERROR off
+toolchain: Ubuntu clang version 21.1.8 (6ubuntu1) / Ubuntu LLD 21.1.8 / host gcc 15.2.0
+artifact: 90865d22aad6dd9e85d90934b023eb501ca71533d746ac0063832dc7f1488cc4
+built: 2026-12-15T14:46:07 (file mtime); record written 2026-12-15
+
+Branch images (scripts\make-ksu-branch-images.sh, our-toolchain modules):
+initrd.img sha256: 9c4515476df700d1152b62aeb9424abb1680e8deeaafe5f4ea530bf939571f463 (2192229 B)
+  - stock ramdisk repacked: our .ko swapped in lib/modules, fstab.ranchu patched
+    (logical vendor line dropped, PCI-direct vendor first_stage_mount added),
+    depmod regenerated, bootconfig trailer appended from output\p0\api36\initrd-36s3
+    (without it first-stage init dies: realpath failed /dev/block/by-name/super)
+vendor.img sha256: ff9a5da20cc16ebba1f1e56a83f28fdcd7c7247e7680271c4155792dd01ef76ce (103809024 B)
+  - 17 kept modules = stock-load intersection + rfkill.ko, plus libarc4.ko via
+    depmod dependency closure (cfg80211/mac80211 need rfkill_alloc / arc4_setkey);
+    llvm-strip -d, mode 0100644, u:object_r:vendor_file:s0 preserved
+
+Removed 2026-12-15 (diagnostic/bisect artifacts, not referenced by launch.ps1/run.ps1):
+kernel-ranchu-ksu.b2, kernel-ranchu-ksu.nomodver.bak,
+image\initrd-diag.img, image\initrd-diag6.img, image\initrd-rebuilt1.img,
+image\initrd-vmpatch.img, image\initrd.img.stockbak, image\initrd-s3orig.img,
+image\initrd-final.img (byte-identical duplicate of initrd.img),
+image\vendor-vmpatch.img, image\vendor-oursmodules.img.bak

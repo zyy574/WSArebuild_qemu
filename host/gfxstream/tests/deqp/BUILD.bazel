@@ -1,0 +1,94 @@
+load(
+    "//tests/deqp:descriptor_tests.bzl",
+    "DEQP_VK_DESCRIPTOR_TESTS_PATTERNS",
+    "DEQP_VK_DESCRIPTOR_TESTS_RANDOM_200",
+)
+load(
+    "//tests/deqp:image_tests.bzl",
+    "DEQP_VK_IMAGE_TESTS_PATTERNS",
+    "DEQP_VK_IMAGE_TESTS_RANDOM_200",
+)
+load(
+    "//tests/deqp:memory_tests.bzl",
+    "DEQP_VK_MEMORY_TESTS_PATTERNS",
+    "DEQP_VK_MEMORY_TESTS_RANDOM_200",
+)
+load(
+    "//tests/deqp:synchronization_tests.bzl",
+    "DEQP_VK_SYNCHRONIZATION_TESTS_PATTERNS",
+    "DEQP_VK_SYNCHRONIZATION_TESTS_RANDOM_200",
+)
+load("//tests/deqp/tooling:deqp.bzl", "gfxstream_deqp_vk_test")
+
+package(
+    default_applicable_licenses = ["//:gfxstream_license"],
+    default_visibility = ["//:gfxstream"],
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_smoke_tests",
+    deqp_cases = ["dEQP-VK.api.smoke.*"],
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_descriptor_related_tests",
+    size = "enormous",
+    deqp_cases = DEQP_VK_DESCRIPTOR_TESTS_PATTERNS,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_descriptor_related_random_200_tests",
+    size = "large",
+    deqp_cases = DEQP_VK_DESCRIPTOR_TESTS_RANDOM_200,
+    shard_count = 4,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_image_related_tests",
+    size = "enormous",
+    deqp_cases = DEQP_VK_IMAGE_TESTS_PATTERNS,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_image_related_random_200_tests",
+    size = "large",
+    deqp_cases = DEQP_VK_IMAGE_TESTS_RANDOM_200,
+    shard_count = 4,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_memory_related_tests",
+    size = "enormous",
+    deqp_cases = DEQP_VK_MEMORY_TESTS_PATTERNS,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_memory_related_random_200_tests",
+    size = "large",
+    deqp_cases = DEQP_VK_MEMORY_TESTS_RANDOM_200,
+    shard_count = 4,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_sync_related_tests",
+    size = "enormous",
+    deqp_cases = DEQP_VK_SYNCHRONIZATION_TESTS_PATTERNS,
+)
+
+gfxstream_deqp_vk_test(
+    name = "deqp_vk_sync_related_random_200_tests",
+    size = "large",
+    deqp_cases = DEQP_VK_SYNCHRONIZATION_TESTS_RANDOM_200,
+    shard_count = 4,
+)
+
+test_suite(
+    name = "deqp_vk_presubmit_tests",
+    tests = [
+        ":deqp_vk_descriptor_related_random_200_tests",
+        ":deqp_vk_image_related_random_200_tests",
+        ":deqp_vk_memory_related_random_200_tests",
+        ":deqp_vk_smoke_tests",
+        ":deqp_vk_sync_related_random_200_tests",
+    ],
+)

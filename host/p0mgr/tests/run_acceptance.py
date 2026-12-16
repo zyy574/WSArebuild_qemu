@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""TK-S4-A mock 验收（离线）：驱动 p0mgr.exe + p0mock.exe，断言工单第 2/3/4 条。
+
+覆盖：
+  1  单实例（双开只留一 GUI）
+  2  attach 编排（ENUM + HIDE 全池窗）
+  3  打开命令序：SET_APP → SHOW → am start；对账后 Live
+  4  屏分配（三池窗 0/2/3）
+  5  重复打开已 Live → 只 SHOW，不重发 am start
+  6  CLOSE_REQ → force-stop + HIDE + CLEAR_APP
+  7  根返回退出（对账 top 变化）→ 同 close 收尾
+  8  池满 → LRU victim、FREEZE_APP 成功才换入（§42）
+  9  CAPTURE 返回 ERR → 降级冻帧继续换入（§35，旧"中止"会让池满死循环）
+ 10  冷启编排：GUI 本体闲置不拉实例；--launch 起 APP 才 spawn 启动脚本 + boot_completed 轮询（0,0,1）
+ 11  快捷方式：.lnk 目标/参数/图标 + 双击（ShellExecute）触发转发
+ 12  零依赖自查：静态 CRT、无第三方 DLL 依赖；arm64 产物存在且为 ARM64
+用法： python tests/run_acceptance.py [--keep]
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import threading
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, 'bin', 'x64')
+EXE = os.path.join(BIN, 'p0mgr.exe')
+MOCK = os.path.join(BIN, 'p0mock.exe')
+ARM64_EXE = os.path.join(ROOT, 'bin', 'arm64', 'p0mgr.exe')
+LOG = os.path.join(BIN, 'logs', 'p0mgr.log')
+TRACE = os.path.join(BIN, 'mock-trace.jsonl')
+MARKER = os.path.join(BIN, 'mock-launch-invoked.txt')
+LAUNCH_SCRIPT = os.path.join(ROOT, 'tests', 'mock-launch.ps1')
+
+CTL_PIPE = r'\\.\pipe\p0ctl_mock'   # 避开运行中 QEMU 的真实 p0ctl（TK-C 已实现）
+CTRL_PORT = 17104
+SELF_PIPE = r'\\.\pipe\p0mgr'
+AGENT_PORT = 17103
+SERIAL_PORT = 7102
+
+FAILS = []
+STEPS = []
+
+
+LOGFILE = None
+T0 = time.time()
+
+
+def log(msg):
+    print('%7.2fs %s' % (time.time() - T0, msg), flush=True)
+    if LOGFILE:
+        LOGFILE.write(msg + '\n')
+        LOGFILE.flush()
+
+
+def check(cond, msg, detail=''):
+    if cond:
+        STEPS.append((True, msg))
+        print('%7.2fs   PASS %s' % (time.time() - T0, msg), flush=True)
+    else:
+        STEPS.append((False, msg))
+        FAILS.append(msg + ((' | ' + str(detail)) if detail else ''))
+        print('%7.2fs   FAIL %s %s' % (time.time() - T0, msg, detail), flush=True)
+
+
+# ---------- 管道 / trace / log ----------
+def pipe_call(pipe, obj, timeout=10.0):
+    fd = os.open(pipe, os.O_RDWR | os.O_BINARY)
+    try:
+        data = obj.encode('utf-8')
+        os.write(fd, struct.pack('<I', len(data)) + data)
+        deadline = time.time() + timeout
+        buf = b''
+        while len(buf) < 4:
+            if time.time() > deadline:
+                raise TimeoutError('pipe header timeout')
+            buf += os.read(fd, 4 - len(buf))
+        n = struct.unpack('<I', buf)[0]
+        body = b''
+        while len(body) < n:
+            if time.time() > deadline:
+                raise TimeoutError('pipe body timeout')
+            body += os.read(fd, n - len(body))
+        return json.loads(body.decode('utf-8'))
+    finally:
+        os.close(fd)
+
+
+_ctrl_sock = None
+
+
+def _ctrl_conn():
+    global _ctrl_sock
+    if _ctrl_sock is None:
+        s = socket.create_connection(('127.0.0.1', CTRL_PORT), timeout=5)
+        _ctrl_sock = s
+    return _ctrl_sock
+
+
+def mockctl(op, **kw):
+    """控制通道（mock 专用，TCP 17104，行分隔 JSON；不属于冻结协议）。"""
+    global _ctrl_sock
+    payload = {'op': op}
+    payload.update(kw)
+    line = (json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8')
+    for attempt in range(2):
+        try:
+            s = _ctrl_conn()
+            s.sendall(line)
+            buf = b''
+            while not buf.endswith(b'\n'):
+                chunk = s.recv(65536)
+                if not chunk:
+                    raise EOFError('ctrl closed')
+                buf += chunk
+            return json.loads(buf.decode('utf-8').strip())
+        except Exception:
+            try:
+                _ctrl_sock.close()
+            except Exception:
+                pass
+            _ctrl_sock = None
+            if attempt == 1:
+                raise
+
+
+def read_trace():
+    out = []
+    if not os.path.exists(TRACE):
+        return out
+    with open(TRACE, 'r', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            line = line[line.find('{'):]  # 去掉 "TRACE " 前缀（若有）
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+    return out
+
+
+def trace_mark():
+    t = read_trace()
+    return (t[-1]['seq'] if t else 0)
+
+
+def trace_since(mark):
+    return [e for e in read_trace() if e['seq'] > mark]
+
+
+def read_log():
+    if not os.path.exists(LOG):
+        return []
+    with open(LOG, 'r', encoding='utf-8', errors='replace') as f:
+        return f.read().splitlines()
+
+
+def log_has(pat, since=0):
+    lines = read_log()
+    rx = re.compile(pat)
+    for l in lines[since:]:
+        if rx.search(l):
+            return True
+    return False
+
+
+def log_count(pat):
+    rx = re.compile(pat)
+    return sum(1 for l in read_log() if rx.search(l))
+
+
+def wait_for(pred, timeout=15.0, desc='', interval=0.2):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if pred():
+                return True
+        except Exception as e:  # noqa
+            log('    (wait error: %r)' % (e,))
+        time.sleep(interval)
+    log('    (timeout waiting for %s after %.1fs)' % (desc, timeout))
+    return False
+
+
+def wait_trace(mark, pred, timeout=15.0, desc=''):
+    return wait_for(lambda: any(pred(e) for e in trace_since(mark)), timeout, desc)
+
+
+# ---------- 进程 ----------
+def base_env(cold=False):
+    e = dict(os.environ)
+    e.update({
+        'P0MGR_TEST': '1',
+        'P0MGR_AGENT_HOST': '127.0.0.1',
+        'P0MGR_AGENT_PORT': str(AGENT_PORT),
+        'P0MGR_SERIAL_PORT': str(SERIAL_PORT),
+        'P0MGR_CTL_PIPE': CTL_PIPE,
+        'P0MGR_LAUNCH_SCRIPT': LAUNCH_SCRIPT,
+        'P0MGR_DISABLE_AMHELPER': '1',  # §44: mock has no guest helper; serial paths under test
+    })
+    if cold:
+        e['P0MGR_FORCE_COLD'] = '1'
+        e.pop('P0MGR_FORCE_ATTACH', None)
+    else:
+        e['P0MGR_FORCE_ATTACH'] = '1'
+        e.pop('P0MGR_FORCE_COLD', None)
+    return e
+
+
+def count_p0mgr():
+    try:
+        out = subprocess.check_output(['tasklist', '/FI', 'IMAGENAME eq p0mgr.exe', '/FO', 'CSV', '/NH'],
+                                      text=True, errors='replace')
+    except Exception:
+        return -1
+    return sum(1 for l in out.splitlines() if 'p0mgr.exe' in l)
+
+
+def run_cli(args, env, timeout=40):
+    p = subprocess.run([EXE] + args, env=env, timeout=timeout, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
+    return p.returncode, (p.stdout or '') + (p.stderr or '')
+
+
+def cleanup():
+    # 先杀残留（否则单实例 Mutex/管道被占，整轮假失败）
+    for _ in range(3):
+        subprocess.run(['taskkill', '/F', '/IM', 'p0mgr.exe'], capture_output=True)
+        subprocess.run(['taskkill', '/F', '/IM', 'p0mock.exe'], capture_output=True)
+        time.sleep(0.3)
+    # 确认 p0ctl 管道名未被别的进程占用（多进程可同名建实例，残留 mock 会抢答）
+    for _ in range(20):
+        try:
+            fd = os.open(CTL_PIPE, os.O_RDWR | os.O_BINARY)
+            os.close(fd)
+            subprocess.run(['taskkill', '/F', '/IM', 'p0mock.exe'], capture_output=True)
+            time.sleep(0.3)
+        except OSError:
+            break
+    for d in ('logs', 'data', 'snaps', os.path.join('data','icons')):
+        os.makedirs(os.path.join(BIN, d), exist_ok=True)
+    # 用截断而非删目录（沙箱对目录删除有安全策略）
+    open(LOG, 'w', encoding='utf-8').close()
+    for f in (TRACE, MARKER):
+        try:
+            if os.path.exists(f):
+                os.remove(f)
+        except Exception:
+            pass
+    for d in (os.path.join(BIN, 'data'), os.path.join(BIN, 'snaps')):
+        if os.path.isdir(d):
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+
+def main():
+    global LOGFILE
+    LOGFILE = open(os.path.join(ROOT, 'tests', 'acceptance-run.log'), 'w', encoding='utf-8')
+    keep = '--keep' in sys.argv
+    for f in (EXE, MOCK):
+        if not os.path.exists(f):
+            print('缺少产物：%s（先跑 build.ps1）' % f)
+            return 2
+    cleanup()
+
+    log('== 启动 mock 假服务端')
+    mock_out = open(os.path.join(BIN, 'mock-stdout.txt'), 'w', encoding='utf-8', errors='replace')
+    mock = subprocess.Popen([MOCK, '--agent-port', str(AGENT_PORT), '--serial-port', str(SERIAL_PORT),
+                             '--ctl-pipe', CTL_PIPE, '--ctrl-port', str(CTRL_PORT), '--trace', TRACE],
+                            stdout=mock_out, stderr=subprocess.STDOUT)
+    ok = wait_for(lambda: os.path.exists(TRACE) and mockctl('ping')['ok'], 10, 'MOCK_READY')
+    if not ok:
+        print('mock 未能就绪')
+        mock.kill()
+        return 2
+    check(True, 'mock 假服务端就绪（agent %d / serial %d / p0ctl / ctrl）' % (AGENT_PORT, SERIAL_PORT))
+
+    gui = None
+    _gui_state = {'proc': None, 'reported': False}
+
+    def gui_watch():
+        while True:
+            p = _gui_state['proc']
+            if p is not None and not _gui_state['reported']:
+                rc = p.poll()
+                if rc is not None:
+                    _gui_state['reported'] = True
+                    log('    !! GUI 进程退出 rc=%s (t=%.1f)' % (rc, time.time() - _t0))
+                    break
+            time.sleep(0.2)
+
+    _t0 = time.time()
+    threading.Thread(target=gui_watch, daemon=True).start()
+
+    try:
+        # ---------- 1. 单实例 + attach ----------
+        log('== 1. 单实例 + attach 编排')
+        gui = subprocess.Popen([EXE], env=base_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _gui_state['proc'] = gui
+        log('    GUI pid=%d' % gui.pid)
+        ok = wait_for(lambda: log_has(r'GUI_READY'), 60, 'GUI_READY')
+        check(ok, 'GUI 启动并完成 attach（GUI_READY）')
+        hide_cnt = sum(1 for e in read_trace() if e['cmd'] == 'HIDE')
+        enum_cnt = sum(1 for e in read_trace() if e['cmd'] == 'ENUM')
+        check(enum_cnt >= 1, 'attach 发出 ENUM', enum_cnt)
+        check(hide_cnt == 4, 'attach HIDE 全池窗（4 个，含被屏蔽主屏）', hide_cnt)
+        ms = [e for e in read_trace() if e['cmd'] == 'SET_MAIN_SHIELD']
+        check(ms and ms[-1]['args'].get('on') == 1, 'attach 下发 SET_MAIN_SHIELD on=1', ms[-1:])
+        check(mockctl('state').get('mainShield') is True, 'mock 主屏屏蔽已开启')
+        apps_in_catalog = log_has(r'CATALOG saved apps=5')
+        check(apps_in_catalog, 'Agent LIST 拉取 5 个假应用并落 catalog')
+        check(os.path.exists(os.path.join(BIN, 'data', 'icons', 'com.demo.alpha.ico')), '目录图标已生成 .ico')
+
+        rc2, out2 = run_cli([], base_env())
+        time.sleep(1.0)
+        n = count_p0mgr()
+        check(n == 1, '双开只留一个 GUI 实例', 'p0mgr 进程数=%d rc=%d' % (n, n))
+        check(gui.poll() is None, '驻留实例未退出')
+
+        # ---------- 2. 打开命令序 ----------
+        log('== 2. 打开 alpha：SET_APP（绑定即显示）→ am start')
+        mark = trace_mark()
+        rc, out = run_cli(['--launch', 'com.demo.alpha'], base_env())
+        check(rc == 0, '--launch 转发进程退出码 0', rc)
+        ok = wait_trace(mark, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.alpha', 20,
+                        'am start alpha')
+        check(ok, 'am start com.demo.alpha 已下发')
+        wait_trace(mark, lambda e: e['cmd'] == 'REVEAL_APP' and e['args'].get('pkg') == 'com.demo.alpha', 20,
+                   'reveal alpha')
+        ev = trace_since(mark)
+        seq = {}
+        for e in ev:
+            if e['cmd'] == 'SET_APP' and e['args'].get('dispGuest') is not None:
+                seq.setdefault('SET_APP', e['seq'])
+            if e['cmd'] == 'SHOW':
+                seq.setdefault('SHOW', e['seq'])
+            if e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.alpha':
+                seq.setdefault('AM_START', e['seq'])
+        dA = None
+        for e in ev:
+            if e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.alpha':
+                dA = e['args'].get('disp')
+        check('SET_APP' in seq and 'AM_START' in seq and
+              seq['SET_APP'] < seq['AM_START'],
+              '命令序 SET_APP（绑定即显示）< am start', seq)
+        gate_seq = [e['seq'] for e in ev if e['cmd'] == 'INPUT_GATE' and e['args'].get('on') == 1]
+        rev_seq = [e['seq'] for e in ev if e['cmd'] == 'REVEAL_APP' and e['args'].get('pkg') == 'com.demo.alpha']
+        check(gate_seq and 'AM_START' in seq and gate_seq[0] < seq['AM_START'],
+              '§36 am start 前先 INPUT_GATE 持门（点击不漏进上一个 app）', gate_seq)
+        check(rev_seq and 'AM_START' in seq and rev_seq[0] > seq['AM_START'],
+              '§36 WaitTop 确认后 REVEAL_APP 才揭示 GL', rev_seq)
+        check(dA in (2, 3, 4), '目标屏为池屏之一（guest 2/3/4，主屏 0 被屏蔽）', dA)
+        if dA is None:
+            check(False, 'alpha 未拿到目标屏（后续断言无意义）')
+        else:
+            check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.alpha state=Live disp=%d' % dA), 10),
+                  'alpha 对账确认后置 Live（disp=%s）' % dA)
+
+        # ---------- 3. 第二/第三个应用 ----------
+        log('== 3. 屏分配：beta/gamma 各占一屏')
+        disp = {}
+        for pkg in ('com.demo.beta', 'com.demo.gamma'):
+            m = trace_mark()
+            rc, _ = run_cli(['--launch', pkg], base_env())
+            ok = wait_trace(m, lambda e, p=pkg: e['cmd'] == 'AM_START' and e['args'].get('pkg') == p, 20, pkg)
+            check(ok and rc == 0, '打开 %s（rc=%d）' % (pkg, rc))
+            for e in trace_since(m):
+                if e['cmd'] == 'AM_START' and e['args'].get('pkg') == pkg:
+                    disp[pkg] = e['args'].get('disp')
+        disp['com.demo.alpha'] = dA
+        check(len(set(disp.values())) == 3 and set(disp.values()) <= {2, 3, 4},
+              '三应用占用三块不同副屏（2/3/4）', disp)
+
+        # ---------- 4. 重复打开已 Live ----------
+        log('== 4. 重复打开 Live 应用：只 SHOW')
+        m = trace_mark()
+        rc, _ = run_cli(['--launch', 'com.demo.alpha'], base_env())
+        time.sleep(2.5)
+        ev = trace_since(m)
+        has_show = any(e['cmd'] == 'SHOW' and e['args'].get('pkg') == 'com.demo.alpha' for e in ev)
+        has_start = any(e['cmd'] == 'AM_START' for e in ev)
+        check(rc == 0 and has_show, '重复打开只发 SHOW（按包）')
+        check(not has_start, '重复打开不重发 am start')
+        check(log_has(r'ACT show-only pkg=com\.demo\.alpha'), '日志记录 show-only 分支')
+
+        # ---------- 5. CLOSE_REQ ----------
+        log('== 5. CLOSE_REQ → force-stop + HIDE + CLEAR_APP')
+        dB = disp['com.demo.beta']
+        m = trace_mark()
+        r = mockctl('emit', event='CLOSE_REQ', disp=dB)
+        check(r.get('ok'), 'CLOSE_REQ 事件已投递', r)
+        ok = wait_for(lambda: log_has(r'EVENT CLOSE_REQ disp=%d pkg=com\.demo\.beta' % dB), 10)
+        check(ok, '管理器收到 CLOSE_REQ（disp=%d）' % dB)
+        wait_for(lambda: any(e['cmd'] == 'AM_FORCE_STOP' and e['args'].get('pkg') == 'com.demo.beta'
+                             for e in trace_since(m)), 10, 'force-stop beta')
+        wait_for(lambda: any(e['cmd'] == 'CLEAR_APP' and e['args'].get('dispGuest') == dB
+                             for e in trace_since(m)), 10, 'clear_app beta')
+        ev = trace_since(m)
+        order = [e['cmd'] for e in ev if e['cmd'] in ('AM_FORCE_STOP', 'HIDE', 'CLEAR_APP')]
+        check(order[:2] == ['AM_FORCE_STOP', 'CLEAR_APP'] and 'HIDE' not in order[:2],
+              'close 时序 force-stop → CLEAR_APP（按包关框，无 HIDE）', order[:2])
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.beta state=NotRunning'), 8), 'beta 状态回 NotRunning')
+
+        # ---------- 6. 根返回退出（对账） ----------
+        log('== 6. 根返回退出：对账发现 top 变化 → close 收尾')
+        dG = disp['com.demo.gamma']
+        m = trace_mark()
+        mockctl('settop', disp=dG, pkg='com.android.launcher3')
+        ok = wait_for(lambda: log_has(r'RECON exit pkg=com\.demo\.gamma'), 12, 'reconcile exit')
+        check(ok, '对账检出 gamma 已不在该屏 top（根返回退出）')
+        wait_for(lambda: any(e['cmd'] == 'AM_FORCE_STOP' and e['args'].get('pkg') == 'com.demo.gamma'
+                             for e in trace_since(m)), 10, 'force-stop gamma')
+        check(any(e['cmd'] == 'AM_FORCE_STOP' and e['args'].get('pkg') == 'com.demo.gamma' for e in trace_since(m)),
+              '退出后执行 force-stop')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.gamma state=NotRunning'), 8), 'gamma 状态回 NotRunning')
+
+        # ---------- 7. 池满 LRU + FREEZE_APP（§42 进程内冻帧）----------
+        log('== 7. 池满：LRU victim + FREEZE_APP 换入')
+        for pkg in ('com.demo.beta', 'com.demo.gamma'):
+            m = trace_mark()
+            run_cli(['--launch', pkg], base_env())
+            wait_trace(m, lambda e, p=pkg: e['cmd'] == 'AM_START' and e['args'].get('pkg') == p, 20, pkg)
+        live = [p for p in ('com.demo.alpha', 'com.demo.beta', 'com.demo.gamma')
+                if log_has(r'STATE pkg=%s state=Live' % re.escape(p))]
+        check(len(live) == 3, '三屏回满（alpha/beta/gamma Live）', live)
+        m = trace_mark()
+        rc, _ = run_cli(['--launch', 'com.demo.delta'], base_env())
+        ok = wait_trace(m, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.delta', 25,
+                        'am start delta')
+        check(ok, '池满时第 4 个应用仍成功换入（delta）')
+        check(log_has(r'ACT swap-out victim=com\.demo\.alpha'), 'victim 选 LRU 活屏（alpha）')
+        ev = trace_since(m)
+        # §42: fast path freezes in-process (FREEZE_APP); CAPTURE/SNAPSHOT_APP
+        # file path is only the fallback when FREEZE_APP fails.
+        caps = [e for e in ev if e['cmd'] == 'FREEZE_APP']
+        check(len(caps) == 1 and caps[0]['result'] == 'ok', 'FREEZE_APP 成功（victim 进程内冻帧）', caps)
+        cap_seq = caps[0]['seq'] if caps else 10 ** 9
+        setapp = [e['seq'] for e in ev if e['cmd'] == 'SET_APP']
+        check(setapp and cap_seq < min(setapp), 'FREEZE_APP 先于换入的 SET_APP', (cap_seq, setapp[:2]))
+        dBmp = os.path.join(BIN, 'snaps', 'com.demo.alpha.bmp')
+        check(not os.path.exists(dBmp), '§42 不再经 BMP 文件落盘', dBmp)
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.alpha state=Snapshot'), 8), 'alpha 转 Snapshot')
+        check(wait_trace(m, lambda e: e['cmd'] == 'FREEZE_APP' and e['args'].get('pkg') == 'com.demo.alpha', 10,
+                         'freeze_app alpha'), '冻帧指令 FREEZE_APP 已下发（app 在自己框架内冻住）')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.delta state=Live'), 8), 'delta 置 Live')
+
+        # ---------- 8. CAPTURE ERR 降级换入（§35 新策略）----------
+        # 旧策略"中止换入"会让池满时同一 LRU victim 被反复选中、每次
+        # 同样失败，启动队列在死循环里空转（管理器看起来卡死）。新策略：
+        # 抓帧失败 → 降级冻帧（占位图）继续换入，屏幕照样腾出来。
+        log('== 8. CAPTURE 返回 ERR → 降级冻帧继续换入')
+        mockctl('failcapture', on=True)
+        m = trace_mark()
+        rc, _ = run_cli(['--launch', 'com.demo.epsilon'], base_env())
+        ok = wait_for(lambda: log_has(r'SWAP_DEGRADED'), 15, 'SWAP_DEGRADED')
+        check(ok, 'CAPTURE 失败时记 SWAP_DEGRADED（不再中止）')
+        ok = wait_trace(m, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.epsilon', 20,
+                        'am start epsilon')
+        check(ok, '降级后继续换入（am start 已下发）')
+        ev = trace_since(m)
+        check(any(e['cmd'] == 'CAPTURE' and e['result'] == 'err' for e in ev), 'CAPTURE 返回 ERR 被正确处理')
+        check(any(e['cmd'] == 'SNAPSHOT_APP' and e['result'] == 'ok' for e in ev),
+              '降级冻帧 SNAPSHOT_APP 已下发并成功')
+        mockctl('failcapture', on=False)
+
+        # ---------- 8b. 冻结遮罩模式（task 1）----------
+        log('== 8b. 冻结遮罩模式（P0MGR_FREEZE_MASK=1）：MASK_APP 冻帧、无抓帧、解冻正常')
+        gui.terminate()
+        gui.wait(timeout=10)
+        wait_for(lambda: count_p0mgr() == 0, 10, 'p0mgr 全退出')
+        for d in (0, 2, 3, 4):
+            mockctl('cleartop', disp=d)
+        ready_before = log_count(r'GUI_READY')
+        m = trace_mark()
+        env_mask = base_env()
+        env_mask['P0MGR_FREEZE_MASK'] = '1'
+        gui = subprocess.Popen([EXE], env=env_mask, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _gui_state['proc'] = gui
+        _gui_state['reported'] = False
+        ok = wait_for(lambda: log_count(r'GUI_READY') > ready_before, 60, 'GUI_READY(mask)')
+        check(ok, '遮罩模式 GUI 重新 attach（GUI_READY）')
+        ev = trace_since(m)
+        check(any(e['cmd'] == 'SET_FREEZE_MASK' and e['args'].get('on') == 1 for e in ev),
+              'attach 下发 SET_FREEZE_MASK on=1', [e['cmd'] for e in ev])
+        st = mockctl('state')
+        check(st.get('freezeMask') is True, 'mock 收到遮罩模式开（freezeMask=true）', st.get('freezeMask'))
+        check(log_has(r'SETTINGS freezeMask=1'), '管理器记录 freezeMask=1')
+        md = {}
+        for pkg in ('com.demo.alpha', 'com.demo.beta', 'com.demo.gamma'):
+            mm = trace_mark()
+            rc, _ = run_cli(['--launch', pkg], env_mask)
+            ok = wait_trace(mm, lambda e, p=pkg: e['cmd'] == 'AM_START' and e['args'].get('pkg') == p, 20, pkg)
+            check(ok and rc == 0, '遮罩模式打开 %s' % pkg)
+            for e in trace_since(mm):
+                if e['cmd'] == 'AM_START' and e['args'].get('pkg') == pkg:
+                    md[pkg] = e['args'].get('disp')
+        check(len(set(md.values())) == 3, '遮罩模式三应用占三块不同池屏', md)
+        mm = trace_mark()
+        lm = len(read_log())
+        rc, _ = run_cli(['--launch', 'com.demo.delta'], env_mask)
+        ok = wait_trace(mm, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.delta', 25,
+                        'am start delta (mask)')
+        check(ok and rc == 0, '遮罩模式池满换入 delta')
+        check(wait_for(lambda: log_has(r'SWAP_FREEZE_MASK victim=', since=lm), 8, 'SWAP_FREEZE_MASK'),
+              '遮罩模式走 SWAP_FREEZE_MASK（固定遮罩冻帧）')
+        ev = trace_since(mm)
+        masks = [e for e in ev if e['cmd'] == 'MASK_APP']
+        check(len(masks) == 1 and masks[0]['result'] == 'ok', 'MASK_APP 下发成功（victim 遮罩冻帧）', masks)
+        check(not any(e['cmd'] in ('FREEZE_APP', 'CAPTURE', 'SNAPSHOT_APP') for e in ev),
+              '遮罩模式不调用 CAPTURE/FREEZE_APP/SNAPSHOT_APP', [e['cmd'] for e in ev])
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.alpha state=Snapshot', since=lm), 8),
+              'alpha 转 Snapshot（遮罩）')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.delta state=Live', since=lm), 8), 'delta 置 Live')
+        # 解冻：alpha 回原屏需换出 delta（同样走 MASK_APP）
+        mm = trace_mark()
+        lm = len(read_log())
+        rc, _ = run_cli(['--launch', 'com.demo.alpha'], env_mask)
+        ok = wait_trace(mm, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.alpha', 25,
+                        'thaw alpha (mask)')
+        check(ok and rc == 0, '遮罩模式解冻 alpha 成功（重新 am start）')
+        ev = trace_since(mm)
+        check(any(e['cmd'] == 'MASK_APP' and e['result'] == 'ok' for e in ev),
+              '解冻换出占用者（LRU victim）仍走 MASK_APP')
+        check(not any(e['cmd'] in ('FREEZE_APP', 'CAPTURE', 'SNAPSHOT_APP') for e in ev),
+              '解冻链路不调用抓帧命令', [e['cmd'] for e in ev])
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.alpha state=Live', since=lm), 10),
+              '解冻后 alpha 置 Live')
+
+        # 全程不得向屏蔽主屏 0 下发 SET_APP
+        bad0 = [e for e in read_trace() if e['cmd'] == 'SET_APP' and e['args'].get('dispGuest') == 0]
+        check(not bad0, '全程无 SET_APP dispGuest=0（主屏屏蔽）', bad0[:2])
+
+        # ---------- 9. 冷启编排（新语义：GUI 本体不拉实例，起 APP 才拉） ----------
+        log('== 9. GUI 冷启闲置不拉实例；--launch 起 APP 自动冷启 + boot_completed 轮询')
+        gui.terminate()
+        gui.wait(timeout=10)
+        wait_for(lambda: count_p0mgr() == 0, 10, 'p0mgr 全退出')
+        if os.path.exists(MARKER):
+            os.remove(MARKER)
+        mockctl('bootseq', seq='0,0,1')
+        env_plain = base_env()
+        env_plain.pop('P0MGR_FORCE_ATTACH', None)
+        env_plain.pop('P0MGR_FORCE_COLD', None)
+        gui = subprocess.Popen([EXE], env=env_plain, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _gui_state['proc'] = gui
+        _gui_state['reported'] = False
+        check(wait_for(lambda: log_has(r'STARTUP idle'), 15, 'STARTUP idle'),
+              'GUI 冷启进入闲置（不拉实例）')
+        time.sleep(3)
+        check(not os.path.exists(MARKER), 'GUI 闲置期间未 spawn 冷启脚本')
+        m = trace_mark()
+        rc, out = run_cli(['--launch', 'com.demo.epsilon'], env_plain, timeout=120)
+        check(rc == 0, '冷启 --launch 退出码 0', rc)
+        check(wait_for(lambda: os.path.exists(MARKER), 15), '起 APP 已 spawn 冷启脚本（launch-36-s3f.ps1 替身）')
+        check(wait_trace(m, lambda e: e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.epsilon', 40,
+                         'am start epsilon'), 'boot 完成后启动目标 app')
+        getprops = [e for e in trace_since(m) if e['cmd'] == 'GETPROP']
+        check(len(getprops) >= 2, 'boot_completed 轮询（≥2 次，0 后转 1）', len(getprops))
+        check(any(e['args'].get('value') == 0 for e in getprops), '观察到 boot_completed=0 的轮询')
+        check(wait_for(lambda: count_p0mgr() == 1, 10), '冷启后驻留实例存在（单进程）')
+
+        # ---------- 10. 快捷方式 ----------
+        log('== 10. 快捷方式：目标/参数/图标 + 双击转发')
+        rc, out = run_cli(['--mk-link', 'desktop', 'com.demo.alpha'], base_env())
+        check(rc == 0, '--mk-link 生成桌面快捷方式（rc=0）', out.strip()[:200])
+        desktop = os.path.join(os.environ['USERPROFILE'], 'Desktop')
+        lnks = [os.path.join(desktop, f) for f in os.listdir(desktop) if f.endswith('.lnk')]
+        lnk = None
+        for p in sorted(lnks, key=lambda p: os.path.getmtime(p), reverse=True):
+            if 'Alpha' in os.path.basename(p) or 'com.demo.alpha' in os.path.basename(p):
+                lnk = p
+                break
+        check(lnk is not None, '桌面找到 Alpha 快捷方式', lnks[:5])
+        if lnk:
+            ps = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                 "$s=New-Object -ComObject WScript.Shell; $l=$s.CreateShortcut('%s');"
+                                 "Write-Output $l.TargetPath; Write-Output $l.Arguments;"
+                                 "Write-Output $l.IconLocation; Write-Output $l.WorkingDirectory" % lnk],
+                                capture_output=True, text=True, encoding='utf-8', errors='replace')
+            vals = [v.strip() for v in (ps.stdout or '').splitlines() if v.strip()]
+            check(len(vals) >= 4, '读取 .lnk 属性成功', vals)
+            if len(vals) >= 4:
+                check(os.path.normcase(vals[0]) == os.path.normcase(EXE), '.lnk 目标 = p0mgr.exe', vals[0])
+                check(vals[1] == '--launch com.demo.alpha', '.lnk 参数 = --launch <pkg>', vals[1])
+                check(vals[2].lower().split(',')[0].endswith('com.demo.alpha.ico'), '.lnk 图标 = data\\icons\\<pkg>.ico', vals[2])
+                check(os.path.normcase(vals[3]) == os.path.normcase(BIN), '.lnk 工作目录 = exe 目录', vals[3])
+            ico = os.path.join(BIN, 'data', 'icons', 'com.demo.alpha.ico')
+            with open(ico, 'rb') as f:
+                blob = f.read()
+            check(blob[:4] == b'\x00\x00\x01\x00', 'ICO 头合法（type=1,count=1）', blob[:6])
+            check(b'\x89PNG\r\n\x1a\n' in blob, 'ICO 内含 PNG 条目（Vista+）')
+            # 双击等价：ShellExecute .lnk
+            m = trace_mark()
+            subprocess.run(['powershell', '-NoProfile', '-Command', "Start-Process -FilePath '%s'" % lnk],
+                           capture_output=True, text=True)
+            ok = wait_for(lambda: any(e['cmd'] in ('SHOW', 'AM_START') and
+                                      (e['args'].get('pkg') == 'com.demo.alpha' or e['args'].get('dispGuest') is not None)
+                                      for e in trace_since(m)), 20, 'lnk 触发转发')
+            check(ok, '双击 .lnk 触发 --launch 转发（mock 收到命令）')
+
+        # ---------- 11. 零依赖自查 ----------
+        log('== 11. 零依赖自查')
+        dumpbin = None
+        for base in ('C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC',
+                     'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC',
+                     'C:/Program Files/Microsoft Visual Studio/2022'):
+            if os.path.isdir(base):
+                for ver in sorted(os.listdir(base), reverse=True):
+                    cand = os.path.join(base, ver, 'bin', 'Hostx64', 'x64', 'dumpbin.exe')
+                    if os.path.exists(cand):
+                        dumpbin = cand
+                        break
+            if dumpbin:
+                break
+        if dumpbin:
+            ps = subprocess.run([dumpbin, '/nologo', '/dependents', EXE], capture_output=True, text=True,
+                                encoding='utf-8', errors='replace')
+            deps = re.findall(r'^\s+(\S+\.dll)\s*$', ps.stdout or '', re.M)
+            log('    依赖：%s' % ', '.join(deps))
+            banned = [d for d in deps if re.search(r'vcruntime|msvcp|mscor|clr|dotnet', d, re.I)]
+            check(not banned, '无 VC 运行时/托管依赖（静态 CRT）', banned)
+            # ImGui is vendored source (static); D3D11/D3DCompiler/IMM32 are
+            # Windows system components, not third-party runtime DLLs.
+            check(all(re.match(r'(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|comctl32|ws2_32|'
+                               r'uuid|ntdll|api-ms-win|d3d11|dxgi|d3dcompiler_47|imm32|comdlg32|windowscodecs)',
+                               d, re.I) for d in deps),
+                  '依赖仅限系统 DLL（无第三方库）', deps)
+        else:
+            check(False, '找到 dumpbin 以自查依赖')
+        srcs = []
+        for dirpath, _, files in os.walk(os.path.join(ROOT, 'src')):
+            srcs += [os.path.join(dirpath, f) for f in files if f.endswith(('.cpp', '.h', '.rc'))]
+        bad = []
+        for s in srcs:
+            with open(s, 'r', encoding='utf-8', errors='replace') as f:
+                txt = f.read()
+            if re.search(r'#include\s*<(afx|atl|msclr)|using\s+namespace\s+System', txt):
+                bad.append(s)
+        check(not bad, '源码不含 MFC/ATL/.NET 头', bad)
+        check(os.path.exists(ARM64_EXE), 'arm64 产物存在', ARM64_EXE)
+        if os.path.exists(ARM64_EXE):
+            with open(ARM64_EXE, 'rb') as f:
+                f.seek(0x3C)
+                off = struct.unpack('<I', f.read(4))[0]
+                f.seek(off + 4)
+                machine = struct.unpack('<H', f.read(2))[0]
+            check(machine == 0xAA64, 'arm64 产物 PE 机器类型 = 0xAA64', hex(machine))
+
+    finally:
+        log('== 清理')
+        try:
+            if gui:
+                gui.terminate()
+                gui.wait(timeout=10)
+        except Exception:
+            pass
+        try:
+            mockctl('quit')
+        except Exception:
+            pass
+        time.sleep(0.5)
+        try:
+            mock.terminate()
+        except Exception:
+            pass
+        if not keep:
+            for _ in range(3):
+                subprocess.run(['taskkill', '/F', '/IM', 'p0mgr.exe'], capture_output=True)
+                subprocess.run(['taskkill', '/F', '/IM', 'p0mock.exe'], capture_output=True)
+                time.sleep(0.3)
+        mock_out.close()
+
+    total = len(STEPS)
+    passed = sum(1 for ok, _ in STEPS if ok)
+    log('')
+    log('==== 结果：%d/%d 通过 ====' % (passed, total))
+    if FAILS:
+        log('失败项：')
+        for f in FAILS:
+            log('  - ' + f)
+        return 1
+    log('全部通过（mock 离线验收；集成验收另行，需 TK-B/C/D 合入）')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

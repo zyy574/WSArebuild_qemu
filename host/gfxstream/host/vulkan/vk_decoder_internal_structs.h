@@ -1,0 +1,833 @@
+// Copyright 2024 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
+
+#include <stdlib.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+
+#include "vk_vvl_configuration.h"
+
+#include "common/goldfish_vk_deepcopy.h"
+#include "debug_utils_helper.h"
+#include "device_op_tracker.h"
+#include "emulated_textures/compressed_image_info.h"
+#include "gfxstream/common/logging.h"
+#include "gfxstream/host/handle.h"
+#include "gfxstream/memory/SharedMemory.h"
+#include "gfxstream/memory/heap_memory.h"
+#include "gfxstream/synchronization/ConditionVariable.h"
+#include "gfxstream/synchronization/Lock.h"
+#include "render-utils/stream.h"
+#include "vk_android_native_buffer_operations.h"
+#include "vk_emulated_physical_device_memory.h"
+#include "vk_emulated_physical_device_queue.h"
+#include "vk_format_utils.h"
+#include "vulkan_boxed_handles.h"
+
+namespace gfxstream {
+namespace host {
+namespace vk {
+
+template <class TDispatch>
+class ExternalFencePool {
+   public:
+    ExternalFencePool(TDispatch* dispatch, VkDevice device)
+        : m_vk(dispatch), mDevice(device), mMaxSize(5) {}
+
+    ~ExternalFencePool() {
+        if (!mPool.empty()) {
+            GFXSTREAM_FATAL(
+                "External fence pool for VkDevice:%p destroyed but %zu fences still not destroyed.",
+                mDevice, mPool.size());
+        }
+    }
+
+    void add(VkFence fence) {
+        gfxstream::base::AutoLock lock(mLock);
+        mPool.push_back(fence);
+        if (mPool.size() > mMaxSize) {
+            GFXSTREAM_INFO("External fence pool for %p has increased to size %d", mDevice,
+                           mPool.size());
+            mMaxSize = mPool.size();
+        }
+    }
+
+    // Returns a signaled fence from the pool, skipping fences for which `canReuse` returns false.
+    VkFence pop(const VkFenceCreateInfo* pCreateInfo,
+                const std::function<bool(VkFence)>& canReuse = nullptr) {
+        VkFence fence = VK_NULL_HANDLE;
+        {
+            gfxstream::base::AutoLock lock(mLock);
+            auto it = std::find_if(mPool.begin(), mPool.end(), [&](const VkFence& fence) {
+                if (canReuse && !canReuse(fence)) {
+                    return false;
+                }
+                VkResult status = m_vk->vkGetFenceStatus(mDevice, fence);
+                if (status != VK_SUCCESS) {
+                    if (status != VK_NOT_READY) {
+                        VK_CHECK(status);
+                    }
+
+                    // Status is valid, but fence is not yet signaled
+                    return false;
+                }
+                return true;
+            });
+            if (it == mPool.end()) {
+                return VK_NULL_HANDLE;
+            }
+
+            fence = *it;
+            mPool.erase(it);
+        }
+
+        if (!(pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT)) {
+            VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
+        }
+
+        return fence;
+    }
+
+    std::vector<VkFence> popAll() {
+        gfxstream::base::AutoLock lock(mLock);
+        std::vector<VkFence> popped = mPool;
+        mPool.clear();
+        return popped;
+    }
+
+   private:
+    TDispatch* m_vk;
+    VkDevice mDevice;
+    gfxstream::base::Lock mLock;
+    std::vector<VkFence> mPool;
+    size_t mMaxSize;
+};
+
+struct BoundMemoryRange {
+   VkDeviceSize offset;
+   VkDeviceSize size;
+};
+
+// We always map the whole size on host.
+// This makes it much easier to implement
+// the memory map API.
+struct MemoryInfo {
+    // This indicates whether the VkDecoderGlobalState needs to clean up
+    // and unmap the mapped memory; only the owner of the mapped memory
+    // should call unmap.
+    bool needUnmap = false;
+    // When ptr is null, it means the VkDeviceMemory object
+    // was not allocated with the HOST_VISIBLE property.
+    void* ptr = nullptr;
+    VkDeviceSize size;
+    // GLDirectMem info
+    bool directMapped = false;
+    bool virtioGpuMapped = false;
+    uint32_t caching = 0;
+    uint64_t guestPhysAddr = 0;
+    void* pageAlignedHva = nullptr;
+    uint64_t sizeToPage = 0;
+    uint64_t hostmemId = 0;
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkDeviceMemory> boxed;
+    uint32_t memoryIndex = 0;
+    // Set if the memory is backed by shared memory.
+    std::optional<gfxstream::base::SharedMemory> sharedMemory;
+
+    std::optional<gfxstream::base::HeapMemory> heapMemory;
+    // virtio-gpu blobs
+    uint64_t blobId = 0;
+
+    // Buffer, provided via vkAllocateMemory().
+    std::optional<HandleType> boundBuffer;
+    // ColorBuffer, provided via vkAllocateMemory().
+    std::optional<HandleType> boundColorBuffer;
+    std::unordered_map<VkBuffer, BoundMemoryRange> bufferMemoryRanges;
+    std::unordered_map<VkImage, BoundMemoryRange> optimalImageMemoryRanges;
+};
+
+// to track VkEvent states
+struct EventInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkEvent> boxed;
+    // Tracks the most recently used queue for signaling. From
+    // https://registry.khronos.org/vulkan/specs/latest/man/html/VkEvent.html
+    //
+    // Events must not be used to insert a dependency between commands submitted to different
+    // queues.
+    //
+    // so snapshot loading must potentially use the same queue.
+
+    Boxed<VkQueue> boxed_queue;
+    bool isSignaled{false};
+    bool isFromHost{false};
+    VkPipelineStageFlags flags{0};
+};
+
+struct InstanceInfo {
+    std::vector<std::string> enabledExtensionNames;
+    uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
+    Boxed<VkInstance> boxed;
+    bool isAngle = false;
+    std::string applicationName;
+    std::string engineName;
+    uint32_t contextId = 0;
+    std::unique_ptr<VVLContext> debugContext;
+    VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
+    VkGuestCapabilityFlagsGOOGLE guestCapabilities = 0;
+    // Boxed handles of the physical devices exposed to the guest for this
+    // instance, in enumeration order. Populated on the first
+    // vkEnumeratePhysicalDevices call, returned as-is on later calls, and
+    // released when the instance is destroyed.
+    std::vector<Boxed<VkPhysicalDevice>> boxedPhysicalDevices;
+
+    bool hasGuestCapability(VkGuestCapabilityFlagBitsGOOGLE capability) const {
+        return (guestCapabilities & capability) != 0;
+    }
+};
+
+struct PhysicalDeviceInfo {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props;
+    std::unique_ptr<EmulatedPhysicalDeviceMemoryProperties> memoryPropertiesHelper;
+    std::unique_ptr<EmulatedPhysicalDeviceQueueProperties> queuePropertiesHelper;
+};
+
+struct ExternalFenceInfo {
+    VkExternalSemaphoreHandleTypeFlagBits supportedBinarySemaphoreHandleTypes;
+    VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
+};
+
+struct DeviceInfo {
+    std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
+    std::vector<std::string> enabledExtensionNames;
+    bool emulateTextureEtc2 = false;
+    bool emulateTextureAstc = false;
+    bool useAstcCpuDecompression = false;
+    bool emulateProtectedMemory = false;
+
+    ExternalFenceInfo externalFenceInfo;
+    VkPhysicalDevice physicalDevice;
+    Boxed<VkDevice> boxed;
+    DebugUtilsHelper debugUtilsHelper = DebugUtilsHelper::withUtilsDisabled();
+    std::unique_ptr<ExternalFencePool<VulkanDispatch>> externalFencePool = nullptr;
+    std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
+    DeviceOpTrackerPtr deviceOpTracker = nullptr;
+    std::optional<uint32_t> virtioGpuContextId;
+    uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
+
+    bool needEmulatedDecompression(VkFormat format) {
+        return (emulateTextureEtc2 && isEtc2(format)) ||
+               (emulateTextureAstc && isAstc(format));
+    }
+};
+
+struct PhysicalQueuePendingOps {
+    // Wrapper structure to defer queue submission calls, e.g. VkSubmitInfo2
+    // Pending operations will be checked and executed when the conditions are
+    // met, e.g. the valid timeline semaphore point is signalled.
+    // Normally, application should make safe submissions that'd avoid deadlock
+    // conditions, but when the virtual queue is active, we have to manually block
+    // the submissions until they can be executed safely, without blocking the
+    // signalling submissions.
+    struct DeferredSubmitCall {
+        std::vector<VkSubmitInfo> mSubmitInfos;
+        std::vector<VkSubmitInfo2> mSubmitInfo2s;
+        VkFence mFence;
+
+        bool addSubmitInfo(const VkSubmitInfo& submit) {
+            VkSubmitInfo submitInfoCopied;
+            deepcopy_VkSubmitInfo(&mPool, VK_STRUCTURE_TYPE_SUBMIT_INFO, &submit,
+                                  &submitInfoCopied);
+            mSubmitInfos.push_back(submitInfoCopied);
+            return true;
+        }
+
+        bool addSubmitInfo2(const VkSubmitInfo2& submit) {
+            VkSubmitInfo2 submitInfoCopied;
+            deepcopy_VkSubmitInfo2(&mPool, VK_STRUCTURE_TYPE_SUBMIT_INFO_2, &submit,
+                                   &submitInfoCopied);
+            mSubmitInfo2s.push_back(submitInfoCopied);
+            return true;
+        }
+
+        gfxstream::base::BumpPool mPool = gfxstream::base::BumpPool();
+    };
+
+    VkResult queuePendingSubmission(uint32_t submitCount, const VkSubmitInfo* pSubmits,
+                                    VkFence fence) {
+        auto deferredCall = std::make_unique<PhysicalQueuePendingOps::DeferredSubmitCall>();
+        for (uint32_t i = 0; i < submitCount; i++) {
+            if (!deferredCall->addSubmitInfo(pSubmits[i])) {
+                GFXSTREAM_ERROR("Unsupported submission type detected on virtual queue!");
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        deferredCall->mFence = fence;
+        mSubmitCalls.push_back(std::move(deferredCall));
+        return VK_SUCCESS;
+    }
+
+    VkResult queuePendingSubmission(uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                                    VkFence fence) {
+        auto deferredCall = std::make_unique<PhysicalQueuePendingOps::DeferredSubmitCall>();
+        for (uint32_t i = 0; i < submitCount; i++) {
+            if (!deferredCall->addSubmitInfo2(pSubmits[i])) {
+                GFXSTREAM_ERROR("Unsupported submission type detected on virtual queue!");
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        deferredCall->mFence = fence;
+        mSubmitCalls.push_back(std::move(deferredCall));
+        return VK_SUCCESS;
+    }
+
+    // Using heap allocation for submit calls storage, to ensure that the deep copied vulkan
+    // submit info structures and pointers in them will stay valid after add/erase operations
+    std::vector<std::unique_ptr<DeferredSubmitCall>> mSubmitCalls;
+};
+
+struct QueueInfo {
+    std::shared_ptr<std::mutex> queueMutex;
+    std::shared_ptr<PhysicalQueuePendingOps> pendingOps;  // Only used if virtually shared
+    VkDevice device;
+    uint32_t queueFamilyIndex;
+    Boxed<VkQueue> boxed;
+    bool usingSharedPhysicalQueue = false;
+
+    // In order to create a virtual queue handle, we use an offset to the physical
+    // queue handle value. This assumes the new generated virtual handle value will
+    // be unique and won't be generated by the actual GPU. This is expected to be
+    // true since most implementations will use a pointer for the handle value and
+    // they will be at least 4-byte aligned. Using a small value allows us to check
+    // if a given 'unboxed' queue handle value is virtual and convert into the actual
+    // physical one easily, without locking for mQueueInfo.
+    static const uint64_t kVirtualQueueBit = 0x1;
+};
+
+struct BufferInfo {
+    VkDevice device;
+    Boxed<VkBuffer> boxed;
+    VkBufferUsageFlags usage;
+    VkDeviceMemory memory = 0;
+    VkDeviceSize memoryOffset = 0;
+    VkDeviceSize size;
+    std::shared_ptr<bool> alive{new bool(true)};
+};
+
+struct BufferViewInfo {
+    VkDevice device;
+    Boxed<VkBufferView> boxed;
+    std::shared_ptr<bool> alive{new bool(true)};
+};
+
+struct ImageInfo {
+    VkDevice device;
+    Boxed<VkImage> boxed;
+    VkImageCreateInfo imageCreateInfoShallow;
+    std::unique_ptr<AndroidNativeBufferInfo> anbInfo;
+    // Compression info, only valid if texture needs emulated decompression
+    std::unique_ptr<CompressedImageInfo> compressInfo;
+    // ColorBuffer, provided via vkAllocateMemory().
+    std::optional<HandleType> boundColorBuffer;
+    // TODO: might need to use an array of layouts to represent each sub resource
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkDeviceSize memoryOffset = 0;
+    VkDeviceSize memorySize = 0;
+
+    // Android guests allocate AHBs that combine GPU rendering/sampling with
+    // CPU access or scanout:
+    //
+    // * GRALLOC_USAGE_HW_COMPOSER
+    // * GRALLOC_USAGE_HW_RENDER
+    // * GRALLOC_USAGE_HW_TEXTURE
+    // * GRALLOC_USAGE_SW_READ_* / GRALLOC_USAGE_SW_WRITE_*
+    //
+    // In the guest Vulkan driver, these images are created with:
+    //
+    // * VK_IMAGE_TILING_OPTIMAL
+    // * VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    // * VK_IMAGE_USAGE_SAMPLED_BIT
+    //
+    // while the backing virtio-gpu resource / ColorBuffer memory is allocated
+    // for host/CPU or display access with:
+    //
+    // * VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    // * VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+    // * VK_IMAGE_TILING_LINEAR
+    //
+    // Nvidia does not natively support the COLOR_ATTACHMENT usage for images
+    // with HOST_VISIBLE + TILING_LINEAR without VK_NV_linear_color_attachment,
+    // and does not allow binding a TILING_OPTIMAL image to HOST_VISIBLE memory.
+    //
+    // To support this flow, we bind the guest's VK_IMAGE_TILING_OPTIMAL image
+    // (`optimalImage`) to newly allocated device-local `optimalImageMemory`
+    // (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), introduce a `linearImage` with
+    // VK_IMAGE_TILING_LINEAR bound to `linearImageMemory` (the guest-supplied
+    // HOST_VISIBLE memory backing the ColorBuffer / virtio-gpu resource), and
+    // insert the appropriate `vkCmdCopyImage()`s during:
+    //
+    //  * vkCmdPipelineBarrier()
+    //  * vkCmdPipelineBarrier2() / vkCmdPipelineBarrier2KHR()
+    //  * vkEndCommandBuffer()
+    //
+    // to sync the contents between `linearImage` (backed by `linearImageMemory`)
+    // and `optimalImage` (backed by `optimalImageMemory`).
+    struct ShadowedImageMemory {
+        // The Gfxstream-created VkImage with VK_IMAGE_TILING_LINEAR for vkCmdCopyImage
+        // transfers which is bound to `linearImageMemory`.
+        VkImage linearImage = VK_NULL_HANDLE;
+
+        // The guest-supplied VkDeviceMemory bound to `linearImage` which is backed
+        // by the underlying ColorBuffer / virtio gpu resource memory.
+        VkDeviceMemory linearImageMemory = VK_NULL_HANDLE;
+
+        // Current layout of `linearImage` (starts as VK_IMAGE_LAYOUT_PREINITIALIZED,
+        // transitioned to VK_IMAGE_LAYOUT_GENERAL after transfer copies).
+        VkImageLayout linearImageLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+
+        // The guest-created VkImage (VK_IMAGE_TILING_OPTIMAL, key of mImageInfo) used for
+        // rendering and sampling.
+        VkImage optimalImage = VK_NULL_HANDLE;
+
+        // The Gfxstream-created VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT memory bound to
+        // `optimalImage` used for rendering-to and sampling-from.
+        VkDeviceMemory optimalImageMemory = VK_NULL_HANDLE;
+    };
+    struct NormalImageMemory {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    std::variant<std::monostate, NormalImageMemory, ShadowedImageMemory> memoryState;
+
+    VkDeviceMemory getBoundMemory() const {
+        if (const auto* normal = std::get_if<NormalImageMemory>(&memoryState)) {
+            return normal->memory;
+        }
+        if (const auto* shadowed = std::get_if<ShadowedImageMemory>(&memoryState)) {
+            return shadowed->linearImageMemory;
+        }
+        return VK_NULL_HANDLE;
+    }
+    // From VkExternalMemoryImageCreateInfo; imageCreateInfoShallow drops pNext.
+    VkExternalMemoryHandleTypeFlags externalHandleTypes = 0;
+#ifdef __ANDROID__
+    // Set when a driver defers an AHB-external image's layout to vkBindImageMemory and reports
+    // size=0 or memoryTypeBits=0 until then. Populated from VkEmulation's deferred-layout cache
+    // or a one-time probe AHB stashed in VkEmulation for ColorBuffer adoption.
+    struct DeferredLayoutInfo {
+        VkDeviceSize size = 0;
+        VkDeviceSize alignment = 0;
+        uint32_t memoryTypeBits = 0;
+        VkDeviceSize rowPitch = 0;
+    };
+    DeferredLayoutInfo deferredLayout;
+#endif
+};
+
+struct ImageViewInfo {
+    VkDevice device;
+    VkImage image = VK_NULL_HANDLE;
+    bool needEmulatedAlpha = false;
+    Boxed<VkImageView> boxed;
+
+    // Color buffer, provided via vkAllocateMemory().
+    std::optional<HandleType> boundColorBuffer;
+    std::shared_ptr<bool> alive{new bool(true)};
+};
+
+struct SamplerInfo {
+    VkDevice device;
+    bool needEmulatedAlpha = false;
+    Boxed<VkSampler> boxed;
+    VkSamplerCreateInfo createInfo = {};
+    VkSampler emulatedborderSampler = VK_NULL_HANDLE;
+    gfxstream::base::BumpPool pool = gfxstream::base::BumpPool(256);
+    SamplerInfo() = default;
+    SamplerInfo& operator=(const SamplerInfo& other) {
+        deepcopy_VkSamplerCreateInfo(&pool, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                     &other.createInfo, &createInfo);
+        device = other.device;
+        needEmulatedAlpha = other.needEmulatedAlpha;
+        boxed = other.boxed;
+        emulatedborderSampler = other.emulatedborderSampler;
+        return *this;
+    }
+    SamplerInfo(const SamplerInfo& other) { *this = other; }
+    SamplerInfo(SamplerInfo&& other) = delete;
+    SamplerInfo& operator=(SamplerInfo&& other) = delete;
+    std::shared_ptr<bool> alive{new bool(true)};
+};
+
+struct FenceInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkFence> boxed;
+    VulkanDispatch* vk = nullptr;
+
+    enum class State {
+        kNotWaitable,   // Newly created or reset
+        kWaitable,      // A submission is made, or created as signaled
+        kWaiting,       // Fence waitable status is acknowledged
+        kDestroyed,     // Owning device is being destroyed
+    };
+
+    // Shared with waiters, so that they can wait for the fence to become waitable without
+    // holding the global state lock, even if this FenceInfo is erased in the meantime.
+    struct WaitState {
+        mutable std::mutex mutex;
+        std::condition_variable cv;
+        State state = State::kNotWaitable;
+
+        bool isDestroyed() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return state == State::kDestroyed;
+        }
+
+        // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses).
+        // Transitions `kWaitable` to `kWaiting` and returns the observed state, or `kNotWaitable`
+        // on timeout.
+        State waitUntilWaitable(std::chrono::steady_clock::time_point startTime,
+                                uint64_t timeoutNs) {
+            std::unique_lock<std::mutex> lock(mutex);
+            auto isReady = [this] { return state != State::kNotWaitable; };
+            const auto maxTimeout = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::time_point::max() - startTime);
+            if (timeoutNs >= static_cast<uint64_t>(maxTimeout.count())) {
+                cv.wait(lock, isReady);
+            } else if (!cv.wait_until(lock, startTime + std::chrono::nanoseconds(timeoutNs),
+                                      isReady)) {
+                return State::kNotWaitable;
+            }
+            if (state == State::kDestroyed) {
+                return State::kDestroyed;
+            }
+            state = State::kWaiting;
+            return State::kWaiting;
+        }
+    };
+    std::shared_ptr<WaitState> waitState = std::make_shared<WaitState>();
+
+    void setState(State state) {
+        {
+            std::lock_guard<std::mutex> lock(waitState->mutex);
+            if (waitState->state == State::kDestroyed) {
+                return;
+            }
+            waitState->state = state;
+        }
+        waitState->cv.notify_all();
+    }
+
+    bool external = false;
+
+    // If this fence was used in an additional host operation that must be waited
+    // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
+    // the waitable that tracking that host operation.
+    std::optional<DeviceOpWaitable> latestUse;
+};
+
+struct SemaphoreInfo {
+    VkDevice device;
+    Boxed<VkSemaphore> boxed;
+    int externalHandleId = 0;
+    VK_EXT_SYNC_HANDLE externalHandle = VK_EXT_SYNC_HANDLE_INVALID;
+    // If this fence was used in an additional host operation that must be waited
+    // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
+    // the waitable that tracking that host operation.
+    std::optional<DeviceOpWaitable> latestUse;
+
+    bool isSignaled{false};        // only valid for binary semaphore
+    uint64_t lastSignalValue = 0;  // Only valid when the virtual queue feature is enabled
+    bool isTimelineSemaphore = false;
+
+    void onQueueSubmissionSignal() {
+        // From
+        // https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#synchronization-semaphores-signaling
+        //
+        //    When a batch is submitted to a queue via a queue submission and it
+        //    includes semaphores to be signaled, ... and defines semaphore
+        //    signal operations which set the semaphores to the signaled state.
+        //
+        // Track that here for snapshot handling:
+        if (!isTimelineSemaphore) {
+            isSignaled = true;
+        }
+    }
+
+    void onQueueSubmissionWait() {
+        // From
+        // https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#synchronization-semaphores-waiting
+        //
+        //    When a batch is submitted to a queue via a queue submission, and
+        //    it includes semaphores to be waited on, ... and defines semaphore
+        //    wait operations.
+        //
+        //    Such semaphore wait operations set the semaphores created with a
+        //    VkSemaphoreType of VK_SEMAPHORE_TYPE_BINARY to the unsignaled state.
+        //
+        // Track that here for snapshot handling:
+        if (!isTimelineSemaphore) {
+            isSignaled = false;
+        }
+    }
+};
+
+struct DescriptorSetLayoutInfo {
+    VkDevice device = 0;
+    Boxed<VkDescriptorSetLayout> boxed;
+    VkDescriptorSetLayoutCreateInfo createInfo;
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    std::vector<VkDescriptorBindingFlags> bindingFlags;
+};
+
+struct DescriptorUpdateTemplateInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkDescriptorUpdateTemplate> boxed;
+    VkDescriptorUpdateTemplateCreateInfo createInfo;
+    std::vector<VkDescriptorUpdateTemplateEntry> linearizedTemplateEntries;
+    // Preallocated pData
+    std::vector<uint8_t> data;
+
+    // Offset into `data` for the `VkDescriptorImageInfo`s.
+    size_t imageInfoStart = 0;
+    uint32_t imageInfoCount = 0;
+
+    // Offset into `data` for the `VkDescriptorBufferInfo`s.
+    size_t bufferInfoStart = 0;
+    uint32_t bufferInfoCount = 0;
+
+    // Offset into `data` for the `VkBufferView`s.
+    size_t bufferViewStart = 0;
+    uint32_t bufferViewCount = 0;
+
+    // Offset into `data` for the `VkWriteDescriptorSetInlineUniformBlockEXT`
+    size_t inlineUniformBlockStart = 0;
+    uint32_t inlineUniformBlockCount = 0;
+};
+
+DescriptorUpdateTemplateInfo calcLinearizedDescriptorUpdateTemplateInfo(
+    const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo);
+
+struct DescriptorPoolInfo {
+    VkDevice device = 0;
+    Boxed<VkDescriptorPool> boxed;
+    struct PoolState {
+        VkDescriptorType type;
+        uint32_t descriptorCount;
+        uint32_t used;
+    };
+
+    VkDescriptorPoolCreateInfo createInfo;
+    uint32_t maxSets;
+    uint32_t usedSets;
+    std::vector<PoolState> pools;
+
+    // Unboxed VkDescriptorSet -> boxed VkDescriptorSet for every set currently
+    // allocated from this pool.
+    std::unordered_map<VkDescriptorSet, Boxed<VkDescriptorSet>> allocatedSetsUnboxedToBoxed;
+    // Only used when VulkanBatchedDescriptorSetUpdate is enabled: boxed
+    // VkDescriptorSet handles pre-minted at vkCreateDescriptorPool time (one per
+    // maxSets slot) and handed to the guest through
+    // vkCollectDescriptorPoolIdsGOOGLE, so that the guest can "allocate" sets
+    // without a host round trip. A slot is free while its boxed handle's
+    // underlying host set is VK_NULL_HANDLE. The guest-facing API calls these
+    // "pool ids"; they are descriptor set handles, not descriptor pool handles.
+    std::vector<Boxed<VkDescriptorSet>> preallocatedBoxedSets;
+    // Boxed VkDescriptorSet handles allocated synchronously via
+    // vkAllocateDescriptorSets (e.g. variable descriptor count layouts) while
+    // VulkanBatchedDescriptorSetUpdate is enabled. Unlike preallocatedBoxedSets,
+    // these handles must be deleted when freed or when the pool is reset/destroyed.
+    std::unordered_set<Boxed<VkDescriptorSet>> nonPreallocatedBoxedSets;
+};
+
+struct DescriptorSetInfo {
+    enum DescriptorWriteType {
+        Empty = 0,
+        ImageInfo = 1,
+        BufferInfo = 2,
+        BufferView = 3,
+        InlineUniformBlock = 4,
+        AccelerationStructure = 5,
+    };
+
+    struct DescriptorWrite {
+        VkDescriptorType descriptorType;
+        DescriptorWriteType writeType = DescriptorWriteType::Empty;
+        uint32_t dstArrayElement;  // Only used for inlineUniformBlock and accelerationStructure.
+
+        union {
+            VkDescriptorImageInfo imageInfo;
+            VkDescriptorBufferInfo bufferInfo;
+            VkBufferView bufferView;
+            VkWriteDescriptorSetInlineUniformBlockEXT inlineUniformBlock;
+            VkWriteDescriptorSetAccelerationStructureKHR accelerationStructure;
+        };
+
+        std::vector<uint8_t> inlineUniformBlockBuffer;
+        // Weak pointer(s) to detect if all objects on dependency chain are alive.
+        std::vector<std::weak_ptr<bool>> alives;
+        std::optional<HandleType> boundColorBuffer;
+    };
+
+    VkDevice device;
+    VkDescriptorPool pool;
+    VkDescriptorSetLayout unboxedLayout = 0;
+    std::vector<std::unordered_map<uint32_t, DescriptorWrite>> allWrites;
+    std::vector<uint32_t> bindingDescriptorCounts;
+    std::vector<VkDescriptorType> bindingDescriptorTypes;
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+};
+
+struct ShaderModuleInfo {
+    VkDevice device;
+    Boxed<VkShaderModule> boxed;
+};
+
+struct SamplerYcbcrConversionInfo {
+    VkDevice device;
+    Boxed<VkSamplerYcbcrConversion> boxed;
+};
+
+struct PipelineCacheInfo {
+    VkDevice device;
+    Boxed<VkPipelineCache> boxed;
+};
+
+struct PipelineLayoutInfo {
+    VkDevice device;
+    Boxed<VkPipelineLayout> boxed;
+};
+
+struct PipelineInfo {
+    VkDevice device;
+    Boxed<VkPipeline> boxed;
+};
+
+struct RenderPassInfo {
+    VkDevice device;
+    Boxed<VkRenderPass> boxed;
+    std::vector<VkImageLayout> attachmentFinalLayouts;
+};
+
+struct FramebufferInfo {
+    VkDevice device;
+    Boxed<VkFramebuffer> boxed;
+    std::vector<HandleType> attachedColorBuffers;
+    std::vector<VkImage> attachedImages;
+};
+
+typedef std::function<void()> PreprocessFunc;
+struct CommandBufferInfo {
+    std::vector<PreprocessFunc> preprocessFuncs = {};
+    std::vector<VkCommandBuffer> subCmds = {};
+    VkDevice device = VK_NULL_HANDLE;
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    Boxed<VkCommandBuffer> boxed;
+    DebugUtilsHelper debugUtilsHelper = DebugUtilsHelper::withUtilsDisabled();
+
+    // Most recently bound compute pipeline and descriptor sets. We save it here so that we can
+    // restore it after doing emulated texture decompression.
+    VkPipeline computePipeline = VK_NULL_HANDLE;
+    uint32_t firstSet = 0;
+    VkPipelineLayout descriptorLayout = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> currentDescriptorSets;
+    std::unordered_set<VkDescriptorSet> allDescriptorSets;
+    std::vector<uint32_t> dynamicOffsets;
+    std::unordered_set<HandleType> acquiredColorBuffers;
+    std::unordered_set<HandleType> releasedColorBuffers;
+    std::unordered_set<VkImage> renderedShadowImages;
+    std::unordered_map<HandleType, VkImageLayout> cbLayouts;
+    std::unordered_map<VkImage, VkImageLayout> imageLayouts;
+    std::unordered_map<VkImage, VkImageLayout> shadowLinearImageLayouts;
+
+    std::unordered_set<VkEvent> eventsSet;
+    std::unordered_set<VkEvent> eventsReset;
+
+    void reset() {
+        subCmds.clear();
+        computePipeline = VK_NULL_HANDLE;
+        firstSet = 0;
+        descriptorLayout = VK_NULL_HANDLE;
+        currentDescriptorSets.clear();
+        allDescriptorSets.clear();
+        dynamicOffsets.clear();
+        acquiredColorBuffers.clear();
+        releasedColorBuffers.clear();
+        renderedShadowImages.clear();
+        cbLayouts.clear();
+        imageLayouts.clear();
+        shadowLinearImageLayouts.clear();
+    }
+};
+
+struct CommandPoolInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkCommandPool> boxed;
+    std::unordered_set<VkCommandBuffer> cmdBuffers = {};
+};
+
+struct InstanceObjects {
+    std::unordered_map<VkInstance, InstanceInfo>::node_type instance;
+    std::unordered_map<VkPhysicalDevice, PhysicalDeviceInfo> physicalDevices;
+    struct DeviceObjects {
+        std::unordered_map<VkDevice, DeviceInfo>::node_type device;
+
+        std::unordered_map<VkBuffer, BufferInfo> buffers;
+        std::unordered_map<VkCommandBuffer, CommandBufferInfo> commandBuffers;
+        std::unordered_map<VkCommandPool, CommandPoolInfo> commandPools;
+        std::unordered_map<VkDescriptorPool, DescriptorPoolInfo> descriptorPools;
+        std::unordered_map<VkDescriptorSet, DescriptorSetInfo> descriptorSets;
+        std::unordered_map<VkDescriptorSetLayout, DescriptorSetLayoutInfo> descriptorSetLayouts;
+        std::unordered_map<VkDescriptorUpdateTemplate, DescriptorUpdateTemplateInfo>
+            descriptorUpdateTemplates;
+        std::unordered_map<VkDeviceMemory, MemoryInfo> memories;
+        std::unordered_map<VkFence, FenceInfo> fences;
+        std::unordered_map<VkFramebuffer, FramebufferInfo> framebuffers;
+        std::unordered_map<VkImage, ImageInfo> images;
+        std::unordered_map<VkImageView, ImageViewInfo> imageViews;
+        std::unordered_map<VkBufferView, BufferViewInfo> bufferViews;
+        std::unordered_map<VkPipeline, PipelineInfo> pipelines;
+        std::unordered_map<VkPipelineCache, PipelineCacheInfo> pipelineCaches;
+        std::unordered_map<VkPipelineLayout, PipelineLayoutInfo> pipelineLayouts;
+        std::unordered_map<VkQueue, QueueInfo> queues;
+        std::unordered_map<VkRenderPass, RenderPassInfo> renderPasses;
+        std::unordered_map<VkSampler, SamplerInfo> samplers;
+        std::unordered_map<VkEvent, EventInfo> events;
+        std::unordered_map<VkSemaphore, SemaphoreInfo> semaphores;
+        std::unordered_map<VkShaderModule, ShaderModuleInfo> shaderModules;
+        std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> samplerYcbcrConversions;
+    };
+    std::vector<DeviceObjects> devices;
+};
+
+}  // namespace vk
+}  // namespace host
+}  // namespace gfxstream

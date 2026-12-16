@@ -1,0 +1,18 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(
+    default_visibility = ["//:gfxstream"],
+)
+
+# Note: gfxstream uses the checked-in Vulkan 1.4.363 headers below for core builds.
+# A separate external repository @vulkan_headers (Vulkan 1.4.357) is provided in
+# //third_party/vulkan_headers for building Vulkan-ValidationLayers and
+# Vulkan-Utility-Libraries, which are pinned to 1.4.357. See README.md.
+cc_library(
+    name = "gfxstream_vulkan_headers",
+    hdrs = glob([
+        "include/**/*.h",
+        "include/**/*.hpp",
+    ]),
+    includes = ["include"],
+)

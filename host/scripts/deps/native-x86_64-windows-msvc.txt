@@ -1,0 +1,21 @@
+[binaries]
+# Build-machine (x86_64) compilers for host-side generators (gen_semantics etc).
+# GNU-mode clang is used (not clang-cl): it honours -L x64 lib dirs ahead of
+# the arm64 LIB environment that vcvarsx86_arm64 sets (lld-link errors on
+# wrong-machine libs instead of skipping them; clang-cl ignores -L).
+c = ['clang', '--target=x86_64-pc-windows-msvc', '-fuse-ld=lld',
+     '-LC:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231/lib/x64',
+     '-LC:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64',
+     '-LC:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64']
+cpp = ['clang++', '--target=x86_64-pc-windows-msvc', '-fuse-ld=lld',
+     '-LC:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231/lib/x64',
+     '-LC:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64',
+     '-LC:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64']
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'

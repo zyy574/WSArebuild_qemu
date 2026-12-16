@@ -1,0 +1,83 @@
+// p0mgr 公共层：字符串/路径/日志/base64/进程枚举。纯 Win32，无第三方依赖。
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace p0 {
+
+// ---- 字符串 ----
+std::string WideToUtf8(const std::wstring& w);
+std::wstring Utf8ToWide(const std::string& s);
+std::string Trim(const std::string& s);
+std::string LowerAscii(std::string s);
+bool StartsWith(const std::string& s, const std::string& p);
+bool EndsWith(const std::string& s, const std::string& p);
+std::vector<std::string> SplitLines(const std::string& s);
+std::string ReplaceAll(std::string s, const std::string& from, const std::string& to);
+
+// ---- 文件 ----
+bool ReadFileAll(const std::wstring& path, std::string& out);
+bool WriteFileAll(const std::wstring& path, const void* data, size_t n);
+bool WriteFileAll(const std::wstring& path, const std::string& s);
+bool FileExists(const std::wstring& path);
+bool EnsureDir(const std::wstring& path);
+bool DeleteFileIfExists(const std::wstring& path);
+
+// ---- 路径（exe 相对，树内可移植） ----
+std::wstring ExeDir();
+std::wstring ExePath();
+std::wstring DataDir();   // <exeDir>\data
+std::wstring IconDir();   // <exeDir>\data\icons
+std::wstring LogDir();    // <exeDir>\logs
+std::wstring SnapDir();   // <exeDir>\snaps
+std::wstring CatalogPath();  // <exeDir>\data\catalog.json
+std::wstring LogPath();      // <exeDir>\logs\p0mgr.log
+// 冷启脚本：从 exe 目录向上找 ..\api36\launch-36-s3f.ps1（bin\x64 布局与根布局皆可）
+std::wstring ResolveLaunchScript();
+
+// ---- 日志 ----
+void LogInit();
+void LogInitFile(const std::wstring& path);  // 指定日志文件（mock 用，须在首次 Logf 前）
+void Logf(const char* fmt, ...);
+void LogLine(const std::string& s);
+
+// ---- base64 ----
+std::string Base64Encode(const void* data, size_t n);
+bool Base64Decode(const std::string& in, std::vector<unsigned char>& out);
+
+// ---- 时间 ----
+uint64_t NowMs();
+
+// ---- 环境 ----
+std::string EnvStr(const char* name, const char* defv);
+int EnvInt(const char* name, int defv);
+bool EnvFlag(const char* name);
+// 载入 <exeDir>\data\env.txt 中的 KEY=VALUE 作为默认环境（已存在的环境变量优先，不覆盖）。
+void LoadEnvDefaults();
+
+// 提权前缀：env P0MGR_SU_PREFIX（默认 "su 0"，与历史行为逐字节一致）。
+// KernelSU 分支可设为 "/data/adb/ksu/bin/su 0"（KSU su 与 AOSP su 同语法
+// `su 0 <cmd...>`，见 ksu su.rs）；若内核 sucompat 已生效，裸 "su 0" 亦可。
+std::string SuPrefix();
+
+// ---- 进程 ----
+bool IsProcessRunningName(const std::wstring& substrLower);   // 映像名包含
+std::wstring ProcessCommandLine(DWORD pid);
+bool IsM1ConsoleRunning(int port);   // 仅当该脚本的 --port 与我们相同才算占用
+bool IsQemuRunning();
+std::vector<DWORD> FindQemuPids();  // 本机实例：命令行含 api36/run-p0 的 qemu-system 进程
+bool IsPidAlive(DWORD pid);
+
+// ---- 杂项 ----
+void MessageBoxInfo(const std::wstring& text);
+void MessageBoxErr(const std::wstring& text);
+
+}  // namespace p0

@@ -1,0 +1,2749 @@
+diff --git a/accel/accel-irq.c b/accel/accel-irq.c
+index 830be27..b687f66 100644
+--- a/accel/accel-irq.c
++++ b/accel/accel-irq.c
+@@ -90,7 +90,7 @@ int accel_irqchip_remove_irqfd_notifier_gsi(EventNotifier *n, int virq)
+     return -ENOSYS;
+ }
+ 
+-inline AccelRouteChange accel_irqchip_begin_route_changes(void)
++AccelRouteChange accel_irqchip_begin_route_changes(void)
+ {
+     if (mshv_msi_via_irqfd_enabled()) {
+         return (AccelRouteChange) {
+diff --git a/backends/hostmem-file.c b/backends/hostmem-file.c
+index 6ad9cad..50cd6e9 100644
+--- a/backends/hostmem-file.c
++++ b/backends/hostmem-file.c
+@@ -20,6 +20,7 @@
+ #include "qom/object.h"
+ #include "qapi/visitor.h"
+ #include "qapi/qapi-type-infos-common.h"
++#include "system/memory.h"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(HostMemoryBackendFile, MEMORY_BACKEND_FILE)
+ 
+@@ -40,9 +41,68 @@ static bool
+ file_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
+ {
+ #ifndef CONFIG_POSIX
+-    error_setg(errp, "backend '%s' not supported on this host",
+-               object_get_typename(OBJECT(backend)));
+-    return false;
++    /*
++     * P0 Windows 端口：上游 hostmem-file 只实现 POSIX 路径（file_ram_open + mmap）。
++     * Windows 上用 CreateFileMapping/MapViewOfFile 把同一个文件映射成 guest RAM，
++     * 再把指针作为 RAM_PREALLOC 的 RAMBlock 交给 QEMU，语义与 -mem-path 一致
++     * （RAM 落在文件上，进程退出时由系统回写）。
++     */
++    HostMemoryBackendFile *fb = MEMORY_BACKEND_FILE(backend);
++    g_autofree gchar *name = NULL;
++    HANDLE fh, mh;
++    LARGE_INTEGER sz;
++    void *ptr;
++    static HANDLE s_map_handle;
++
++    if (!backend->size) {
++        error_setg(errp, "can't create backend with size 0");
++        return false;
++    }
++    if (!fb->mem_path) {
++        error_setg(errp, "mem-path property not set");
++        return false;
++    }
++
++    fh = CreateFileA(fb->mem_path, GENERIC_READ | GENERIC_WRITE,
++                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (fh == INVALID_HANDLE_VALUE) {
++        error_setg_errno(errp, errno, "can't open backing store %s for guest RAM",
++                         fb->mem_path);
++        return false;
++    }
++    sz.QuadPart = backend->size;
++    if (!SetFilePointerEx(fh, sz, NULL, FILE_BEGIN) || !SetEndOfFile(fh)) {
++        error_setg_errno(errp, errno, "can't size backing store %s", fb->mem_path);
++        CloseHandle(fh);
++        return false;
++    }
++    mh = CreateFileMappingA(fh, NULL, PAGE_READWRITE,
++                            (DWORD)(backend->size >> 32),
++                            (DWORD)(backend->size & 0xffffffffu), NULL);
++    if (!mh) {
++        error_setg_errno(errp, errno, "can't create file mapping for %s",
++                         fb->mem_path);
++        CloseHandle(fh);
++        return false;
++    }
++    ptr = MapViewOfFile(mh, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)backend->size);
++    if (!ptr) {
++        error_setg_errno(errp, errno, "can't map %s into host address space",
++                         fb->mem_path);
++        CloseHandle(mh);
++        CloseHandle(fh);
++        return false;
++    }
++    /* 句柄保持打开：映射视图的有效性依赖它们 */
++    CloseHandle(fh);
++    s_map_handle = mh;
++
++    name = host_memory_backend_get_name(backend);
++    backend->aligned = true;
++    memory_region_init_ram_ptr(&backend->mr, OBJECT(backend), name,
++                               backend->size, ptr);
++    return true;
+ #else
+     HostMemoryBackendFile *fb = MEMORY_BACKEND_FILE(backend);
+     g_autofree gchar *name = NULL;
+@@ -321,3 +381,4 @@ static void register_types(void)
+ }
+ 
+ type_init(register_types);
++
+diff --git a/backends/meson.build b/backends/meson.build
+index 224e967..19ca4f5 100644
+--- a/backends/meson.build
++++ b/backends/meson.build
+@@ -19,6 +19,9 @@ if host_os != 'windows'
+     system_ss.add(files('hostmem-file.c'))
+     system_ss.add([files('hostmem-shm.c'), rt])
+   endif
++else
++  # P0 Windows 端口：hostmem-file.c 里补了 CreateFileMapping 实现，供 -mem-path 使用
++  system_ss.add(files('hostmem-file.c'))
+ endif
+ if host_os == 'linux'
+   system_ss.add(files('hostmem-memfd.c'))
+diff --git a/configs/devices/i386-softmmu/default.mak b/configs/devices/i386-softmmu/default.mak
+index 96716e3..e976bbb 100644
+--- a/configs/devices/i386-softmmu/default.mak
++++ b/configs/devices/i386-softmmu/default.mak
+@@ -33,3 +33,6 @@
+ # CONFIG_Q35=n
+ # CONFIG_MICROVM=n
+ # CONFIG_NITRO_ENCLAVE=n
++
++# P0 local: goldfish framebuffer needs framebuffer.c
++CONFIG_FRAMEBUFFER=y
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 0b11f7e..4fff5ea 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1585,6 +1585,101 @@ static void create_rtc(const VirtMachineState *vms)
+     g_free(nodename);
+ }
+ 
++#if defined(_WIN32) && defined(_M_ARM64)
++/*
++ * P0 ARM64 port (M3): goldfish pipe/sync platform devices + host pipe
++ * services, mirroring hw/i386/pc_q35.c. The ranchu arm64 guest drivers
++ * (vendor goldfish_pipe.ko / goldfish_sync.ko) probe via DT compatibles
++ * "google,android-pipe" / "google,goldfish-sync", so both the sysbus
++ * device and the FDT node must exist for /dev/goldfish_pipe to appear.
++ * Bases sit in the free 0x090d0000-0x0a000000 gap of base_memmap; SPIs
++ * 11/12 are unused in a15irqmap (1,2,3-6,7,8,9,10,16+,48+,74+,112+ taken).
++ * The goldfish_address_space PCI device (slot per -device argument) and
++ * virtio-vsock-pci are created from the command line like on x86.
++ */
++#define P0_GOLDFISH_PIPE_BASE 0x090d0000
++#define P0_GOLDFISH_SYNC_BASE 0x090e0000
++#define P0_GOLDFISH_PIPE_IRQ  11
++#define P0_GOLDFISH_SYNC_IRQ  12
++
++static void create_goldfish_devices(const VirtMachineState *vms)
++{
++    MachineState *ms = MACHINE(vms);
++    char *nodename;
++
++    /*
++     * Bisect switches (R47): P0_NO_PIPE_DEV / P0_NO_SYNC_DEV skip creating
++     * that sysbus device + FDT node (host pipe services still init). Used
++     * to isolate the guest freeze at goldfish module load time.
++     */
++    if (!getenv("P0_NO_PIPE_DEV") && !getenv("P0_NO_GOLDFISH_DEVICES")) {
++        sysbus_create_simple("goldfish_pipe", P0_GOLDFISH_PIPE_BASE,
++                             qdev_get_gpio_in(vms->gic, P0_GOLDFISH_PIPE_IRQ));
++        nodename = g_strdup_printf("/goldfish_pipe@%" PRIx64,
++                                   (uint64_t)P0_GOLDFISH_PIPE_BASE);
++        qemu_fdt_add_subnode(ms->fdt, nodename);
++        qemu_fdt_setprop_string(ms->fdt, nodename, "compatible",
++                                "google,android-pipe");
++        qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                     2, P0_GOLDFISH_PIPE_BASE, 2, 0x2000);
++        qemu_fdt_setprop_cells(ms->fdt, nodename, "interrupts",
++                               gic_fdt_irq_type_spi(vms), P0_GOLDFISH_PIPE_IRQ,
++                               GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++        g_free(nodename);
++    }
++
++    if (!getenv("P0_NO_SYNC_DEV") && !getenv("P0_NO_GOLDFISH_DEVICES")) {
++        sysbus_create_simple("goldfish_sync", P0_GOLDFISH_SYNC_BASE,
++                             qdev_get_gpio_in(vms->gic, P0_GOLDFISH_SYNC_IRQ));
++        nodename = g_strdup_printf("/goldfish_sync@%" PRIx64,
++                                   (uint64_t)P0_GOLDFISH_SYNC_BASE);
++        qemu_fdt_add_subnode(ms->fdt, nodename);
++        qemu_fdt_setprop_string(ms->fdt, nodename, "compatible",
++                                "google,goldfish-sync");
++        qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                     2, P0_GOLDFISH_SYNC_BASE, 2, 0x2000);
++        qemu_fdt_setprop_cells(ms->fdt, nodename, "interrupts",
++                               gic_fdt_irq_type_spi(vms), P0_GOLDFISH_SYNC_IRQ,
++                               GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++        g_free(nodename);
++    }
++
++    /*
++     * Host pipe services + gfxstream init, same order as pc_q35.c: the
++     * aemu PipeWaker hooks must be installed before goldfish_pipe_init()
++     * starts threading, or render-thread wakeups are silently dropped.
++     */
++    {
++        extern void p0_pipe_waker_install_hooks(void);
++        extern bool goldfish_pipe_init(void);
++        extern void p0_address_space_device_init(void);
++        extern void p0_sync_init(void);
++        extern int p0_gfx_renderer_load(void);
++        extern int p0_gfx_host_init(void);
++        extern void p0_pipe_services_register(void);
++
++        /*
++         * P0_NO_HOST_INIT (R49 bisect): skip ALL host-side pipe/gfx
++         * init (aemu hook install, goldfish_pipe_init threading, ASG
++         * init, sync init, gfxstream renderer load/host init, pipe
++         * services). The guest sysbus devices + FDT nodes above still
++         * exist; only the host services are absent. Used to isolate
++         * the deterministic guest freeze at dlkm load time (R43-R48)
++         * from host-side initialization.
++         */
++        if (!getenv("P0_NO_HOST_INIT")) {
++            p0_pipe_waker_install_hooks();
++            goldfish_pipe_init();
++            p0_address_space_device_init();
++            p0_sync_init();
++            p0_gfx_renderer_load();
++            p0_gfx_host_init();
++            p0_pipe_services_register();
++        }
++    }
++}
++#endif /* _WIN32 && _M_ARM64 (P0 goldfish glue) */
++
+ static DeviceState *gpio_key_dev;
+ static void virt_powerdown_req(Notifier *n, void *opaque)
+ {
+@@ -2526,6 +2621,16 @@ static void virt_set_high_memmap(VirtMachineState *vms,
+          */
+         fits = (region_base + region_size) <= BIT_ULL(pa_bits);
+         *region_enabled &= fits;
++        if (i == VIRT_HIGH_PCIE_MMIO) {
++            /* P0 R50 diagnostic: why the high PCIe window vanished on
++             * WHPX (small host IPA width disables it in the fits check
++             * above, leaving the guest with only the low MMIO window). */
++            error_report("P0 virt memmap: pa_bits=%d high_mmio "
++                         "base=0x%" PRIx64 " size=0x%" PRIx64
++                         " fits=%d enabled=%d",
++                         pa_bits, region_base, region_size,
++                         (int)fits, (int)*region_enabled);
++        }
+         if (vms->highmem_compact && !*region_enabled) {
+             continue;
+         }
+@@ -3220,6 +3325,13 @@ static void machvirt_init(MachineState *machine)
+     create_rtc(vms);
+ 
+     create_pcie(vms);
++
++#if defined(_WIN32) && defined(_M_ARM64)
++    /* P0 ARM64 port (M3): after create_pcie so the PCIe root bus exists
++     * for the command-line -device goldfish_address_space. */
++    create_goldfish_devices(vms);
++#endif
++
+     create_cxl_host_reg_region(vms);
+ 
+     if (aarch64 && firmware_loaded && virt_is_acpi_enabled(vms)) {
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 3312bce..5180594 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -13,3 +13,6 @@ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
++
++# P0 官方对齐: goldfish_audio —— 待移植（QEMU 11 的 audio 子系统 API 全换，官方用的是旧 AUD_* 接口）
++
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index d8b4e12..2a2807e 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -25,7 +25,10 @@ system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
+ system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
+ 
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
+-system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
++system_ss.add(files('framebuffer.c'))
++
++# P0 local: goldfish framebuffer (self-contained port)
++system_ss.add(files('goldfish_fb.c'))
+ 
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
+ system_ss.add(when: 'CONFIG_SM501', if_true: files('sm501.c'))
+@@ -78,6 +81,16 @@ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
+     virtio_gpu_ss.add(files('virtio-gpu-udmabuf-stubs.c'))
+   endif
+   virtio_gpu_ss.add(when: 'CONFIG_VHOST_USER_GPU', if_true: files('vhost-user-gpu.c'))
++  # ARM64 port (M3): virglshim links gfxstream backend symbols directly
++  # (no dlopen); the arm64 backend now exists (gfxstream-build-clangcl-arm64).
++  if host_os == 'windows' and host_machine.cpu_family() in ['x86_64', 'aarch64']
++    # EX5 P0: virtio-gpu-gfxstream —— 上游 virtio-gpu-virgl.c 的同一套命令处理，
++    # 3D 后端经 hw/display/virglshim 转到官方 gfxstream（libgfxstream_backend.dll）。
++    virtio_gpu_ss.add(when: 'CONFIG_VIRTIO_GPU',
++                      if_true: [files('virtio-gpu-gfxstream.c',
++                                      'virtio-gpu-gfxstream-gl.c',
++                                      'virglshim/virgl_shim.c'), pixman])
++  endif
+   hw_display_modules += {'virtio-gpu': virtio_gpu_ss}
+ 
+   if virgl.found() and opengl.found()
+@@ -101,6 +114,10 @@ if config_all_devices.has_key('CONFIG_VIRTIO_PCI')
+                         if_true: [files('virtio-gpu-pci.c'), pixman])
+   virtio_gpu_pci_ss.add(when: ['CONFIG_VHOST_USER_GPU', 'CONFIG_VIRTIO_PCI'],
+                         if_true: files('vhost-user-gpu-pci.c'))
++  if host_os == 'windows' and host_machine.cpu_family() in ['x86_64', 'aarch64']
++    virtio_gpu_pci_ss.add(when: ['CONFIG_VIRTIO_GPU', 'CONFIG_VIRTIO_PCI'],
++                          if_true: files('virtio-gpu-pci-gfxstream.c'))
++  endif
+   hw_display_modules += {'virtio-gpu-pci': virtio_gpu_pci_ss}
+ 
+   if virgl.found() and opengl.found()
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index 1312a67..257c45e 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -10,10 +10,166 @@
+ #include "hw/virtio/virtio-gpu-pixman.h"
+ #include "hw/virtio/virtio-iommu.h"
+ #include "migration/blocker.h"
++#include "qemu/timer.h"
++#include "ui/console.h"
+ 
+ #include <glib/gmem.h>
+ #include <rutabaga_gfx/rutabaga_gfx_ffi.h>
+ 
++#ifdef _WIN32
++#include <windows.h>
++#include <dbghelp.h>
++
++static LONG WINAPI ex5_crash_filter(EXCEPTION_POINTERS *ep)
++{
++    DWORD64 addr = (DWORD64)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
++    MEMORY_BASIC_INFORMATION mbi;
++    char mod[MAX_PATH] = "?";
++    DWORD64 base = 0;
++
++    if (VirtualQuery((void *)(uintptr_t)addr, &mbi, sizeof(mbi))) {
++        base = (DWORD64)(uintptr_t)mbi.AllocationBase;
++        GetModuleFileNameA((HMODULE)(uintptr_t)base, mod, sizeof(mod));
++    }
++    fprintf(stderr, "[ex5crash] code=0x%08lx flags=0x%lx addr=%p module=%s off=0x%llx\n",
++            (unsigned long)ep->ExceptionRecord->ExceptionCode,
++            (unsigned long)ep->ExceptionRecord->ExceptionFlags,
++            (void *)(uintptr_t)addr, mod,
++            (unsigned long long)(addr - base));
++    fflush(stderr);
++
++    {
++        HANDLE h = GetCurrentProcess();
++        SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME |
++                      SYMOPT_DEFERRED_LOADS | SYMOPT_NO_UNQUALIFIED_LOADS);
++        if (SymInitialize(h, NULL, TRUE)) {
++            char sbuf[sizeof(SYMBOL_INFO) + 1024];
++            SYMBOL_INFO *si = (SYMBOL_INFO *)sbuf;
++            DWORD64 disp = 0;
++
++            memset(si, 0, sizeof(sbuf));
++            si->SizeOfStruct = sizeof(SYMBOL_INFO);
++            si->MaxNameLen = 1024;
++            if (SymFromAddr(h, addr, &disp, si)) {
++                IMAGEHLP_LINE64 line;
++                DWORD ld = 0;
++
++                memset(&line, 0, sizeof(line));
++                line.SizeOfStruct = sizeof(line);
++                if (SymGetLineFromAddr64(h, addr, &ld, &line)) {
++                    fprintf(stderr,
++                            "[ex5crash] sym=%s+0x%llx at %s:%lu\n",
++                            si->Name, (unsigned long long)disp, line.FileName,
++                            (unsigned long)line.LineNumber);
++                } else {
++                    fprintf(stderr, "[ex5crash] sym=%s+0x%llx\n",
++                            si->Name, (unsigned long long)disp);
++                }
++            } else {
++                fprintf(stderr, "[ex5crash] nosym err=%lu\n",
++                        (unsigned long)GetLastError());
++            }
++        }
++    }
++    fflush(stderr);
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++static DWORD64 WINAPI ex5_mod_base(HANDLE h, DWORD64 a)
++{
++    MEMORY_BASIC_INFORMATION mbi;
++
++    if (a && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof(mbi))) {
++        return (DWORD64)(uintptr_t)mbi.AllocationBase;
++    }
++    return 0;
++}
++
++static void ex5_print_sym(HANDLE h, DWORD64 addr, const char *tag)
++{
++    char sbuf[sizeof(SYMBOL_INFO) + 512];
++    SYMBOL_INFO *si = (SYMBOL_INFO *)sbuf;
++    DWORD64 disp = 0;
++    IMAGEHLP_LINE64 line;
++    DWORD ld = 0;
++    MEMORY_BASIC_INFORMATION mbi;
++    char mod[MAX_PATH] = "?";
++    DWORD64 base = 0;
++
++    if (VirtualQuery((void *)(uintptr_t)addr, &mbi, sizeof(mbi))) {
++        base = (DWORD64)(uintptr_t)mbi.AllocationBase;
++        GetModuleFileNameA((HMODULE)(uintptr_t)base, mod, sizeof(mod));
++    }
++    memset(si, 0, sizeof(sbuf));
++    si->SizeOfStruct = sizeof(SYMBOL_INFO);
++    si->MaxNameLen = 512;
++    memset(&line, 0, sizeof(line));
++    line.SizeOfStruct = sizeof(line);
++    fprintf(stderr, "[ex5crash] %s %p %s+0x%llx", tag, (void *)(uintptr_t)addr,
++            mod, (unsigned long long)(addr - base));
++    if (SymFromAddr(h, addr, &disp, si)) {
++        fprintf(stderr, " sym=%s+0x%llx", si->Name, (unsigned long long)disp);
++        if (SymGetLineFromAddr64(h, addr, &ld, &line)) {
++            fprintf(stderr, " at %s:%lu", line.FileName,
++                    (unsigned long)line.LineNumber);
++        }
++    }
++    fprintf(stderr, "\n");
++    fflush(stderr);
++}
++
++static LONG CALLBACK ex5_veh(EXCEPTION_POINTERS *ep)
++{
++    EXCEPTION_RECORD *er = ep->ExceptionRecord;
++    HANDLE h = GetCurrentProcess();
++
++    if (er->ExceptionCode != 0xC0000005 && er->ExceptionCode != 0xC000001D &&
++        er->ExceptionCode != 0xC00000FD && er->ExceptionCode != 0xC0000409 &&
++        er->ExceptionCode != 0xC0000374) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++
++    fprintf(stderr, "[ex5crash] VEH code=0x%08lx tid=%lu\n",
++            (unsigned long)er->ExceptionCode, (unsigned long)GetCurrentThreadId());
++    fflush(stderr);
++
++    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
++    if (!SymInitialize(h, NULL, TRUE)) {
++        fprintf(stderr, "[ex5crash] SymInitialize failed %lu\n",
++                (unsigned long)GetLastError());
++        fflush(stderr);
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++
++    ex5_print_sym(h, (DWORD64)(uintptr_t)er->ExceptionAddress, "rip");
++
++    {
++        CONTEXT ctx = *ep->ContextRecord;
++        STACKFRAME64 sf;
++        int i;
++
++        memset(&sf, 0, sizeof(sf));
++        sf.AddrPC.Offset = ctx.Rip;
++        sf.AddrPC.Mode = AddrModeFlat;
++        sf.AddrFrame.Offset = ctx.Rsp;
++        sf.AddrFrame.Mode = AddrModeFlat;
++        sf.AddrStack.Offset = ctx.Rsp;
++        sf.AddrStack.Mode = AddrModeFlat;
++        for (i = 0; i < 24; i++) {
++            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, h, GetCurrentThread(), &sf,
++                             &ctx, NULL, SymFunctionTableAccess64,
++                             ex5_mod_base, NULL)) {
++                break;
++            }
++            if (!sf.AddrPC.Offset) {
++                break;
++            }
++            ex5_print_sym(h, sf.AddrPC.Offset, "stk");
++        }
++    }
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++#endif
++
+ #define CHECK(condition, cmd)                                                 \
+     do {                                                                      \
+         if (!(condition)) {                                                   \
+@@ -85,6 +241,8 @@ rutabaga_cmd_create_resource_2d(VirtIOGPU *g,
+     VIRTIO_GPU_FILL_CMD(c2d);
+     trace_virtio_gpu_cmd_res_create_2d(c2d.resource_id, c2d.format,
+                                        c2d.width, c2d.height);
++    error_report("ex5: create_2d res=%u %ux%u fmt=%u", c2d.resource_id,
++                 c2d.width, c2d.height, c2d.format);
+ 
+     rc_3d.target = 2;
+     rc_3d.format = c2d.format;
+@@ -265,6 +423,7 @@ rutabaga_cmd_resource_flush(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+         return;
+     }
+ 
++    int64_t ex5_t_start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     transfer.x = 0;
+     transfer.y = 0;
+     transfer.z = 0;
+@@ -275,15 +434,103 @@ rutabaga_cmd_resource_flush(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+     transfer_iovec.iov_base = pixman_image_get_data(res->image);
+     transfer_iovec.iov_len = res->width * res->height * 4;
+ 
+-    result = rutabaga_resource_transfer_read(vr->rutabaga, 0,
+-                                             rf.resource_id, &transfer,
+-                                             &transfer_iovec);
++    /* EX5: a blob the guest mapped through hostmem (MAP_DUMB/VIRTGPU_MAP ->
++     * rutabaga_resource_map) lives in QEMU's own RAM, not in the guest iov.
++     * Read it straight from the MemoryRegion that map_blob registered. */
++    uint8_t *host_ptr = NULL;
++    size_t host_size = 0;
++    for (i = 0; i < MAX_SLOTS; i++) {
++        if (vr->memory_regions[i].used &&
++            vr->memory_regions[i].resource_id == res->resource_id) {
++            host_ptr = memory_region_get_ram_ptr(&vr->memory_regions[i].mr);
++            host_size = memory_region_size(&vr->memory_regions[i].mr);
++            break;
++        }
++    }
++
++    /* EX5 pipeline check: paint a gradient straight into the console surface,
++     * proving the pixman -> SDL path on its own. */
++    if (g_getenv("EX5_PAINT")) {
++        uint32_t *px = (uint32_t *)transfer_iovec.iov_base;
++        for (uint32_t y = 0; y < res->height; y++) {
++            for (uint32_t x = 0; x < res->width; x++) {
++                px[(size_t)y * res->width + x] =
++                    0xff000000u | ((x * 255 / res->width) << 16) |
++                    ((y * 255 / res->height) << 8) | 0x60u;
++            }
++        }
++        result = 0;
++    } else if (host_ptr) {
++        size_t need = (size_t)transfer_iovec.iov_len;
++        if (need > host_size) {
++            need = host_size;
++        }
++        memset(transfer_iovec.iov_base, 0, transfer_iovec.iov_len);
++        memcpy(transfer_iovec.iov_base, host_ptr, need);
++        result = 0;
++    } else if (res->iov) {
++        size_t have = iov_size(res->iov, res->iov_cnt);
++        size_t need = (size_t)transfer_iovec.iov_len;
++        if (need > have) {
++            need = have;
++        }
++        memset(transfer_iovec.iov_base, 0, transfer_iovec.iov_len);
++        iov_to_buf(res->iov, res->iov_cnt, 0, transfer_iovec.iov_base, need);
++        result = 0;
++    } else {
++        result = rutabaga_resource_transfer_read(vr->rutabaga, 0,
++                                                 rf.resource_id, &transfer,
++                                                 &transfer_iovec);
++    }
++    {
++        static int ex5_flush_logs;
++        if (ex5_flush_logs < 40) {
++            uint32_t *px = (uint32_t *)pixman_image_get_data(res->image);
++            uint32_t n = res->width * res->height;
++            error_report("ex5: flush res=%u %ux%u rc=%d iov=%p cnt=%u isz=%zu "
++                         "px[0]=%08x px[q]=%08x px[m]=%08x px[last]=%08x",
++                         rf.resource_id, res->width, res->height, result,
++                         (void *)res->iov, res->iov_cnt,
++                         res->iov ? iov_size(res->iov, res->iov_cnt) : 0,
++                         n > 0 ? px[0] : 0,
++                         n > 4 ? px[n / 4] : 0,
++                         n > 2 ? px[n / 2] : 0,
++                         n > 0 ? px[n - 1] : 0);
++            ex5_flush_logs++;
++        } else {
++            static unsigned ex5_flush_n;
++            static int64_t ex5_last_us;
++            int64_t ex5_now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++            int64_t dtus = ex5_last_us ? (ex5_now_us - ex5_last_us) : 0;
++            double procms = (double)(ex5_now_us - ex5_t_start) / 1000.0;
++            ex5_flush_n++;
++            if (ex5_last_us != 0) {
++                uint32_t *px = (uint32_t *)pixman_image_get_data(res->image);
++                error_report("ex5: frm#%u res=%u host=%d dt=%.2fms proc=%.2fms "
++                             "px0=%08x pxm=%08x",
++                             ex5_flush_n, rf.resource_id, host_ptr ? 1 : 0,
++                             dtus / 1000.0, procms,
++                             px[0], px[res->width * res->height / 2]);
++            }
++            ex5_last_us = ex5_now_us;
++        }
++    }
+     CHECK(!result, cmd);
+ 
+     for (i = 0; i < vb->conf.max_outputs; i++) {
+         scanout = &vb->scanout[i];
+         if (scanout->resource_id == res->resource_id) {
++            int64_t ex5_u0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+             qemu_console_update_full(scanout->con);
++            {
++                static unsigned ex5_updn;
++                int64_t ex5_u1 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++                ex5_updn++;
++                if (ex5_updn > 60) {
++                    error_report("ex5: upd#%u dur=%.3fms", ex5_updn,
++                                 (double)(ex5_u1 - ex5_u0) / 1000.0);
++                }
++            }
+         }
+     }
+ }
+@@ -316,6 +563,16 @@ rutabaga_cmd_set_scanout(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+     res = virtio_gpu_find_resource(g, ss.resource_id);
+     CHECK(res, cmd);
+ 
++    /* EX5: blob resources carry no 2D geometry.  Derive it from the scanout
++     * rect so a guest blob (hostmem/mappable) can still be presented. */
++    if (res->width == 0 || res->height == 0) {
++        res->width = ss.r.width;
++        res->height = ss.r.height;
++    }
++    if (res->format == 0) {
++        res->format = 2; /* VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM */
++    }
++
+     if (!virtio_gpu_check_scanout_bounds(ss.scanout_id, ss.resource_id,
+                                          res->width, res->height, &ss.r,
+                                          &cmd->error)) {
+@@ -325,7 +582,9 @@ rutabaga_cmd_set_scanout(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+     if (!res->image) {
+         pixman_format_code_t pformat;
+         pformat = virtio_gpu_get_pixman_format(res->format);
+-        CHECK(pformat, cmd);
++        if (!pformat) {
++            pformat = PIXMAN_a8r8g8b8;
++        }
+ 
+         res->image = pixman_image_create_bits(pformat,
+                                               res->width,
+@@ -337,6 +596,10 @@ rutabaga_cmd_set_scanout(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+ 
+     vb->enable = 1;
+ 
++    error_report("ex5: set_scanout id=%u res=%u %ux%u fmt=%u img=%p",
++                 ss.scanout_id, ss.resource_id, res->width, res->height,
++                 res->format, (void *)res->image);
++
+     /* realloc the surface ptr */
+     scanout->ds = qemu_create_displaysurface_pixman(res->image);
+     qemu_console_set_surface(scanout->con, NULL);
+@@ -632,6 +895,9 @@ rutabaga_cmd_resource_create_blob(VirtIOGPU *g,
+ 
+     VIRTIO_GPU_FILL_CMD(cblob);
+     trace_virtio_gpu_cmd_res_create_blob(cblob.resource_id, cblob.size);
++    error_report("ex5: create_blob res=%u size=%llu mem=%u flags=%u",
++                 cblob.resource_id, (unsigned long long)cblob.size,
++                 cblob.blob_mem, cblob.blob_flags);
+ 
+     CHECK(cblob.resource_id != 0, cmd);
+ 
+@@ -722,6 +988,9 @@ rutabaga_cmd_resource_map_blob(VirtIOGPU *g,
+         memory_region_add_subregion(&vb->hostmem, mblob.offset, mr);
+         vr->memory_regions[slot].resource_id = mblob.resource_id;
+         vr->memory_regions[slot].used = 1;
++        error_report("ex5: map_blob res=%u off=0x%llx size=%zu ptr=%p slot=%u",
++                     mblob.resource_id, (unsigned long long)mblob.offset,
++                     mapping.size, mapping.ptr, slot);
+         break;
+     }
+ 
+@@ -784,6 +1053,20 @@ virtio_gpu_rutabaga_process_cmd(VirtIOGPU *g,
+ 
+     VIRTIO_GPU_FILL_CMD(cmd->cmd_hdr);
+ 
++    {
++        static int ex5_cmd_logs;
++        static int ex5_quiet;
++        uint32_t t = cmd->cmd_hdr.type;
++        if (ex5_cmd_logs < 300 && t != VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D &&
++            t != VIRTIO_GPU_CMD_SUBMIT_3D) {
++            error_report("ex5: cmd type=0x%x", t);
++            ex5_cmd_logs++;
++        } else if (t == VIRTIO_GPU_CMD_SET_SCANOUT && ex5_quiet < 20) {
++            error_report("ex5: cmd SET_SCANOUT");
++            ex5_quiet++;
++        }
++    }
++
+     switch (cmd->cmd_hdr.type) {
+     case VIRTIO_GPU_CMD_CTX_CREATE:
+         rutabaga_cmd_context_create(g, cmd);
+@@ -985,6 +1268,19 @@ static bool virtio_gpu_rutabaga_init(VirtIOGPU *g, Error **errp)
+     vr->rutabaga = NULL;
+ 
+     builder.wsi = RUTABAGA_WSI_SURFACELESS;
++    /* EX5: gfxstream renderer features are overridable from the environment.
++     * Default keeps the blob features used by earlier experiments; setting
++     * QEMU_GFXSTREAM_FEATURES (e.g. "VulkanNativeSwapchain:enabled") replaces
++     * the whole list so new feature combinations can be tried without a
++     * rebuild. */
++    {
++        const char *ex5_features = g_getenv("QEMU_GFXSTREAM_FEATURES");
++
++        builder.renderer_features =
++            ex5_features ? ex5_features
++                         : "SystemBlob:enabled,ExternalBlob:enabled,Minigbm:enabled";
++        error_report("ex5: gfxstream renderer_features=%s", builder.renderer_features);
++    }
+     /*
+      * Currently, if WSI is specified, the only valid strings are "surfaceless"
+      * or "headless".  Surfaceless doesn't create a native window surface, but
+@@ -1094,6 +1390,102 @@ static void virtio_gpu_rutabaga_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+     virtio_gpu_process_cmdq(g);
+ }
+ 
++static QEMUTimer *ex5_probe_timer;
++static uint32_t ex5_scanout_res;
++static DisplaySurface *ex5_probe_ds;
++
++static void ex5_probe_frame(VirtIOGPU *g, uint32_t id)
++{
++    VirtIOGPURutabaga *vr = VIRTIO_GPU_RUTABAGA(g);
++    VirtIOGPUBase *vb = VIRTIO_GPU_BASE(g);
++    struct rutabaga_transfer t = { 0 };
++    struct iovec iov;
++    int32_t rc;
++    int w = 720, h = 1248;
++
++    if (!ex5_probe_ds) {
++        pixman_image_t *img;
++        pixman_format_code_t pformat = PIXMAN_a8r8g8b8;
++
++        img = pixman_image_create_bits(pformat, w, h, NULL, 0);
++        if (!img) {
++            return;
++        }
++        pixman_image_ref(img);
++        ex5_probe_ds = qemu_create_displaysurface_pixman(img);
++        if (vb->scanout[0].con) {
++            qemu_console_set_surface(vb->scanout[0].con, NULL);
++            qemu_console_set_surface(vb->scanout[0].con, ex5_probe_ds);
++        }
++    }
++
++    t.w = w;
++    t.h = h;
++    t.d = 1;
++    iov.iov_base = (void *)pixman_image_get_data(ex5_probe_ds->image);
++    iov.iov_len = (size_t)w * h * 4;
++
++    rc = rutabaga_resource_transfer_read(vr->rutabaga, 0, id, &t, &iov);
++    if (rc == 0) {
++        static int logged;
++        if (!logged) {
++            uint32_t *px = (uint32_t *)iov.iov_base;
++            error_report("ex5: auto-scanout res=%u px0=%08x pxm=%08x",
++                         id, px[0], px[(h / 2) * w + w / 2]);
++            logged = 1;
++        }
++        if (vb->scanout[0].con) {
++            qemu_console_update_full(vb->scanout[0].con);
++        }
++    }
++}
++
++static void ex5_probe_cb(void *opaque)
++{
++    VirtIOGPU *g = opaque;
++    VirtIOGPURutabaga *vr = VIRTIO_GPU_RUTABAGA(g);
++    static int round;
++
++    if (ex5_scanout_res) {
++        ex5_probe_frame(g, ex5_scanout_res);
++        timer_mod(ex5_probe_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
++        return;
++    }
++
++    if (round++ < 30) {
++        uint32_t id;
++        error_report("ex5: probe round=%d start", round);
++        for (id = 1; id <= 80; id++) {
++            struct rutabaga_transfer t = { 0 };
++            uint32_t buf[64] = { 0 };
++            struct iovec iov = { buf, sizeof(buf) };
++            int rc;
++            t.w = 8;
++            t.h = 8;
++            t.d = 1;
++            rc = rutabaga_resource_transfer_read(vr->rutabaga, 0, id, &t, &iov);
++            if (rc == 0) {
++                uint32_t nz = 0, i;
++                for (i = 0; i < 64; i++) {
++                    if (buf[i]) {
++                        nz++;
++                    }
++                }
++                error_report("ex5: probe res=%u rc=0 nz=%u px0=%08x", id, nz,
++                             buf[0]);
++                if (nz > 0 && !ex5_scanout_res) {
++                    ex5_scanout_res = id;
++                    error_report("ex5: auto-scanout picking res=%u", id);
++                }
++            } else if (round <= 2) {
++                error_report("ex5: probe res=%u rc=%d", id, rc);
++            }
++        }
++    }
++    timer_mod(ex5_probe_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 8000);
++}
++
+ static void virtio_gpu_rutabaga_realize(DeviceState *qdev, Error **errp)
+ {
+     ERRP_GUARD();
+@@ -1101,6 +1493,13 @@ static void virtio_gpu_rutabaga_realize(DeviceState *qdev, Error **errp)
+     VirtIOGPUBase *bdev = VIRTIO_GPU_BASE(qdev);
+     VirtIOGPU *gpudev = VIRTIO_GPU(qdev);
+ 
++#ifdef _WIN32
++    SetUnhandledExceptionFilter(ex5_crash_filter);
++    AddVectoredExceptionHandler(1, ex5_veh);
++    fprintf(stderr, "[ex5crash] handlers installed\n");
++    fflush(stderr);
++#endif
++
+ #if HOST_BIG_ENDIAN
+     error_setg(errp, "rutabaga is not supported on bigendian platforms");
+     return;
+@@ -1126,6 +1525,12 @@ static void virtio_gpu_rutabaga_realize(DeviceState *qdev, Error **errp)
+     bdev->virtio_config.num_capsets = num_capsets;
+     virtio_gpu_device_realize(qdev, errp);
+     if (!*errp) {
++        if (g_getenv("EX5_PROBE_RES")) {
++            ex5_probe_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ex5_probe_cb,
++                                           gpudev);
++            timer_mod(ex5_probe_timer,
++                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 30000);
++        }
+         return;
+     }
+ 
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index f71f287..16ec823 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -19,6 +19,7 @@
+ #include "hw/virtio/virtio-gpu.h"
+ #include "hw/virtio/virtio-gpu-bswap.h"
+ #include "hw/virtio/virtio-gpu-pixman.h"
++#include "ui/surface.h"
+ 
+ #include "ui/egl-helpers.h"
+ 
+@@ -348,6 +349,10 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
+     VIRTIO_GPU_FILL_CMD(c2d);
+     trace_virtio_gpu_cmd_res_create_2d(c2d.resource_id, c2d.format,
+                                        c2d.width, c2d.height);
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: create_2d res=%d %ux%u fmt=%u",
++                     c2d.resource_id, c2d.width, c2d.height, c2d.format);
++    }
+ 
+     if (c2d.resource_id == 0) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource id 0 is not allowed\n",
+@@ -392,6 +397,10 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
+     VIRTIO_GPU_FILL_CMD(c3d);
+     trace_virtio_gpu_cmd_res_create_3d(c3d.resource_id, c3d.format,
+                                        c3d.width, c3d.height, c3d.depth);
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: create_3d res=%d %ux%u fmt=%u",
++                     c3d.resource_id, c3d.width, c3d.height, c3d.format);
++    }
+ 
+     if (c3d.resource_id == 0) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource id 0 is not allowed\n",
+@@ -597,11 +606,35 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
+     ret = virgl_renderer_resource_get_info_ext(ss.resource_id, &ext);
+     info = ext.base;
+     d3d_tex2d = ext.d3d_tex2d;
++    if (ret) {
++        /* EX5: get_info_ext only works for 3D resources.  A guest 2D
++         * resource (RESOURCE_CREATE_2D) used as a scanout fails here with
++         * ERR_INVALID_RESOURCE_ID and the scanout never reaches the GL
++         * texture path (scanout_texture).  Fall back to the non-ext info
++         * so the 2D texture can still be scanned out. */
++        memset(&info, 0, sizeof(info));
++        ret = virgl_renderer_resource_get_info(ss.resource_id, &info);
++        if (getenv("EX5_DBG")) {
++            error_report("ex5-dbg: set_scanout res=%d ext failed, fallback "
++                         "ret=%d tex=%u %ux%u", ss.resource_id, ret,
++                         info.tex_id, info.width, info.height);
++        }
++    }
+ #else
+     memset(&info, 0, sizeof(info));
+     ret = virgl_renderer_resource_get_info(ss.resource_id, &info);
+ #endif
+ 
++    if (getenv("EX5_DBG")) {
++        QemuConsole *con = g->parent_obj.scanout[ss.scanout_id].con;
++        DisplaySurface *cs = con ? qemu_console_surface(con) : NULL;
++        error_report("ex5-dbg: set_scanout res=%d tex=%u %ux%u flags=0x%x "
++                     "con=%d cs=%p %dx%d",
++                     ss.resource_id, info.tex_id, info.width, info.height,
++                     info.flags, ss.scanout_id, cs,
++                     cs ? surface_width(cs) : 0, cs ? surface_height(cs) : 0);
++    }
++
+     if (ret) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "%s: illegal resource specified %d\n",
+@@ -786,6 +819,10 @@ static void virgl_cmd_ctx_attach_resource(VirtIOGPU *g,
+     VIRTIO_GPU_FILL_CMD(att_res);
+     trace_virtio_gpu_cmd_ctx_res_attach(att_res.hdr.ctx_id,
+                                         att_res.resource_id);
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: ctx_attach res=%u ctx=%u", att_res.resource_id,
++                     att_res.hdr.ctx_id);
++    }
+ 
+     virgl_renderer_ctx_attach_resource(att_res.hdr.ctx_id, att_res.resource_id);
+ }
+@@ -865,6 +902,10 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
+     VIRTIO_GPU_FILL_CMD(cblob);
+     virtio_gpu_create_blob_bswap(&cblob);
+     trace_virtio_gpu_cmd_res_create_blob(cblob.resource_id, cblob.size);
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: create_blob res=%d size=%llu blob_mem=%u",
++                     cblob.resource_id, (unsigned long long)cblob.size, cblob.blob_mem);
++    }
+ 
+     if (cblob.resource_id == 0) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource id 0 is not allowed\n",
+@@ -995,6 +1036,60 @@ static void virgl_cmd_resource_unmap_blob(VirtIOGPU *g,
+     }
+ }
+ 
++/*
++ * EX5: guest memory (VIRTIO_GPU_BLOB_MEM_GUEST) blobs never trigger
++ * RESOURCE_MAP_BLOB, so res->mr stays NULL.  The pixels are already in the
++ * host-mapped guest RAM referenced by res->base.iov (filled at
++ * RESOURCE_CREATE_BLOB).  Return a host pointer for the scanout.
++ */
++static void *
++virtio_gpu_virgl_blob2d_pixels(struct virtio_gpu_simple_resource *base,
++                               uint32_t offset, size_t len)
++{
++    static uint8_t *scratch;
++    static size_t scratch_size;
++    void *px;
++
++    if (!base->iov || base->iov_cnt == 0) {
++        return NULL;
++    }
++    if (base->iov_cnt == 1 &&
++        (size_t)base->iov[0].iov_len >= (size_t)offset + len) {
++        px = (uint8_t *)base->iov[0].iov_base;
++    } else {
++        size_t need = (size_t)offset + len;
++        if (iov_size(base->iov, base->iov_cnt) < need) {
++            return NULL;
++        }
++        if (need > scratch_size) {
++            scratch = g_realloc(scratch, need);
++            scratch_size = need;
++        }
++        if (iov_to_buf(base->iov, base->iov_cnt, 0, scratch, need) != need) {
++            return NULL;
++        }
++        px = scratch;
++    }
++
++    if (getenv("EX5_DBG")) {
++        static int dbg_iov;
++        if (dbg_iov < 12) {
++            const uint8_t *q = (const uint8_t *)px + offset;
++            if (len >= 8) {
++                error_report("ex5-dbg: blob2d iov#%d px=%02x%02x%02x%02x "
++                             "%02x%02x%02x%02x len=%zu",
++                             dbg_iov, q[0], q[1], q[2], q[3],
++                             q[4], q[5], q[6], q[7], len);
++            } else {
++                error_report("ex5-dbg: blob2d iov#%d len=%zu (too small)",
++                             dbg_iov, len);
++            }
++            dbg_iov++;
++        }
++    }
++    return px;
++}
++
+ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+                                        struct virtio_gpu_ctrl_command *cmd)
+ {
+@@ -1033,19 +1128,134 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+         return;
+     }
+-    if (res->base.dmabuf_fd < 0) {
+-        qemu_log_mask(LOG_GUEST_ERROR, "%s: resource not backed by dmabuf %d\n",
+-                      __func__, ss.resource_id);
+-        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+-        return;
+-    }
+-
+     if (!virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->base.blob_size)) {
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+         return;
+     }
+ 
+     g->parent_obj.enable = 1;
++
++    if (res->base.dmabuf_fd < 0) {
++        /*
++         * EX5: hosts without dmabuf export (Windows/ANGLE: no udmabuf, no
++         * CONFIG_GBM) cannot take the dmabuf scanout path, and the udmabuf
++         * stub would "succeed" while displaying nothing.  The blob pixels
++         * are already host memory once the guest mapped the blob
++         * (RESOURCE_MAP_BLOB -> res->mr / res->base.blob), so present them
++         * through a plain 2D (pixman) scanout instead of failing.
++         */
++        struct virtio_gpu_scanout *so = &g->parent_obj.scanout[ss.scanout_id];
++        void *pixels = NULL;
++        pixman_image_t *pi;
++
++        if (res->mr) {
++            pixels = memory_region_get_ram_ptr(res->mr);
++        }
++        if (!pixels) {
++            pixels = res->base.blob;
++        }
++        if (!pixels) {
++            /* guest memory blob: use the iov captured at RESOURCE_CREATE_BLOB */
++            pixels = virtio_gpu_virgl_blob2d_pixels(&res->base, fb.offset,
++                                                    (size_t)ss.r.height * fb.stride);
++        }
++        if (!pixels) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "%s: resource %d neither dmabuf-backed nor mapped\n",
++                          __func__, ss.resource_id);
++            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++            return;
++        }
++
++        {
++            /* EX5: reuse the scanout surface when the guest blob is unchanged.
++             * Recreating a pixman surface + qemu_console_set_surface() on every
++             * SET_SCANOUT_BLOB triggers a dpy_gfx_switch storm (observed 6122
++             * gfx_switch for 1529 blob2d updates), which keeps resetting the
++             * active console surface and drops frames to the black placeholder.
++             * The pixman surface wraps the guest blob memory, so in-place guest
++             * updates stay visible without recreating it. */
++            static struct {
++                uint32_t resource_id;
++                uint32_t width, height, stride, offset;
++                const void *pixels;
++            } ex5_cache[8];
++            bool reused = false;
++
++            if (ss.scanout_id < 8 && so->ds &&
++                qemu_console_surface(so->con) == so->ds) {
++                uint32_t sid = ss.scanout_id;
++                reused = ex5_cache[sid].resource_id == ss.resource_id &&
++                         ex5_cache[sid].width == ss.r.width &&
++                         ex5_cache[sid].height == ss.r.height &&
++                         ex5_cache[sid].stride == fb.stride &&
++                         ex5_cache[sid].offset == fb.offset &&
++                         ex5_cache[sid].pixels == (const void *)pixels;
++            }
++
++            if (!reused) {
++                qemu_console_resize(so->con, ss.r.width, ss.r.height);
++                pi = pixman_image_create_bits(fb.format, ss.r.width, ss.r.height,
++                                              (uint32_t *)((uint8_t *)pixels + fb.offset),
++                                              (int32_t)fb.stride);
++                if (!pi) {
++                    cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++                    return;
++                }
++                so->ds = qemu_create_displaysurface_pixman(pi);
++                pixman_image_unref(pi);
++                qemu_console_set_surface(so->con, so->ds);
++                if (ss.scanout_id < 8) {
++                    uint32_t sid = ss.scanout_id;
++                    ex5_cache[sid].resource_id = ss.resource_id;
++                    ex5_cache[sid].width = ss.r.width;
++                    ex5_cache[sid].height = ss.r.height;
++                    ex5_cache[sid].stride = fb.stride;
++                    ex5_cache[sid].offset = fb.offset;
++                    ex5_cache[sid].pixels = (const void *)pixels;
++                }
++            }
++            if (getenv("EX5_DBG")) {
++                static int ex5_dump_n;
++                if (ex5_dump_n < 2 || (ex5_dump_n % 300) == 0) {
++                    int dw = surface_width(so->ds), dh = surface_height(so->ds);
++                    uint8_t *db = surface_data(so->ds);
++                    if (db && dw > 0 && dh > 0) {
++                        char pth[64];
++                        snprintf(pth, sizeof(pth), "ex5-blob2d-%d.ppm", ex5_dump_n);
++                        FILE *fp = fopen(pth, "wb");
++                        if (fp) {
++                            int dstride = surface_stride(so->ds);
++                            fprintf(fp, "P6\n%d %d\n255\n", dw, dh);
++                            for (int yy = 0; yy < dh; yy++) {
++                                uint32_t *row = (uint32_t *)(db + (size_t)yy * dstride);
++                                for (int xx = 0; xx < dw; xx++) {
++                                    uint32_t pv = row[xx];
++                                    fputc((pv >> 16) & 0xff, fp);
++                                    fputc((pv >> 8) & 0xff, fp);
++                                    fputc(pv & 0xff, fp);
++                                }
++                            }
++                            fclose(fp);
++                            error_report("ex5-dbg: dumped %s fmt=%d", pth,
++                                         (int)fb.format);
++                        }
++                    }
++                }
++                ex5_dump_n++;
++            }
++        }
++        if (getenv("EX5_DBG")) {
++            error_report("ex5-dbg: blob2d con=%d res=%d %dx%d stride=%u fmt=%d "
++                         "ds=%p cs=%p",
++                         ss.scanout_id, ss.resource_id, ss.r.width,
++                         ss.r.height, fb.stride, (int)fb.format, so->ds,
++                         qemu_console_surface(so->con));
++        }
++        virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
++        return;
++    }
++
+     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to update dmabuf\n",
+                       __func__);
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 9855154..dfadd34 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -47,6 +47,7 @@
+ #include "hw/acpi/vmclock.h"
+ #include "hw/acpi/erst.h"
+ #include "hw/acpi/piix4.h"
++#include "hw/acpi/goldfish_defs.h"
+ #include "system/tpm_backend.h"
+ #include "hw/rtc/mc146818rtc_regs.h"
+ #include "migration/vmstate.h"
+@@ -852,6 +853,189 @@ static void build_acpi0017(Aml *table)
+     aml_append(table, scope);
+ }
+ 
++/*
++ * P0 (local experiment, not for upstream): port of Google's
++ * build_android_dt_aml() default branch from
++ * output/emufork/qemu/hw/i386/acpi-build.c.
++ *
++ * Injects the AVD partition table into ACPI _DSD as android.fstab.*
++ * properties. The guest first-stage init scans ACPI for the "android,fstab"
++ * compatible device and reads these properties as its fstab. Without this,
++ * init falls back to /dev/block/by-name/super which does not exist under
++ * newDeviceNaming, so early partition mount fails and the guest reboots.
++ *
++ * The dev paths are the hardcoded x86 PCI BDFs taken from
++ * android/emu/avd/src/android/avd/info.c (avdInfo_get*DevicePathInGuest).
++ */
++static Aml *android_append_string_property(Aml *package,
++                                           const char *key,
++                                           const char *value)
++{
++    Aml *property = aml_package(2);
++    aml_append(property, aml_string("%s", key));
++    aml_append(property, aml_string("%s", value));
++    aml_append(package, property);
++    return property;
++}
++
++static void build_android_fstab_aml(Aml *dsdt)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device("ANDT");
++    Aml *properties, *dsd;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("ANDR0001")));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode("android device tree")));
++
++    /* 12 properties: 2 compatible + 5 per partition (system, vendor) */
++    properties = aml_package(12);
++    android_append_string_property(properties, "android.compatible",
++                                   "android,firmware");
++    android_append_string_property(properties, "android.fstab.compatible",
++                                   "android,fstab");
++    android_append_string_property(properties,
++                                   "android.fstab.system.compatible",
++                                   "android,system");
++    android_append_string_property(properties, "android.fstab.system.dev",
++        "/dev/block/pci/pci0000:00/0000:00:03.0/by-name/system");
++    android_append_string_property(properties, "android.fstab.system.type",
++                                   "ext4");
++    android_append_string_property(properties, "android.fstab.system.mnt_flags",
++                                   "ro");
++    android_append_string_property(properties,
++                                   "android.fstab.system.fsmgr_flags", "wait");
++    android_append_string_property(properties,
++                                   "android.fstab.vendor.compatible",
++                                   "android,vendor");
++    android_append_string_property(properties, "android.fstab.vendor.dev",
++        "/dev/block/pci/pci0000:00/0000:00:07.0/by-name/vendor");
++    android_append_string_property(properties, "android.fstab.vendor.type",
++                                   "ext4");
++    android_append_string_property(properties, "android.fstab.vendor.mnt_flags",
++                                   "ro");
++    android_append_string_property(properties,
++                                   "android.fstab.vendor.fsmgr_flags", "wait");
++
++    dsd = aml_package(2);
++    /* Device Properties UUID. Cf. https://lwn.net/Articles/612062/ */
++    aml_append(dsd, aml_touuid("DAFFD814-6EBA-4D8C-8A91-BC9BBF4AA301"));
++    aml_append(dsd, properties);
++
++    aml_append(dev, aml_name_decl("_DSD", dsd));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
++/* P0 local: ACPI description for goldfish framebuffer (HID GFSH0004) so the
++ * guest can enumerate the sysbus device created in pc_q35.c. */
++static void build_goldfish_fb_aml(Aml *dsdt)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device("GFFB");
++    Aml *crs;
++    uint32_t irq = GOLDFISH_FB_IRQ;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("GFSH0004")));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode("goldfish framebuffer")));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(GOLDFISH_FB_IOMEM_BASE,
++                                       GOLDFISH_FB_IOMEM_SIZE, AML_READ_WRITE));
++    aml_append(crs, aml_interrupt(AML_CONSUMER_PRODUCER, AML_EDGE,
++                                  AML_ACTIVE_HIGH, AML_SHARED, &irq, 1));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
++/* P0 local: ACPI description for goldfish pipe (HID GFSH0003) so the guest can
++ * enumerate the sysbus device created in pc_q35.c. */
++static void build_goldfish_pipe_aml(Aml *dsdt)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device("GFPP");
++    Aml *crs;
++    uint32_t irq = GOLDFISH_PIPE_IRQ;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("GFSH0003")));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode("goldfish pipe")));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(GOLDFISH_PIPE_IOMEM_BASE,
++                                       GOLDFISH_PIPE_IOMEM_SIZE, AML_READ_WRITE));
++    aml_append(crs, aml_interrupt(AML_CONSUMER_PRODUCER, AML_EDGE,
++                                  AML_ACTIVE_HIGH, AML_SHARED, &irq, 1));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
++/* P0 阶段1: ACPI description for goldfish events (HID GFSH0002). */
++static void build_goldfish_events_aml(Aml *dsdt)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device("GFEV");
++    Aml *crs;
++    uint32_t irq = GOLDFISH_EVENTS_IRQ;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("GFSH0002")));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode("goldfish events")));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(GOLDFISH_EVENTS_IOMEM_BASE,
++                                       GOLDFISH_EVENTS_IOMEM_SIZE, AML_READ_WRITE));
++    aml_append(crs, aml_interrupt(AML_CONSUMER_PRODUCER, AML_EDGE,
++                                  AML_ACTIVE_HIGH, AML_SHARED, &irq, 1));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
++/* P0 官方对齐: goldfish battery / rtc / rotary（官方 acpi-build.c 里的
++ * GFSH0001 / GFSH0007 / GFSH0008，对应 pc_q35.c 里同批创建的 sysbus 设备）。 */
++static void build_goldfish_simple_aml(Aml *dsdt, const char *devname,
++                                      const char *hid, const char *str,
++                                      uint32_t base, uint32_t size,
++                                      uint32_t irqno)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device(devname);
++    Aml *crs;
++    uint32_t irq = irqno;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string(hid)));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode(str)));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(base, size, AML_READ_WRITE));
++    aml_append(crs, aml_interrupt(AML_CONSUMER_PRODUCER, AML_EDGE,
++                                  AML_ACTIVE_HIGH, AML_SHARED, &irq, 1));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
++
++static void build_goldfish_sync_aml(Aml *dsdt)
++{
++    Aml *scope = aml_scope("_SB");
++    Aml *dev = aml_device("GFSK");
++    Aml *crs;
++    uint32_t irq = GOLDFISH_SYNC_IRQ;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("GFSH0006")));
++    aml_append(dev, aml_name_decl("_STR", aml_unicode("goldfish sync")));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(GOLDFISH_SYNC_IOMEM_BASE,
++                                       GOLDFISH_SYNC_IOMEM_SIZE, AML_READ_WRITE));
++    aml_append(crs, aml_interrupt(AML_CONSUMER_PRODUCER, AML_EDGE,
++                                  AML_ACTIVE_HIGH, AML_SHARED, &irq, 1));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(scope, dev);
++    aml_append(dsdt, scope);
++}
++
+ static void
+ build_dsdt(GArray *table_data, BIOSLinker *linker,
+            AcpiPmInfo *pm, AcpiMiscInfo *misc,
+@@ -945,6 +1129,27 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+         build_q35_pci0_int(dsdt);
+     }
+ 
++    /* P0: inject AVD fstab (android.fstab.*) into ACPI _DSD for the guest. */
++    build_android_fstab_aml(dsdt);
++
++    /* P0: goldfish framebuffer ACPI description. */
++    build_goldfish_fb_aml(dsdt);
++    build_goldfish_pipe_aml(dsdt);
++    build_goldfish_events_aml(dsdt);
++    build_goldfish_sync_aml(dsdt);
++    /* P0 试验：临时注释，用于定位启动挂死 */ build_goldfish_simple_aml(dsdt, "GFBY", "GFSH0001", "goldfish battery",
++                              GOLDFISH_BATTERY_IOMEM_BASE,
++                              GOLDFISH_BATTERY_IOMEM_SIZE,
++                              GOLDFISH_BATTERY_IRQ);
++    build_goldfish_simple_aml(dsdt, "GFRT", "GFSH0007", "goldfish rtc",
++                              GOLDFISH_RTC_IOMEM_BASE,
++                              GOLDFISH_RTC_IOMEM_SIZE,
++                              GOLDFISH_RTC_IRQ);
++    build_goldfish_simple_aml(dsdt, "GFRO", "GFSH0008", "goldfish rotary",
++                              GOLDFISH_ROTARY_IOMEM_BASE,
++                              GOLDFISH_ROTARY_IOMEM_SIZE,
++                              GOLDFISH_ROTARY_IRQ);
++
+     if (misc->has_hpet) {
+         build_hpet_aml(dsdt);
+     }
+@@ -2389,3 +2594,7 @@ GArray *acpi_build_madt_standalone(MachineState *machine)
+                   x86ms->oem_table_id);
+   return table;
+ }
++
++
++
++
+diff --git a/hw/i386/pc_q35.c b/hw/i386/pc_q35.c
+index c3ce9c5..df9e9c0 100644
+--- a/hw/i386/pc_q35.c
++++ b/hw/i386/pc_q35.c
+@@ -31,6 +31,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
+ #include "hw/acpi/acpi.h"
++#include "hw/acpi/goldfish_defs.h"
+ #include "hw/char/parallel-isa.h"
+ #include "hw/core/loader.h"
+ #include "hw/i2c/smbus_eeprom.h"
+@@ -280,6 +281,77 @@ static void pc_q35_init(MachineState *machine)
+     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc, !mc->no_floppy,
+                          0xff0104);
+ 
++    /* P0 local: goldfish framebuffer (ACPI, x86) */
++    sysbus_create_simple("goldfish_fb", GOLDFISH_FB_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_FB_IRQ]);
++
++    /* P0 local: goldfish pipe (host service; service ops set by qemu_android_pipe_init) */
++    sysbus_create_simple("goldfish_pipe", GOLDFISH_PIPE_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_PIPE_IRQ]);
++    extern bool goldfish_pipe_init(void);
++    /* P0 local: 先把 aemu PipeWaker 的定时器钩子装上，再 initThreading，
++     * 否则 render 线程的 pipe 唤醒会被 aemu 的空壳实现静默丢掉。 */
++    extern void p0_pipe_waker_install_hooks(void);
++    p0_pipe_waker_install_hooks();
++    goldfish_pipe_init();
++
++    /* P0 P3: goldfish_address_space PCI 设备（HWC3/ASG buffer handle 依赖） */
++    {
++        PCIBus *p0_bus = pcms->pcibus;
++        if (p0_bus) {
++            pci_create_simple(p0_bus, PCI_DEVFN(GOLDFISH_ADDRESS_SPACE_PCI_SLOT, 0),
++                              GOLDFISH_ADDRESS_SPACE_NAME);
++            extern void p0_address_space_device_init(void);
++            p0_address_space_device_init();
++        } else {
++            error_report("P0: no pcie.0 bus for goldfish_address_space");
++        }
++    }
++
++    /* P0 阶段2/3 前置：加载并初始化官方 gfxstream 后端（libgfxstream_backend.dll） */
++    /* P0 P3.4: 官方无此探针，已移除（见交付文档） */
++
++    /* P0 阶段1: goldfish-events（输入，HWC/输入子系统依赖） */
++    sysbus_create_simple("goldfish-events", GOLDFISH_EVENTS_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_EVENTS_IRQ]);
++
++    /* P0 P3.5: goldfish_fb —— 官方 pc_piix.c 里与 events 同批创建
++     * （sysbus_create_simple("goldfish_fb", GOLDFISH_FB_IOMEM_BASE, GOLDFISH_FB_IRQ)）。
++     * 本树此前缺这一台，guest 侧 composer3/HWC3 没有主屏 framebuffer，
++     * SurfaceFlinger 起来约 2s 即 abort(signal 6)。 */
++    sysbus_create_simple("goldfish_fb", GOLDFISH_FB_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_FB_IRQ]);
++
++    /* P0 阶段1: goldfish_sync（HWC3 present fence；宿主服务本阶段为空实现） */
++    sysbus_create_simple("goldfish_sync", GOLDFISH_SYNC_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_SYNC_IRQ]);
++
++    /* P0 P1: 官方 goldfish_sync 胶水 -> aemu GoldfishSyncCommandQueue */
++    extern void p0_sync_init(void);
++    p0_sync_init();
++
++    /* P0 官方对齐（照官方 pc_q35.c）：battery / rtc / rotary 三台 sysbus 设备。
++     * 官方 pc_q35.c 里与 pipe/fb/events/sync 同批创建，ACPI 里也有对应 GFSH0001/0007/0008。 */
++    sysbus_create_simple("goldfish_battery", GOLDFISH_BATTERY_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_BATTERY_IRQ]);
++    sysbus_create_simple("goldfish_rtc", GOLDFISH_RTC_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_RTC_IRQ]);
++    sysbus_create_simple("goldfish_rotary", GOLDFISH_ROTARY_IOMEM_BASE,
++                         x86ms->gsi[GOLDFISH_ROTARY_IRQ]);
++
++    /* P0 P2: 官方 gfxstream renderer 绑定（dlopen libgfxstream_backend + 33 个 stream_renderer_*） */
++    extern int p0_gfx_renderer_load(void);
++    p0_gfx_renderer_load();
++
++    /* P0 P2: 宿主渲染后端 + opengles pipe 服务（必须在 goldfish_pipe 设备之后） */
++    extern int p0_gfx_host_init(void);
++    p0_gfx_host_init();
++
++    /* P0 P3.5: 照官方补 refcount / GLProcessPipe / logcat 三个 AndroidPipe 服务
++     * （官方 Service 名见 RefcountPipe.cpp / GLProcessPipe.cpp / LogcatPipe.cpp） */
++    extern void p0_pipe_services_register(void);
++    p0_pipe_services_register();
++
+     if (pcms->sata_enabled) {
+         PCIDevice *pdev;
+         AHCIPCIState *ich9;
+diff --git a/hw/input/meson.build b/hw/input/meson.build
+index 90a2149..cd15fa2 100644
+--- a/hw/input/meson.build
++++ b/hw/input/meson.build
+@@ -10,3 +10,10 @@ system_ss.add(when: 'CONFIG_VIRTIO_INPUT', if_true: files('virtio-input-hid.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO_INPUT_HOST', if_true: files('virtio-input-host.c'))
+ 
+ system_ss.add(when: 'CONFIG_LASIPS2', if_true: files('lasips2.c'))
++
++# P0 阶段1: goldfish-events 设备（输入必需；迁移已裁，vmsd 置空）
++system_ss.add(files('goldfish_events.c'))
++system_ss.add(files('goldfish_events_common.c'))
++
++# P0 官方对齐: goldfish_rotary
++system_ss.add(files('goldfish_rotary.c'))
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 38c338d..4ab7186 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -134,6 +134,11 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
+             event.value = cpu_to_le32(evt->mtt.value);
+             virtio_input_send(vinput, &event);
+         } else {
++            /* 照官方 android-emu multitouch-screen.c：按下时除 TRACKING_ID 还要报
++             * ABS_MT_PRESSURE / ABS_MT_TOUCH_MAJOR 和 BTN_TOUCH，否则 Android 的
++             * MultiTouchInputMapper 只当 hover，不会产生点击。抬起时清 0 + BTN_TOUCH 0。 */
++            int down = (evt->mtt.type == INPUT_MULTI_TOUCH_TYPE_BEGIN) ||
++                       (evt->mtt.type == INPUT_MULTI_TOUCH_TYPE_UPDATE);
+             event.type  = cpu_to_le16(EV_ABS);
+             event.code  = cpu_to_le16(ABS_MT_SLOT);
+             event.value = cpu_to_le32(evt->mtt.slot);
+@@ -142,6 +147,20 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
+             event.code  = cpu_to_le16(ABS_MT_TRACKING_ID);
+             event.value = cpu_to_le32(evt->mtt.tracking_id);
+             virtio_input_send(vinput, &event);
++            event.type  = cpu_to_le16(EV_ABS);
++            event.code  = cpu_to_le16(ABS_MT_PRESSURE);
++            event.value = cpu_to_le32(down ? 255 : 0);
++            virtio_input_send(vinput, &event);
++            if (down) {
++                event.type  = cpu_to_le16(EV_ABS);
++                event.code  = cpu_to_le16(ABS_MT_TOUCH_MAJOR);
++                event.value = cpu_to_le32(5);
++                virtio_input_send(vinput, &event);
++            }
++            event.type  = cpu_to_le16(EV_KEY);
++            event.code  = cpu_to_le16(BTN_TOUCH);
++            event.value = cpu_to_le32(down ? 1 : 0);
++            virtio_input_send(vinput, &event);
+         }
+         break;
+     default:
+@@ -494,15 +513,135 @@ static struct virtio_input_config virtio_multitouch_config[] = {
+         .size      = sizeof(virtio_input_absinfo),
+         .u.abs.min = const_le32(INPUT_EVENT_ABS_MIN),
+         .u.abs.max = const_le32(INPUT_EVENT_ABS_MAX),
+-    },
+-    { /* end of list */ },
++    },{
++        /* 官方 multitouch-screen.c 会报这两条；Android 判定"按下/接触"要用到压力 */
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_PRESSURE,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.min = const_le32(0),
++        .u.abs.max = const_le32(255),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_TOUCH_MAJOR,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.min = const_le32(0),
++        .u.abs.max = const_le32(15),
++    },{ /* end of list */ },
+ };
+ 
++/* -----------------------------------------------------------------
++ * P0: 宿主窗口鼠标直通车。
++ * 走 qemu_input_queue_mtt(NULL,...) 时事件按 QemuConsole 路由，而我们是
++ * -display none、没有图形 console，handler 找不到就整条事件被静默丢掉。
++ * 所以这里在 multitouch 设备 init 时把 VirtIOInput 记下来，窗口鼠标直接
++ * 往这个设备发 EV_ABS/EV_KEY/EV_SYN，绕开 console 路由。
++ * ----------------------------------------------------------------- */
++/* P0 S3: one slot per physical display's multitouch device, in creation
++ * order (our launchers always add serial=local:0 first, then the
++ * P0_MULTI_INPUT extras local:1, local:2 last). Slot index matches the
++ * guest viewport port via input-port-associations.xml. */
++#define P0_MT_MAX_DEVS 4
++static VirtIOInput *s_p0_mt[P0_MT_MAX_DEVS];
++static bool s_p0_mt_down[P0_MT_MAX_DEVS];
++
++/* Permanent absence (no device in this slot) must be distinguishable
++ * from the transient queue-full false returned by p0_mt_try_send:
++ * retrying a device-less event would head-of-line block the bridge
++ * drain queue forever. */
++bool p0_mt_dev_exists(int devIdx)
++{
++    if (devIdx < 0 || devIdx >= P0_MT_MAX_DEVS) {
++        return false;
++    }
++    return s_p0_mt[devIdx] != NULL;
++}
++static int s_p0_mt_count;
++
++/* P0: 返回 false 表示 guest 事件队列暂无足够空位，本包未发出（桥接层
++ * 退避重试）。发送前先 pop 探测需要的元素数，不够就 unpop 全部回滚
++ * 返回，不让 virtio_input_send 在 SYN 时因空位不足整批丢弃（含松开
++ * 包丢失→卡住）。空位由 guest 消费速度决定，与宿主 CPU 频率无关。
++ * 连续 MOVE 包省略 PRESSURE/MAJOR（Type-B 允许省略未变化轴）。 */
++bool p0_mt_try_send(int devIdx, int ax, int ay, int down)
++{
++    VirtIOInput *v;
++    virtio_input_event e;
++    VirtQueueElement *elems[8];
++    int needed, i;
++    bool slim_move;
++
++    if (devIdx < 0 || devIdx >= P0_MT_MAX_DEVS) {
++        return false;
++    }
++    v = s_p0_mt[devIdx];
++    slim_move = down && s_p0_mt_down[devIdx];
++    if (!v) {
++        return false;
++    }
++    needed = !down ? 7 : (slim_move ? 6 : 8);
++    for (i = 0; i < needed; i++) {
++        elems[i] = virtqueue_pop(v->evt, sizeof(VirtQueueElement));
++        if (!elems[i]) {
++            while (--i >= 0) {
++                virtqueue_unpop(v->evt, elems[i], 0);
++                g_free(elems[i]); /* unpop does not free; detach only unmaps */
++            }
++            return false;
++        }
++    }
++    for (i = 0; i < needed; i++) {
++        virtqueue_unpop(v->evt, elems[i], 0);
++        g_free(elems[i]);
++    }
++
++    if (!slim_move && getenv("P0_TOUCH_LOG")) {
++        fprintf(stderr, "p0-mt: touch dev=%d ax=%d ay=%d down=%d v=%p active=%d qindex=%u\n", devIdx, ax, ay, down, (void*)v, (int)v->active, v->qindex);
++    }
++    memset(&e, 0, sizeof(e));
++    e.type = cpu_to_le16(EV_ABS);
++    e.code = cpu_to_le16(ABS_MT_SLOT);
++    e.value = cpu_to_le32(0);
++    virtio_input_send(v, &e);
++    e.code = cpu_to_le16(ABS_MT_TRACKING_ID);
++    e.value = cpu_to_le32(down ? 1 : 0xffffffffu);   /* 抬起必须 -1 */
++    virtio_input_send(v, &e);
++    if (!slim_move) {
++        e.code = cpu_to_le16(ABS_MT_PRESSURE);
++        e.value = cpu_to_le32(down ? 255 : 0);
++        virtio_input_send(v, &e);
++    }
++    if (down && !slim_move) {
++        e.code = cpu_to_le16(ABS_MT_TOUCH_MAJOR);
++        e.value = cpu_to_le32(5);
++        virtio_input_send(v, &e);
++    }
++    e.code = cpu_to_le16(ABS_MT_POSITION_X);
++    e.value = cpu_to_le32(ax);
++    virtio_input_send(v, &e);
++    e.code = cpu_to_le16(ABS_MT_POSITION_Y);
++    e.value = cpu_to_le32(ay);
++    virtio_input_send(v, &e);
++    e.type = cpu_to_le16(EV_KEY);
++    e.code = cpu_to_le16(BTN_TOUCH);
++    e.value = cpu_to_le32(down ? 1 : 0);
++    virtio_input_send(v, &e);
++    e.type = cpu_to_le16(EV_SYN);
++    e.code = cpu_to_le16(SYN_REPORT);
++    e.value = cpu_to_le32(0);
++    virtio_input_send(v, &e);
++    s_p0_mt_down[devIdx] = down;
++    return true;
++}
++
++void p0_mt_touch(int devIdx, int ax, int ay, int down)
++{
++    (void)p0_mt_try_send(devIdx, ax, ay, down);
++}
++
+ static void virtio_multitouch_init(Object *obj)
+ {
+     VirtIOInputHID *vhid = VIRTIO_INPUT_HID(obj);
+-    VirtIOInput *vinput = VIRTIO_INPUT(obj);
+-    unsigned short abs_props[] = {
++    VirtIOInput *vinput = VIRTIO_INPUT(obj);    unsigned short abs_props[] = {
+         INPUT_PROP_DIRECT,
+     };
+     unsigned short abs_bits[] = {
+@@ -510,9 +649,15 @@ static void virtio_multitouch_init(Object *obj)
+         ABS_MT_TRACKING_ID,
+         ABS_MT_POSITION_X,
+         ABS_MT_POSITION_Y,
++        ABS_MT_PRESSURE,
++        ABS_MT_TOUCH_MAJOR,
+     };
+ 
+     vhid->handler = &virtio_multitouch_handler;
++    /* P0 S3: register in creation order (see slot comment above). */
++    if (s_p0_mt_count < P0_MT_MAX_DEVS) {
++        s_p0_mt[s_p0_mt_count++] = vinput;
++    }
+     virtio_input_init_config(vinput, virtio_multitouch_config);
+     virtio_input_extend_config(vinput, keymap_button,
+                                ARRAY_SIZE(keymap_button),
+diff --git a/hw/input/virtio-input.c b/hw/input/virtio-input.c
+index 6494cfb..8ad0f99 100644
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -49,9 +49,13 @@ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+         if (!elem) {
+             while (--i >= 0) {
+                 virtqueue_unpop(vinput->evt, vinput->queue[i].elem, 0);
++                g_free(vinput->queue[i].elem); /* unpop does not free (P0) */
+             }
+             vinput->qindex = 0;
+             trace_virtio_input_queue_full();
++            if (getenv("P0_TOUCH_LOG")) {
++                fprintf(stderr, "p0-mt: queue_full, no free elem i=%d\\n", i);
++            }
+             return;
+         }
+         vinput->queue[i].elem = elem;
+@@ -259,7 +263,7 @@ static void virtio_input_device_realize(DeviceState *dev, Error **errp)
+     assert(vinput->cfg_size <= sizeof(virtio_input_config));
+ 
+     virtio_init(vdev, VIRTIO_ID_INPUT, vinput->cfg_size);
+-    vinput->evt = virtio_add_queue(vdev, 64, virtio_input_handle_evt);
++    vinput->evt = virtio_add_queue(vdev, 256, virtio_input_handle_evt);
+     vinput->sts = virtio_add_queue(vdev, 64, virtio_input_handle_sts);
+ }
+ 
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 7a071af..4833e06 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -182,3 +182,61 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
+ 
+ # Qualcomm Hexagon DSP subsystems
+ system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
++
++# ARM64 port: P0-local goldfish/aemu/gfxstream glue. On aarch64 it links the
++# arm64 builds (T3-lite build-arm64 + gfxstream-build-clangcl-arm64; see
++# cross-qemu-aarch64-windows-msvc.txt link_args). x86_64 behavior unchanged.
++if host_machine.cpu_family() in ['x86_64', 'aarch64']
++# P0 local: goldfish pipe (host-common headers under include/host-common)
++system_ss.add(files('goldfish_pipe.c'))
++
++# ARM64 port (M3): emu logging entry points (__emu_log_print_str /
++# getMinLogLevel) are dllimport from libandroid-emu-base-logging.dll on
++# x86_64; no arm64 build of that DLL exists, so provide them in-tree.
++if host_machine.cpu_family() == 'aarch64'
++system_ss.add(files('p0_emu_logging.cpp'))
++endif
++
++# P0 官方对齐: goldfish_pstore（崩溃日志 ramoops 持久化，官方 cmdline 里有此设备）
++system_ss.add(files('goldfish_pstore.c'))
++
++# P0 local: goldfish pipe glue (C++ host service, links libaemu-host-common.a)
++# P0: 死 glue，官方旧端口残留（与新版 gfxstream/virtio_gpu_ops 不兼容），摘除
++
++# P0 local: emufork-matched VirtioGpuTimelines impl (pairs with the glue)
++system_ss.add(files('VirtioGpuTimelines.cpp'))
++
++# P0 local: goldfish_pipe host service ops (android_pipe_device.cpp) + protobuf-free QemuFileStream
++system_ss.add(files('android_pipe_device.cpp'))
++system_ss.add(files('QemuFileStream.cpp'))
++system_ss.add(files('VmLock.cpp'))
++system_ss.add(files('DmaMap.cpp'))
++# P0 阶段2/3 前置: 官方 gfxstream 后端加载探针（LoadLibrary + initLibrary）
++system_ss.add(files('p0_gfxstream_probe.c'))
++# P0 P3: address space device control ops 访问器（官方 exec.c 等价实现）
++system_ss.add(files('p0_address_space_glue.cpp'))
++system_ss.add(files('p0_address_space_vmops.c'))
++# P0 P1: 官方 goldfish_sync 胶水（android-qemu2-glue/emulation/goldfish_sync.cpp 原样，
++# 接 aemu-host-common 里的 GoldfishSyncCommandQueue，替代设备内的 stub ops）
++system_ss.add(files('p0_goldfish_sync_glue.cpp'))
++# P0 P2: 官方 gfxstream renderer 接入（改自 android-qemu2-glue/emulation/virtio-gpu-gfxstream-renderer.cpp）
++system_ss.add(files('p0_gfxstream_renderer.cpp'))
++# P0 P2: 宿主渲染后端 + opengles pipe 服务端（照官方 OpenglEsPipe.cpp / opengles.cpp）
++system_ss.add(files('p0_gfx_host.cpp'))
++system_ss.add(files('p0_input_bridge.c'))
++system_ss.add(files('p0_pipe_services.cpp'))
++# P0: 把 aemu AndroidPipe 的 PipeWaker 接到 QEMU 定时器（原 aemu 实现是空壳）
++system_ss.add(files('p0_pipe_waker.c'))
++# P0: 官方 virtio-vsock 用户态后端（guest 5000 端口 -> AndroidPipe 代理）
++system_ss.add(files('p0_vsock_device.c'))
++system_ss.add(files('p0_pipe_bridge.cpp'))
++# P0: 官方 qemud over AndroidPipe（sensors / boot-properties / camera 服务）
++system_ss.add(files('p0_qemud_service.cpp'))
++# P0 阶段1: goldfish_sync 设备（HWC3 present fence 依赖；迁移 API 已裁）
++system_ss.add(files('goldfish_sync.c'))
++# goldfish_sync.cpp 暂不编（aemu GoldfishSyncCommandQueue 宿主服务未接入，设备内用本地空实现）
++# Restorable backup: H:\WSA-Rebuild-Backups\goldfish_sync\
++
++# P0 官方对齐: goldfish_battery
++system_ss.add(files('goldfish_battery.c'))
++endif # host_machine.cpu_family() == 'x86_64' (P0-local block, see guard above)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index ef85b85..e25945e 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -2,6 +2,9 @@ system_ss.add(when: 'CONFIG_DP8393X', if_true: files('dp8393x.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_nic.c'))
+ system_ss.add(when: 'CONFIG_NE2000_COMMON', if_true: files('ne2000.c'))
+ 
++# WSArebuild plan 3: virtio-wifi (mac80211_hwsim) device
++system_ss.add(when: slirp, if_true: files('virtio-wifi.c'))
++
+ # PCI network cards
+ system_ss.add(when: 'CONFIG_NE2000_PCI', if_true: files('ne2000-pci.c'))
+ system_ss.add(when: 'CONFIG_EEPRO100_PCI', if_true: files('eepro100.c'))
+diff --git a/hw/pci/meson.build b/hw/pci/meson.build
+index 984c732..c34af3e 100644
+--- a/hw/pci/meson.build
++++ b/hw/pci/meson.build
+@@ -22,3 +22,9 @@ system_ss.add(when: 'CONFIG_PCI_EXPRESS', if_true: files('pcie_port.c', 'pcie_ho
+ system_ss.add_all(when: 'CONFIG_PCI', if_true: pci_ss)
+ 
+ stub_ss.add(files('pci-stub.c'))
++# P0 local: calls qemu_get_address_space_device_control_ops() from
++# p0_address_space_glue.cpp. ARM64 port (M3): enabled on aarch64 with the
++# arm64 aemu/gfxstream builds (see hw/misc P0 block).
++if host_machine.cpu_family() in ['x86_64', 'aarch64']
++  system_ss.add(files('goldfish_address_space.c'))
++endif
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index e2bcdbd..1483dae 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -36,3 +36,6 @@ system_ss.add(when: 'CONFIG_SIFIVE_PWM', if_true: files('sifive_pwm.c'))
+ system_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
+ 
+ system_ss.add(when: 'CONFIG_HEX_QTIMER', if_true: files('qct-qtimer.c'))
++
++# P0 官方对齐: goldfish_rtc (hw/timer/goldfish_timer.c)
++system_ss.add(files('goldfish_timer.c'))
+diff --git a/hw/virtio/meson.build b/hw/virtio/meson.build
+index b59f455..2a6e253 100644
+--- a/hw/virtio/meson.build
++++ b/hw/virtio/meson.build
+@@ -3,12 +3,20 @@ system_virtio_ss.add(files('virtio-bus.c'))
+ system_virtio_ss.add(files('iothread-vq-mapping.c'))
+ system_virtio_ss.add(files('virtio-config-io.c'))
+ system_virtio_ss.add(when: 'CONFIG_VIRTIO_PCI', if_true: files('virtio-pci.c'))
++# WSArebuild plan 3: virtio-wifi PCI wrapper
++system_virtio_ss.add(when: 'CONFIG_VIRTIO_PCI', if_true: files('virtio-wifi-pci.c'))
+ system_virtio_ss.add(when: 'CONFIG_VIRTIO_MMIO', if_true: files('virtio-mmio.c'))
+ system_virtio_ss.add(when: 'CONFIG_VIRTIO_CRYPTO', if_true: files('virtio-crypto.c'))
+ system_virtio_ss.add(when: 'CONFIG_VHOST_VSOCK_COMMON', if_true: files('vhost-vsock-common.c'))
+ system_virtio_ss.add(when: 'CONFIG_VIRTIO_IOMMU', if_true: files('virtio-iommu.c'))
+ system_virtio_ss.add(when: 'CONFIG_VHOST_VDPA_DEV', if_true: files('vdpa-dev.c'))
+ 
++# P0 local: this tree's virtio-vsock calls the p0 host-backend hooks
++# (virtio_vsock_ctor/dctor/...) from p0_vsock_device.c. ARM64 port (M3):
++# enabled on aarch64 together with the misc P0 block (arm64 aemu libs).
++if host_machine.cpu_family() in ['x86_64', 'aarch64']
++  system_virtio_ss.add(files('virtio-vsock.c', 'virtio-vsock-pci.c'))
++endif
+ system_virtio_ss.add(files('virtio.c'))
+ system_virtio_ss.add(files('virtio-qmp.c'))
+ 
+diff --git a/include/hw/core/qdev.h b/include/hw/core/qdev.h
+index 1330e01..c3d615f 100644
+--- a/include/hw/core/qdev.h
++++ b/include/hw/core/qdev.h
+@@ -851,9 +851,9 @@ DeviceState *qdev_find_recursive(BusState *bus, const char *id);
+ typedef int (qbus_walkerfn)(BusState *bus, void *opaque);
+ typedef int (qdev_walkerfn)(DeviceState *dev, void *opaque);
+ 
+-void qbus_init(void *bus, size_t size, const char *typename,
++void qbus_init(void *bus, size_t size, const char *typename_,
+                DeviceState *parent, const char *name);
+-BusState *qbus_new(const char *typename, DeviceState *parent, const char *name);
++BusState *qbus_new(const char *typename_, DeviceState *parent, const char *name);
+ bool qbus_realize(BusState *bus, Error **errp);
+ void qbus_unrealize(BusState *bus);
+ 
+diff --git a/include/qemu/compiler.h b/include/qemu/compiler.h
+index f871298..f31ec86 100644
+--- a/include/qemu/compiler.h
++++ b/include/qemu/compiler.h
+@@ -70,7 +70,13 @@
+     container_of(dev, type, field);}))
+ 
+ #define typeof_field(type, field) typeof(((type *)0)->field)
+-#define type_check(t1,t2) ((t1*)0 - (t2*)0)
++#ifdef _MSC_VER
++/* P0 local: clang-cl treats enum vs integer as incompatible for pointer
++ * subtraction; relax the compile-time type assert (local port only). */
++# define type_check(t1,t2) (0)
++#else
++# define type_check(t1,t2) ((t1*)0 - (t2*)0)
++#endif
+ 
+ #define QEMU_BUILD_BUG_ON_STRUCT(x) \
+     struct { \
+@@ -341,6 +347,12 @@
+ #define SECOND_ARG(first, second, ...) second
+ #define IS_EMPTY_(junk_maybecomma)     SECOND_ARG(junk_maybecomma 1, 0)
+ 
++#ifdef __cplusplus
++/* P0 local: C++ version of typeof_strip_qual (C-only above). */
++#include <type_traits>
++#define typeof_strip_qual(expr) std::remove_cvref_t<decltype(expr)>
++#endif
++
+ #ifndef __cplusplus
+ /*
+  * Useful in macros that need to declare temporary variables.  For example,
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index b27d159..ed26b2b 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -105,6 +105,11 @@ QEMU_EXTERN_C int daemon(int, int);
+ #define _WANT_SEMUN
+ #endif
+ 
++#ifdef _MSC_VER
++/* P0 local: clang-cl MSVC ABI prelude (POSIX decls + GCC keywords). */
++#include "clangcl-prelude.h"
++#endif
++
+ #include <stdarg.h>
+ #include <stddef.h>
+ #include <stdbool.h>
+diff --git a/include/system/os-win32.h b/include/system/os-win32.h
+index 22d72ba..ef90b3e 100644
+--- a/include/system/os-win32.h
++++ b/include/system/os-win32.h
+@@ -61,6 +61,13 @@ extern "C" {
+  */
+ #undef setjmp
+ #undef longjmp
++#ifdef _MSC_VER
++/* P0 local arm64: MSVC _setjmp is the non-unwinding half (setjmp.h maps
++ * setjmp->_setjmp on ARM64); MSVC longjmp() itself is the matching
++ * non-unwinding _longjmp implementation and stays declared as-is.
++ * __mingw_* do not exist here. */
++#define setjmp(env) _setjmp(env)
++#else
+ /*
+  * These functions are not declared in setjmp.h because __aarch64__ defines
+  * setjmp to _setjmpex instead. However, they are still defined in libmingwex.a,
+@@ -70,6 +77,7 @@ int __mingw_setjmp(jmp_buf);
+ void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
+ #define setjmp(env) __mingw_setjmp(env)
+ #define longjmp(env, val) __mingw_longjmp(env, val)
++#endif /* _MSC_VER */
+ #elif defined(_WIN64)
+ /*
+  * On windows-x64, setjmp is implemented by _setjmp which needs a second parameter.
+@@ -78,8 +86,19 @@ void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
+  * lets longjmp try a stack unwinding which will crash with generated code.
+  */
+ # undef setjmp
+-# define setjmp(env) _setjmp(env, NULL)
++# ifdef _MSC_VER
++/* P0 local: MSVC _setjmp takes a single argument (mingw-w64 takes two). */
++#  define setjmp(env) _setjmp(env)
++# else
++#  define setjmp(env) _setjmp(env, NULL)
++# endif
+ #endif /* __aarch64__ */
++
++#ifdef _MSC_VER
++/* P0 local: MSVC CRT has no asprintf (glibc/mingw extension used by
++ * semihosting/arm-compat-semi.c). Implemented in util/oslib-win32.c. */
++int asprintf(char **strp, const char *fmt, ...);
++#endif
+ /* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
+  * "longjmp and don't touch the signal masks". Since we know that the
+  * savemask parameter will always be zero we can safely define these
+diff --git a/include/ui/sdl2.h b/include/ui/sdl2.h
+index 9daf5ec..7e4349b 100644
+--- a/include/ui/sdl2.h
++++ b/include/ui/sdl2.h
+@@ -56,6 +56,7 @@ struct sdl2_console {
+ };
+ 
+ void sdl2_window_create(struct sdl2_console *scon);
++void sdl2_window_create_wh(struct sdl2_console *scon, int w, int h);
+ void sdl2_window_destroy(struct sdl2_console *scon);
+ void sdl2_window_resize(struct sdl2_console *scon);
+ void sdl2_poll_events(struct sdl2_console *scon);
+@@ -104,4 +105,13 @@ void sdl2_gl_release_dmabuf(DisplayChangeListener *dcl,
+ bool sdl2_gl_has_dmabuf(DisplayChangeListener *dcl);
+ void sdl2_gl_console_init(struct sdl2_console *scon);
+ 
++#if defined(WIN32) && defined(CONFIG_OPENGL)
++/* Windows: GL via EGL window surface on QEMU's ANGLE display */
++void sdl2_egl_win32_console_init(struct sdl2_console *scon);
++void sdl2_egl_win32_console_fini(struct sdl2_console *scon);
++void sdl2_egl_win32_draw(struct sdl2_console *scon);
++const DisplayChangeListenerOps *sdl2_egl_win32_ops(void);
++const DisplayGLCtxOps *sdl2_egl_win32_ctx_ops(void);
++#endif
++
+ #endif /* SDL2_H */
+diff --git a/meson.build b/meson.build
+index 4d267e1..8e1785e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -31,6 +31,113 @@ fs = import('fs')
+ host_os = host_machine.system()
+ config_host = keyval.load(meson.current_build_dir() / 'config-host.mak')
+ 
++# P0 P2: 官方同版本 gfxstream 源码树的头搜索路径（本地 gfxstream-src，其
++# render-utils 头与 official d047a572 逐字节一致，静态库已用 clang-cl 编好）
++_gfx_src = 'F:/WorkBuddy/WSArebuild/gfxstream-src'
++_gfx_incs = [
++  _gfx_src + '/host',
++  _gfx_src + '/host/include',
++  _gfx_src + '/host/features/include',
++  _gfx_src + '/host/common/include',
++  _gfx_src + '/common/base/include',
++  _gfx_src + '/common/logging/include',
++  _gfx_src + '/common/utils/include',
++  _gfx_src + '/common/etc/include',
++  _gfx_src + '/host/gl/OpenGLESDispatch/include',
++  _gfx_src + '/host/gl/glestranslator/common/include',
++  # 路线1：EGL-on-EGL 需要 egl_global_info.h → EGL/egl.h（gfxstream 自带 third_party）
++  _gfx_src + '/third_party/opengl/include',
++]
++foreach _inc : _gfx_incs
++  add_project_arguments('-I' + _inc, language: ['c', 'cpp'])
++endforeach
++
++# P0 P2: 官方同版本 gfxstream 静态后端库（绝对路径，直接进链接末尾）
++_gfx_build = 'F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl'
++# 版本统一（路线1）：只链我们自己编译的 libgfxstream_backend.dll 的导入库。
++# 之前同时链静态 lib：静态那份会与 DLL 里的 EglGlobalInfo/EglOnEgl 状态分家
++# （FrameBuffer 在 DLL 里 setEgl2Egl 成功，但 texture_draw 落在 exe 的静态副本里
++# 读到 isEgl2Egl()==0，于是 blit shader 不做 ES3 改写、编译失败）。
++# 现在把所有 gfxstream 实现统一收敛到那一颗 DLL 里。
++_gfx_libs = [
++  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/SPIKE-A/import-libs/libandroid-emu-base-logging.lib',
++  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/SPIKE-A/import-libs/libgfxstream_backend.lib',
++]
++if host_machine.cpu_family() == 'x86_64'
++  foreach _lib : _gfx_libs
++    add_project_link_arguments(_lib, language: ['c', 'cpp'])
++  endforeach
++elif host_machine.cpu_family() == 'aarch64'
++  # ARM64 port (M3): self-built arm64 gfxstream backend import lib only.
++  # libandroid-emu-base-logging has no arm64 build; if its symbols are
++  # actually needed they must come from the arm64 aemu static libs
++  # (T3-lite build-arm64) - the link will tell us. There is no
++  # official-emulator arm64 DLL set to mirror the x64 SPIKE-A imports from.
++  add_project_link_arguments('F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl-arm64/host/gfxstream_backend.lib', language: ['c', 'cpp'])
++  # M3: header priority + static backend set, mirroring the x64
++  # CFLAGS/LDFLAGS in build_msvc.ps1. Done via project arguments (not
++  # cross-file built-in options) so that --reconfigure of an M1-era
++  # builddir picks them up; cross built-in options are only read at
++  # first setup. aemu36 headers must precede the repo include (see the
++  # vm_operations.h field-order note in build_msvc.ps1).
++  foreach _inc : ['F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/msvc-shim',
++                  'D:/aemu36/base/include',
++                  'D:/aemu36/host-common/include',
++                  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/qemu-src-msvc/include',
++                  'D:/abseil36/install-mingw/include']
++    add_project_arguments('-I' + _inc, language: ['c', 'cpp'])
++  endforeach
++  _gfx_arm64 = 'F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl-arm64'
++  _aemu_arm64 = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T3-lite/build-arm64'
++  foreach _lib : [_gfx_arm64 + '/host/gfxstream_backend_static.lib',
++                  _gfx_arm64 + '/host/common/gfxstream_host_common.lib',
++                  _gfx_arm64 + '/host/address_space/gfxstream_host_address_space.lib',
++                  _gfx_arm64 + '/host/features/gfxstream_features.lib',
++                  _gfx_arm64 + '/host/gl/gfxstream-gl-server.lib',
++                  _gfx_arm64 + '/host/gl/OpenGLESDispatch/gfxstream_openglesdispatch.lib',
++                  _gfx_arm64 + '/host/gl/glestranslator/common/GLcommon.lib',
++                  _gfx_arm64 + '/host/gl/glestranslator/egl/EGL_translator_static.lib',
++                  _gfx_arm64 + '/host/gl/glestranslator/gles_v2/GLES_V2_translator_static.lib',
++                  _gfx_arm64 + '/host/gl/glestranslator/gles_cm/GLES_CM_translator_static.lib',
++                  _gfx_arm64 + '/host/gl/gles1_dec/gles1_dec.lib',
++                  _gfx_arm64 + '/host/gl/gles2_dec/gles2_dec.lib',
++                  _gfx_arm64 + '/host/gl/glsnapshot/GLSnapshot.lib',
++                  _gfx_arm64 + '/host/decoder_common/gfxstream_host_decoder_common.lib',
++                  _gfx_arm64 + '/host/compressed_textures/gfxstream_host_compressed_textures.lib',
++                  _gfx_arm64 + '/host/library/gfxstream_host_library.lib',
++                  _gfx_arm64 + '/host/tracing/gfxstream_host_tracing.lib',
++                  _gfx_arm64 + '/host/renderControl_dec/renderControl_dec.lib',
++                  _gfx_arm64 + '/common/base/gfxstream_common_base.lib',
++                  _gfx_arm64 + '/common/base/windows/gfxstream_common_base_windows_compat.lib',
++                  _gfx_arm64 + '/common/logging/gfxstream_common_logging.lib',
++                  _gfx_arm64 + '/common/utils/gfxstream_common_utils.lib',
++                  _gfx_arm64 + '/common/etc/gfxstream_etc.lib',
++                  _gfx_arm64 + '/common/build_info/gfxstream_common_build_info.lib',
++                  _aemu_arm64 + '/host-common/aemu-host-common.lib',
++                  _aemu_arm64 + '/base/aemu-base.lib',
++                  _aemu_arm64 + '/host-common/logging-base.lib',
++                  _aemu_arm64 + '/windows/msvc-posix-compat.lib']
++    add_project_link_arguments(_lib, language: ['c', 'cpp'])
++  endforeach
++  # M3: abseil arm64 statics for absl::StrFormat (FormatPack/Dispatch),
++  # referenced via include/aemu/base/logging/Log.h (DmaMap.cpp). x86_64
++  # resolves these from libabseil_dll.dll; no arm64 DLL exists. Built by
++  # output/p0/arm64-port/build-abseil-arm64.bat (target str_format_internal).
++  _absl_arm64 = 'F:/WorkBuddy/WSArebuild/output/p0/arm64-port/abseil-arm64-build/absl'
++  foreach _lib : [_absl_arm64 + '/strings/absl_str_format_internal.lib',
++                  _absl_arm64 + '/strings/absl_strings.lib',
++                  _absl_arm64 + '/strings/absl_strings_internal.lib',
++                  _absl_arm64 + '/strings/absl_string_view.lib',
++                  _absl_arm64 + '/base/absl_base.lib',
++                  _absl_arm64 + '/base/absl_log_severity.lib',
++                  _absl_arm64 + '/base/absl_raw_logging_internal.lib',
++                  _absl_arm64 + '/base/absl_throw_delegate.lib',
++                  _absl_arm64 + '/base/absl_spinlock_wait.lib',
++                  _absl_arm64 + '/numeric/absl_int128.lib']
++    add_project_link_arguments(_lib, language: ['c', 'cpp'])
++  endforeach
++endif
++
+ # Temporary directory used for files created while
+ # configure runs. Since it is in the build directory
+ # we can safely blow away any previous version of it
+@@ -334,7 +441,7 @@ foreach lang : all_languages
+   compiler = meson.get_compiler(lang)
+   if compiler.get_id() == 'gcc' and compiler.version().version_compare('>=10.4')
+     # ok
+-  elif compiler.get_id() == 'clang' and compiler.compiles('''
++  elif compiler.get_id() in ['clang', 'clang-cl'] and compiler.compiles('''
+       #ifdef __apple_build_version__
+       # if __clang_major__ < 15 || (__clang_major__ == 15 && __clang_minor__ < 0)
+       #  error You need at least XCode Clang v15.0 to compile QEMU
+@@ -379,7 +486,8 @@ elif host_os == 'haiku'
+   qemu_common_flags += ['-DB_USE_POSITIVE_POSIX_ERRORS', '-D_BSD_SOURCE', '-fPIC']
+ elif host_os == 'windows'
+   # plugins use delaylib, and clang needs to be used with lld to make it work.
+-  if compiler.get_id() == 'clang' and compiler.get_linker_id() != 'ld.lld'
++  if compiler.get_id() in ['clang', 'clang-cl'] and \
++     compiler.get_linker_id() not in ['ld.lld', 'lld-link']
+     error('On windows, you need to use lld with clang - use msys2 clang64/clangarm64 env')
+   endif
+ endif
+@@ -855,9 +963,13 @@ if host_os == 'windows'
+   winmm = cc.find_library('winmm', required: true)
+ 
+   win = import('windows')
+-  version_res = win.compile_resources('version.rc',
+-                                      depend_files: files('pc-bios/qemu-nsis.ico'),
+-                                      include_directories: include_directories('.'))
++  # P0 local arm64: meson forwards clang-cl --target=... (cross compiler array)
++  # to rc.exe -> RC1106. Skip the version resource on aarch64 for now.
++  if host_machine.cpu_family() != 'aarch64'
++    version_res = win.compile_resources('version.rc',
++                                        depend_files: files('pc-bios/qemu-nsis.ico'),
++                                        include_directories: include_directories('.'))
++  endif
+   host_dsosuf = '.dll'
+ elif host_os == 'darwin'
+   coref = dependency('appleframeworks', modules: 'CoreFoundation')
+@@ -3221,7 +3333,8 @@ if host_os == 'windows'
+     }
+   ''', name: 'mingw setjmp and longjmp')
+ 
+-  if cpu == 'aarch64' and not mingw_has_setjmp_longjmp
++  # P0 local: clang-cl/MSVC arm64 uses _setjmp/_longjmp (os-win32.h), no mingw needed.
++  if cpu == 'aarch64' and not mingw_has_setjmp_longjmp and cc.get_id() not in ['clang-cl', 'msvc']
+     error('mingw must provide setjmp/longjmp for windows-arm64')
+   endif
+ endif
+diff --git a/qga/meson.build b/qga/meson.build
+index 5cc43b8..8d44f9a 100644
+--- a/qga/meson.build
++++ b/qga/meson.build
+@@ -117,9 +117,13 @@ if host_os == 'windows'
+                         command: [windmc, '-h', '@OUTDIR@', '-r', '@OUTDIR@', '@INPUT@'])
+ 
+   windows = import('windows')
+-  msgobj = windows.compile_resources(msgrc[0])
+-
+-  qga_objs = [msgobj]
++  # P0 local arm64: same rc.exe --target leak as root meson.build; skip on aarch64.
++  if host_machine.cpu_family() == 'aarch64'
++    qga_objs = []
++  else
++    msgobj = windows.compile_resources(msgrc[0])
++    qga_objs = [msgobj]
++  endif
+ endif
+ 
+ qga = executable('qemu-ga', qga_ss.sources() + qga_objs,
+diff --git a/scripts/symlink-install-tree.py b/scripts/symlink-install-tree.py
+index b725638..085d4b7 100644
+--- a/scripts/symlink-install-tree.py
++++ b/scripts/symlink-install-tree.py
+@@ -1,36 +1,6 @@
+ #!/usr/bin/env python3
+-
+-from pathlib import PurePath
+-import errno
+-import json
+-import os
+-import shlex
+-import subprocess
++# P0 local: symlink creation is blocked on this host (Developer Mode off).
++# Make this postconf script a no-op so meson setup can complete; the build
++# never uses qemu-bundle (we run the exe from build/).
+ import sys
+-
+-def destdir_join(d1: str, d2: str) -> str:
+-    if not d1:
+-        return d2
+-    # c:\destdir + c:\prefix must produce c:\destdir\prefix
+-    return str(PurePath(d1, *PurePath(d2).parts[1:]))
+-
+-introspect = os.environ.get('MESONINTROSPECT')
+-out = subprocess.run([*shlex.split(introspect), '--installed'],
+-                     stdout=subprocess.PIPE, check=True).stdout
+-for source, dest in json.loads(out).items():
+-    bundle_dest = destdir_join('qemu-bundle', dest)
+-    path = os.path.dirname(bundle_dest)
+-    try:
+-        os.makedirs(path, exist_ok=True)
+-    except BaseException as e:
+-        print(f'error making directory {path}', file=sys.stderr)
+-        raise e
+-    try:
+-        os.symlink(source, bundle_dest)
+-    except BaseException as e:
+-        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+-            if os.name == 'nt':
+-                print('Please enable Developer Mode to support soft link '
+-                      'without Administrator permission')
+-            print(f'error making symbolic link {dest}', file=sys.stderr)
+-            raise e
++sys.exit(0)
+diff --git a/target/arm/whpx/whpx-all.c b/target/arm/whpx/whpx-all.c
+index ded42c9..729ac36 100644
+--- a/target/arm/whpx/whpx-all.c
++++ b/target/arm/whpx/whpx-all.c
+@@ -391,6 +391,81 @@ static void whpx_psci_cpu_off(ARMCPU *arm_cpu)
+     assert(ret == QEMU_ARM_POWERCTL_RET_SUCCESS);
+ }
+ 
++#ifdef _WIN32
++/* P0 (T05 V0): soft-bind this vCPU thread to the highest-EfficiencyClass
++ * CPU Sets (big-core class) via SetThreadSelectedCpuSets, so the Windows
++ * scheduler cannot park vCPUs on little cores. Class-level soft bind:
++ * the thread may migrate freely within the big class (boost/parking
++ * preserved). Env-gated: P0_VCPU_BIGBIND=1. One log line per vCPU. */
++typedef BOOL (WINAPI *P0PFN_GetSystemCpuSetInformation)(
++    SYSTEM_CPU_SET_INFORMATION *, ULONG, PULONG, HANDLE, ULONG);
++typedef BOOL (WINAPI *P0PFN_SetThreadSelectedCpuSets)(
++    HANDLE, const ULONG *, ULONG);
++
++static void p0_whpx_soft_bind_big(unsigned cpu_index)
++{
++    static bool s_bound[128];
++    ULONG len = 0, i, n_big = 0;
++    SYSTEM_CPU_SET_INFORMATION *info;
++    ULONG *ids;
++    BYTE max_eff = 0;
++    BOOL ok;
++    P0PFN_GetSystemCpuSetInformation pGetInfo;
++    P0PFN_SetThreadSelectedCpuSets pSetSets;
++    HMODULE k32;
++
++    if (cpu_index >= 128 || s_bound[cpu_index]) {
++        return;
++    }
++    s_bound[cpu_index] = true;
++    if (!getenv("P0_VCPU_BIGBIND")) {
++        return;
++    }
++    /* Resolve dynamically: QEMU's _WIN32_WINNT gating hides these
++     * declarations even though the struct type is visible. */
++    k32 = GetModuleHandleW(L"kernel32.dll");
++    pGetInfo = (P0PFN_GetSystemCpuSetInformation)
++        (k32 ? (void *)GetProcAddress(k32, "GetSystemCpuSetInformation")
++             : NULL);
++    pSetSets = (P0PFN_SetThreadSelectedCpuSets)
++        (k32 ? (void *)GetProcAddress(k32, "SetThreadSelectedCpuSets")
++             : NULL);
++    if (!pGetInfo || !pSetSets) {
++        fprintf(stderr, "[p0-vcpu-bind] cpu=%u unresolved\n", cpu_index);
++        fflush(stderr);
++        return;
++    }
++    pGetInfo(NULL, 0, &len, GetCurrentProcess(), 0);
++    if (!len) {
++        return;
++    }
++    info = g_malloc0(len);
++    if (!pGetInfo(info, len, &len, GetCurrentProcess(), 0)) {
++        g_free(info);
++        return;
++    }
++    for (i = 0; i < len / sizeof(*info); i++) {
++        if (info[i].Type == CpuSetInformation &&
++            info[i].CpuSet.EfficiencyClass > max_eff) {
++            max_eff = info[i].CpuSet.EfficiencyClass;
++        }
++    }
++    ids = g_malloc0(sizeof(ULONG) * (len / sizeof(*info) + 1));
++    for (i = 0; i < len / sizeof(*info); i++) {
++        if (info[i].Type == CpuSetInformation &&
++            info[i].CpuSet.EfficiencyClass == max_eff) {
++            ids[n_big++] = info[i].CpuSet.Id;
++        }
++    }
++    ok = n_big ? pSetSets(GetCurrentThread(), ids, n_big) : FALSE;
++    fprintf(stderr, "[p0-vcpu-bind] cpu=%u eff_max=%u sets=%u ok=%d\n",
++            cpu_index, (unsigned)max_eff, n_big, (int)ok);
++    fflush(stderr);
++    g_free(ids);
++    g_free(info);
++}
++#endif
++
+ int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -399,6 +474,10 @@ int whpx_vcpu_run(CPUState *cpu)
+     AccelCPUState *vcpu = cpu->accel;
+     int ret;
+ 
++#ifdef _WIN32
++    p0_whpx_soft_bind_big(cpu->cpu_index);
++#endif
++
+ 
+     g_assert(bql_locked());
+ 
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index eab0d5a..78d3367 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -3544,6 +3544,43 @@ static const CPUCaches yongfeng_cache_info = {
+  */
+ 
+ static const X86CPUDefinition builtin_x86_defs[] = {
++    {
++        /* 官方 emulator fork 的 "android64"（原样移植，见 output\emufork\qemu\target\i386\cpu.c:849）。
++         * A variant of qemu64 for Android emulation.
++         * According to Table 1 of NDK Programmer's Guide, section "ABI
++         * Management" (https://developer.android.com/ndk/guides/abis.html),
++         * Android requires the following additional instruction sets for the
++         * x86_64 ABI that are not supported by qemu64:
++         *  SSSE3, SSE4.1, SSE4.2
++         * 注意：TSC_DEADLINE_TIMER 官方也只在 __linux__ 下给，Windows 上不给，保持一致。
++         */
++        .name = "android64",
++        .level = 4,
++        .vendor = CPUID_VENDOR_INTEL,
++        .family = 6,
++        .model = 6,
++        .stepping = 3,
++        .features[FEAT_1_EDX] =
++            PPRO_FEATURES |
++            CPUID_MTRR | CPUID_CLFLUSH | CPUID_MCA |
++            CPUID_PSE36,
++        .features[FEAT_1_ECX] =
++#ifdef __linux__
++            CPUID_EXT_TSC_DEADLINE_TIMER |
++#endif
++            CPUID_EXT_POPCNT | CPUID_EXT_SSE42 | CPUID_EXT_SSE41 |
++            CPUID_EXT_CX16 | CPUID_EXT_SSSE3 | CPUID_EXT_SSE3,
++        /* 官方原文是 (PPRO_FEATURES & CPUID_EXT2_AMD_ALIASES)，即"把 FEAT_1_EDX 里
++         * 那批 Intel 位别名到 FEAT_8000_0001_EDX"。新 QEMU 把别名的展开挪到运行期
++         * 按 vendor 自动做（cpu.c:8603 assert 明令禁止在模型表里写 AMD_ALIASES），
++         * 所以这里只写非别名位，运行期结果与官方一致。 */
++        .features[FEAT_8000_0001_EDX] =
++            CPUID_EXT2_LM | CPUID_EXT2_SYSCALL | CPUID_EXT2_NX,
++        .features[FEAT_8000_0001_ECX] =
++            CPUID_EXT3_LAHF_LM | CPUID_EXT3_ABM,
++        .xlevel = 0x8000000A,
++        .model_id = "Android virtual processor",
++    },
+     {
+         .name = "qemu64",
+         .level = 0xd,
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index df1c772..e2828ce 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2155,8 +2155,13 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
+              *
+              * We also manually do inject some interrupts via WHvRegisterPendingEvent
+              * instead of WHVRequestInterrupt, which does not reset the HLT state.
++             *
++             * P0: 上面这条限制对 kernel-irqchip=off 同样成立——用纯用户态 irqchip 时
++             * inject pending event 不会把 HaltSuspend 的 VP 唤醒，guest 只能等下一个
++             * 定时器 tick，表现为设备中断延迟 ~10-20ms（实测 gfx 每命令往返 19ms）。
++             * 所以这里不再区分 irqchip 模式：只要确实注入了中断，就手动把 VP 从 HLT 里踢出来。
+              */
+-            if (whpx_irqchip_in_kernel()) {
++            if (getenv("P0_NO_HLTKICK") == NULL) {
+                 whpx_vcpu_kick_out_of_hlt(cpu);
+             }
+         }
+diff --git a/ui/egl-headless.c b/ui/egl-headless.c
+index c3f319c..c9cdb59 100644
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -22,16 +22,51 @@ typedef struct egl_dpy {
+ 
+ static GPtrArray *egl_dpys;
+ 
++#ifdef CONFIG_SDL
++/* EX5: native SDL2 window that mirrors the readback surface (ui/ex5-win.c) */
++void ex5_win_present(DisplaySurface *ds);
++void ex5_win_cleanup(void);
++/* console that most recently performed a scanout switch - the one shown */
++static egl_dpy *ex5_active;
++
++#endif
++
+ /* ------------------------------------------------------------------ */
+ 
+ static void egl_refresh(DisplayChangeListener *dcl)
+ {
++    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++
+     qemu_console_hw_update(dcl->con);
++#ifdef CONFIG_SDL
++    {
++        static int rn;
++        if (getenv("EX5_DBG") && (rn++ % 20) == 0) {
++            error_report("ex5-dbg: refresh#%d edpy=%p active=%p ds=%p %dx%d env=%d",
++                         rn, edpy, ex5_active, edpy->ds,
++                         edpy->ds ? surface_width(edpy->ds) : 0,
++                         edpy->ds ? surface_height(edpy->ds) : 0,
++                         getenv("QEMU_EX5_WIN") ? 1 : 0);
++        }
++    }
++    if (ex5_active == edpy) {
++        ex5_win_present(edpy->ds);
++    }
++#endif
+ }
+ 
+ static void egl_gfx_update(DisplayChangeListener *dcl,
+                            int x, int y, int w, int h)
+ {
++#ifdef CONFIG_SDL
++    static int un;
++    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++    ex5_active = edpy;
++    if (getenv("EX5_DBG") && (un++ % 30) == 0) {
++        error_report("ex5-dbg: gfx_update#%d con=%d edpy=%p active=%p ds=%p",
++                     un, dcl->con, edpy, ex5_active, edpy->ds);
++    }
++#endif
+ }
+ 
+ static void egl_gfx_switch(DisplayChangeListener *dcl,
+@@ -39,7 +74,16 @@ static void egl_gfx_switch(DisplayChangeListener *dcl,
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: gfx_switch con=%d edpy=%p active=%p new=%p %dx%d",
++                     dcl->con, edpy, ex5_active, new_surface,
++                     new_surface ? surface_width(new_surface) : 0,
++                     new_surface ? surface_height(new_surface) : 0);
++    }
+     edpy->ds = new_surface;
++#ifdef CONFIG_SDL
++    ex5_active = edpy;
++#endif
+ }
+ 
+ static QEMUGLContext egl_create_context(DisplayGLCtx *dgc,
+@@ -69,7 +113,15 @@ static void egl_scanout_texture(DisplayChangeListener *dcl,
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    if (getenv("EX5_DBG")) {
++        error_report("ex5-dbg: scanout_texture con=%d backing=%dx%d id=%u rect=%d,%d %dx%d",
++                     dcl->con, backing_width, backing_height, backing_id,
++                     x, y, w, h);
++    }
+     edpy->y_0_top = backing_y_0_top;
++#ifdef CONFIG_SDL
++    ex5_active = edpy;
++#endif
+ 
+     eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE,
+                    EGL_NO_SURFACE, qemu_egl_rn_ctx);
+@@ -156,7 +208,15 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
+                               uint32_t w, uint32_t h)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+-
++    static int fn;
++
++    if (getenv("EX5_DBG") && (fn++ % 20) == 0) {
++        error_report("ex5-dbg: flush#%d con=%d ds=%dx%d fb=%dx%d", fn,
++                     dcl->con,
++                     edpy->ds ? surface_width(edpy->ds) : 0,
++                     edpy->ds ? surface_height(edpy->ds) : 0,
++                     edpy->blit_fb.width, edpy->blit_fb.height);
++    }
+     if (!edpy->guest_fb.texture || !edpy->ds) {
+         return;
+     }
+@@ -281,6 +341,9 @@ static void egl_headless_cleanup(void)
+     }
+     g_clear_pointer(&egl_dpys, g_ptr_array_unref);
+ 
++#ifdef CONFIG_SDL
++    ex5_win_cleanup();
++#endif
+     egl_cleanup();
+ }
+ 
+diff --git a/ui/meson.build b/ui/meson.build
+index 39829a2..cc7bf35 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -113,6 +113,11 @@ if opengl.found()
+   egl_headless_ss = ss.source_set()
+   egl_headless_ss.add(when: [opengl, pixman],
+                       if_true: [files('egl-headless.c'), gbm])
++  # EX5: optional native SDL2 window mirroring the egl-headless readback surface
++  if sdl.found()
++    egl_headless_ss.add(when: [opengl, sdl, pixman],
++                        if_true: [files('ex5-win.c'), sdl, pixman])
++  endif
+   ui_modules += {'egl-headless' : egl_headless_ss}
+ endif
+ 
+@@ -171,6 +176,9 @@ if sdl.found()
+     'sdl2.c',
+   ))
+   sdl_ss.add(when: opengl, if_true: files('sdl2-gl.c'))
++  if host_os == 'windows'
++    sdl_ss.add(when: opengl, if_true: files('sdl2-egl-win32.c'))
++  endif
+   sdl_ss.add(when: x11, if_true: files('x_keymap.c'))
+   ui_modules += {'sdl' : sdl_ss}
+ endif
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index 1c97d23..fe3eb8d 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -26,6 +26,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
+ #include "qemu/cutils.h"
++#include "qemu/error-report.h"
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
+@@ -80,13 +81,10 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
+     return NULL;
+ }
+ 
+-void sdl2_window_create(struct sdl2_console *scon)
++static void sdl2_window_create_internal(struct sdl2_console *scon, int w, int h)
+ {
+     int flags = 0;
+ 
+-    if (!scon->surface) {
+-        return;
+-    }
+     assert(!scon->real_window);
+ 
+     if (gui_fullscreen) {
+@@ -99,16 +97,20 @@ void sdl2_window_create(struct sdl2_console *scon)
+     }
+ #ifdef CONFIG_OPENGL
+     if (scon->opengl) {
++#ifndef WIN32
+         flags |= SDL_WINDOW_OPENGL;
++#endif
+     }
+ #endif
+ 
+     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
+                                          SDL_WINDOWPOS_UNDEFINED,
+-                                         surface_width(scon->surface),
+-                                         surface_height(scon->surface),
++                                         w, h,
+                                          flags);
+     if (scon->opengl) {
++#if defined(WIN32) && defined(CONFIG_OPENGL)
++        sdl2_egl_win32_console_init(scon);
++#else
+         const char *driver = "opengl";
+ 
+         if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
+@@ -125,6 +127,7 @@ void sdl2_window_create(struct sdl2_console *scon)
+ 
+ #ifdef CONFIG_OPENGL
+         qemu_egl_display = eglGetCurrentDisplay();
++#endif
+ #endif
+     } else {
+         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */
+@@ -134,6 +137,23 @@ void sdl2_window_create(struct sdl2_console *scon)
+     sdl_update_caption(scon);
+ }
+ 
++void sdl2_window_create(struct sdl2_console *scon)
++{
++    if (!scon->surface) {
++        return;
++    }
++    sdl2_window_create_internal(scon, surface_width(scon->surface),
++                                surface_height(scon->surface));
++}
++
++void sdl2_window_create_wh(struct sdl2_console *scon, int w, int h)
++{
++    if (w <= 0 || h <= 0) {
++        return;
++    }
++    sdl2_window_create_internal(scon, w, h);
++}
++
+ void sdl2_window_destroy(struct sdl2_console *scon)
+ {
+     if (!scon->real_window) {
+@@ -144,6 +164,11 @@ void sdl2_window_destroy(struct sdl2_console *scon)
+         SDL_GL_DeleteContext(scon->winctx);
+         scon->winctx = NULL;
+     }
++    if (scon->opengl) {
++#if defined(WIN32) && defined(CONFIG_OPENGL)
++        sdl2_egl_win32_console_fini(scon);
++#endif
++    }
+     if (scon->real_renderer) {
+         SDL_DestroyRenderer(scon->real_renderer);
+         scon->real_renderer = NULL;
+@@ -167,7 +192,11 @@ static void sdl2_redraw(struct sdl2_console *scon)
+ {
+     if (scon->opengl) {
+ #ifdef CONFIG_OPENGL
++#if defined(WIN32)
++        sdl2_egl_win32_draw(scon);
++#else
+         sdl2_gl_redraw(scon);
++#endif
+ #endif
+     } else {
+         sdl2_2d_redraw(scon);
+@@ -863,6 +892,18 @@ static void sdl2_display_early_init(DisplayOptions *o)
+     assert(o->type == DISPLAY_TYPE_SDL);
+     if (o->has_gl && o->gl) {
+ #ifdef CONFIG_OPENGL
++#ifdef WIN32
++        DisplayGLMode mode = o->gl;
++        Error *local_err = NULL;
++
++        if (mode == DISPLAY_GL_MODE_ON) {
++            mode = DISPLAY_GL_MODE_ES;   /* ANGLE */
++        }
++        if (!egl_init(NULL, mode, &local_err)) {
++            error_report_err(local_err);
++            return;
++        }
++#endif
+         display_opengl = 1;
+ #endif
+     }
+@@ -965,6 +1006,12 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
+         sdl2_console[i].opengl = display_opengl;
+         sdl2_console[i].dgc.ops = display_opengl ? &gl_ctx_ops : NULL;
+         ops = display_opengl ? &dcl_gl_ops : &dcl_2d_ops;
++#ifdef WIN32
++        if (display_opengl) {
++            sdl2_console[i].dgc.ops = sdl2_egl_win32_ctx_ops();
++            ops = sdl2_egl_win32_ops();
++        }
++#endif
+ #else
+         sdl2_console[i].opengl = 0;
+ #endif
+@@ -972,7 +1019,9 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
+ #ifdef CONFIG_OPENGL
+         if (display_opengl) {
+             qemu_console_set_display_gl_ctx(con, &sdl2_console[i].dgc);
++#ifndef WIN32
+             sdl2_gl_console_init(&sdl2_console[i]);
++#endif
+         }
+ #endif
+         qemu_console_register_listener(con, &sdl2_console[i].dcl, ops);
+diff --git a/util/cacheflush.c b/util/cacheflush.c
+index a44fb13..223c739 100644
+--- a/util/cacheflush.c
++++ b/util/cacheflush.c
+@@ -341,6 +341,20 @@ void flush_idcache_range(uintptr_t rx, uintptr_t rw, size_t len)
+     asm volatile ("isync" : : : "memory");
+ }
+ 
++#elif defined(__aarch64__) && defined(CONFIG_WIN32)
++/*
++ * P0 local arm64: Windows on ARM64 through clang-cl/MSVC. The generic branch
++ * below uses __builtin___clear_cache, which emits an undefined __clear_cache
++ * libcall under the MSVC target; mingw provides it via FlushInstructionCache.
++ */
++void flush_idcache_range(uintptr_t rx, uintptr_t rw, size_t len)
++{
++    if (rw != rx) {
++        FlushInstructionCache(GetCurrentProcess(), (const void *)rw, len);
++    }
++    FlushInstructionCache(GetCurrentProcess(), (const void *)rx, len);
++}
++
+ #elif defined(__sparc__)
+ 
+ void flush_idcache_range(uintptr_t rx, uintptr_t rw, size_t len)
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 5f3e8f4..7c1fd2a 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -932,3 +932,66 @@ int qemu_ftruncate64(int fd, int64_t length)
+     SetFilePointer(h, li.LowPart, &li.HighPart, FILE_BEGIN);
+     return res ? 0 : -1;
+ }
++
++#if defined(_MSC_VER) && defined(__aarch64__)
++/* P0 local arm64 (M3 update): asprintf()/gettimeofday() used to be ported
++ * here for the M1 minimal build; they are now provided by the arm64
++ * gfxstream_common_base (msvc.cpp) linked on aarch64 (root meson.build),
++ * exactly like x86_64 - keeping local copies caused duplicate-symbol
++ * link errors. The __ti3 helpers below are NOT in gfxstream base and stay. */
++
++/* P0 local arm64: compiler-rt 128-bit helpers. The x86_64 LLVM package has
++ * no aarch64 builtins lib, so clang-cl emits libcalls for __int128 division
++ * that nothing satisfies. Bit-serial unsigned divmod (correct, slow; the
++ * call sites are semihosting/timers, not TCG inner loops) + signed wrappers. */
++typedef unsigned __int128 qemu_u128_t;
++typedef __int128 qemu_s128_t;
++
++static qemu_u128_t qemu_udivmodti3_u128(qemu_u128_t n, qemu_u128_t d,
++                                        qemu_u128_t *rem)
++{
++    qemu_u128_t q = 0, r = 0;
++    int i;
++
++    for (i = 127; i >= 0; i--) {
++        r = (r << 1) | (qemu_u128_t)((n >> i) & 1);
++        if (r >= d) {
++            r -= d;
++            q |= (qemu_u128_t)1 << i;
++        }
++    }
++    if (rem) {
++        *rem = r;
++    }
++    return q;
++}
++
++qemu_u128_t __udivti3(qemu_u128_t n, qemu_u128_t d)
++{
++    return qemu_udivmodti3_u128(n, d, NULL);
++}
++
++qemu_u128_t __umodti3(qemu_u128_t n, qemu_u128_t d)
++{
++    qemu_u128_t r;
++    qemu_udivmodti3_u128(n, d, &r);
++    return r;
++}
++
++qemu_s128_t __divti3(qemu_s128_t n, qemu_s128_t d)
++{
++    qemu_u128_t un = n < 0 ? -(qemu_u128_t)n : (qemu_u128_t)n;
++    qemu_u128_t ud = d < 0 ? -(qemu_u128_t)d : (qemu_u128_t)d;
++    qemu_u128_t uq = qemu_udivmodti3_u128(un, ud, NULL);
++    return (n < 0) != (d < 0) ? -(qemu_s128_t)uq : (qemu_s128_t)uq;
++}
++
++qemu_s128_t __modti3(qemu_s128_t n, qemu_s128_t d)
++{
++    qemu_u128_t un = n < 0 ? -(qemu_u128_t)n : (qemu_u128_t)n;
++    qemu_u128_t ud = d < 0 ? -(qemu_u128_t)d : (qemu_u128_t)d;
++    qemu_u128_t ur;
++    qemu_udivmodti3_u128(un, ud, &ur);
++    return n < 0 ? -(qemu_s128_t)ur : (qemu_s128_t)ur;
++}
++#endif

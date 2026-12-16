@@ -1,0 +1,32 @@
+# R158 GSI vendor init additions (adapted from x64 TK-2 ksu-gsi.rc):
+# - gsi_console: stock console service only auto-starts when ro.debuggable=1;
+#   GSI user build has debuggable=0, so start an equivalent console ourselves.
+# - mark refresh at boot_completed: marks the long-lived serial shell for
+#   KernelSU sucompat (allowlist load alone does not mark running tasks).
+# - lock_settings set-disabled at boot_completed (x64 external-display fix:
+#   keyguard made external tasks isSleeping=true).
+service gsi_logcat /system/bin/logcat -f /dev/hvc1
+    class main
+    user root
+    group root logd
+    seclabel u:r:logcat:s0
+    disabled
+
+service gsi_console /system/bin/sh
+    class core
+    console
+    disabled
+    user shell
+    group shell log readproc
+    seclabel u:r:shell:s0
+    setenv HOSTNAME console
+    setenv PATH /data/local/tmp:/system/bin:/system/xbin:/vendor/bin:/vendor/xbin
+    shutdown critical
+
+on property:sys.boot_completed=1
+    exec u:r:ksu:s0 root -- /data/adb/ksud debug mark refresh
+    exec u:r:ksu:s0 root -- /system/bin/cmd lock_settings set-disabled --user 0 true
+on boot
+    start gsi_console
+    start gsi_logcat
+    exec u:r:ksu:s0 root -- /system/bin/logcat -f /data/local/tmp/gsi-boot-logcat.txt *:I

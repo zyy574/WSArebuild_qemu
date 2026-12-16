@@ -1,0 +1,12 @@
+# Android fstab file.
+#<dev>  <mnt_point> <type>  <mnt_flags options> <fs_mgr_flags>
+# TK-2 GSI adaptation: plain whole-device GSI system (vda, PCI 03.0 probes
+# first), vendor PCI-direct (07.0, GPT partname), no logical/super, no avb.
+# product/system_dlkm/system_ext logical partitions do not exist in the GSI
+# layout and are dropped. data/metadata lines byte-identical to stock.
+/dev/block/vda /system ext4 ro,barrier=1 wait
+/dev/block/pci/pci0000:00/0000:00:07.0/by-name/vendor /vendor ext4 ro,barrier=1 wait
+/dev/block/vdc   /data     ext4      noatime,nosuid,nodev,nomblk_io_submit,errors=panic   wait,check,quota,fileencryption=aes-256-xts:aes-256-cts,reservedsize=128M,fsverity,keydirectory=/metadata/vold/metadata_encryption,latemount
+/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata    /metadata    ext4    noatime,nosuid,nodev    wait,formattable,first_stage_mount
+/devices/*/block/vdf auto   auto      defaults    voldmanaged=sdcard:auto,encryptable=userdata
+/dev/block/zram0 none swap  defaults zramsize=75%

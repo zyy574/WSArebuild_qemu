@@ -1,0 +1,11 @@
+# Android fstab file.
+#<dev>  <mnt_point> <type>  <mnt_flags options> <fs_mgr_flags>
+# R158 GSI adaptation (virt/vdX): plain whole-device GSI system (vda),
+# whole-disk vendor (vdb), metadata (vdd), data (vdc). No logical/super, no avb.
+# product/system_dlkm/system_ext are dirs inside the GSI system image.
+/dev/block/vda /system ext4 ro,barrier=1 wait,first_stage_mount
+/dev/block/vdb /vendor ext4 ro,barrier=1 wait,first_stage_mount
+/dev/block/vdc   /data     ext4      noatime,nosuid,nodev,nomblk_io_submit,errors=panic   wait,check,quota,fileencryption=aes-256-xts:aes-256-cts,reservedsize=128M,fsverity,keydirectory=/metadata/vold/metadata_encryption,latemount
+/dev/block/vdd    /metadata    ext4    noatime,nosuid,nodev    wait,formattable,first_stage_mount
+/devices/*/block/vdf auto   auto      defaults    voldmanaged=sdcard:auto,encryptable=userdata
+/dev/block/zram0 none swap  defaults zramsize=75%

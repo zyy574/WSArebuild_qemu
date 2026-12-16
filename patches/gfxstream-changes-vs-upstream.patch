@@ -1,0 +1,3388 @@
+diff --git a/.kokoro/presubmit.sh b/.kokoro/presubmit.sh
+old mode 100755
+new mode 100644
+diff --git a/common/detector/shaders/generate_shader_embeds.sh b/common/detector/shaders/generate_shader_embeds.sh
+old mode 100755
+new mode 100644
+diff --git a/host/common/include/gfxstream/host/compositor.h b/host/common/include/gfxstream/host/compositor.h
+index aa2331d..1caeb3b 100644
+--- a/host/common/include/gfxstream/host/compositor.h
++++ b/host/common/include/gfxstream/host/compositor.h
+@@ -38,6 +38,9 @@ class Compositor {
+     struct CompositionRequest {
+         IColorBufferRef target;
+         std::vector<CompositionRequestLayer> layers;
++        /* Which HWC display this composition belongs to.  The P0 layer sink
++         * needs it so the desktop window only consumes display 0. */
++        uint32_t displayId = 0;
+     };
+ 
+     using CompositionFinishedWaitable = std::shared_future<void>;
+diff --git a/host/common/include/gfxstream/host/post_commands.h b/host/common/include/gfxstream/host/post_commands.h
+index 4eb1b3a..8bc899a 100644
+--- a/host/common/include/gfxstream/host/post_commands.h
++++ b/host/common/include/gfxstream/host/post_commands.h
+@@ -39,6 +39,7 @@ enum class PostCmd {
+     Screenshot = 4,
+     Exit = 5,
+     Block = 6,
++    PaintMultiDisplay = 7,
+ };
+ 
+ struct Post {
+@@ -55,6 +56,7 @@ struct Post {
+     std::unique_ptr<CompletionCallback> completionCallback = nullptr;
+     std::unique_ptr<Block> block = nullptr;
+     HandleType cbHandle = 0;
++    uint32_t displayId = 0;
+     std::optional<std::array<float, 16>> colorTransform;
+ 
+     // TODO: remove union here and separate into message structures
+diff --git a/host/common/include/gfxstream/host/post_worker.h b/host/common/include/gfxstream/host/post_worker.h
+index c901819..69e2efd 100644
+--- a/host/common/include/gfxstream/host/post_worker.h
++++ b/host/common/include/gfxstream/host/post_worker.h
+@@ -54,6 +54,12 @@ class PostWorker {
+     void compose(std::unique_ptr<FlatComposeRequest> composeRequest,
+                  std::unique_ptr<Post::CompletionCallback> composeCallback);
+ 
++    // paintMultiDisplay: paint one external display's current color buffer
++    // into its window on the post thread. Triggered by
++    // setDisplayColorBuffer so external frames do not wait for the next
++    // main-display post to piggyback their paint.
++    void paintMultiDisplay(uint32_t displayId, uint32_t cbHandle);
++
+     // clear: blanks out emulator display when refreshing the subwindow
+     // if there is no last posted color buffer to show yet.
+     void clear();
+@@ -80,6 +86,7 @@ class PostWorker {
+     virtual void exitImpl() = 0;
+     virtual void unbindContext() {}
+     virtual std::shared_future<void> composeImpl(const FlatComposeRequest& composeRequest);
++    virtual void paintMultiDisplayImpl(uint32_t displayId, uint32_t cbHandle) {}
+ 
+    protected:
+     GlobalState* m_globalState;
+diff --git a/host/common/post_worker.cpp b/host/common/post_worker.cpp
+index 0327bdb..baf05c4 100644
+--- a/host/common/post_worker.cpp
++++ b/host/common/post_worker.cpp
+@@ -43,6 +43,7 @@ std::shared_future<void> PostWorker::composeImpl(const FlatComposeRequest& compo
+     }
+ 
+     Compositor::CompositionRequest compositorRequest = {};
++    compositorRequest.displayId = composeRequest.displayId;
+     compositorRequest.target = m_globalState->findColorBuffer(composeRequest.targetHandle);
+     if (!compositorRequest.target) {
+         GFXSTREAM_ERROR("Compose target is null (cb=0x%x).", composeRequest.targetHandle);
+@@ -121,6 +122,12 @@ void PostWorker::compose(std::unique_ptr<FlatComposeRequest> composeRequest,
+     }));
+ }
+ 
++void PostWorker::paintMultiDisplay(uint32_t displayId, uint32_t cbHandle) {
++    runTask(std::packaged_task<void()>([this, displayId, cbHandle] {
++        paintMultiDisplayImpl(displayId, cbHandle);
++    }));
++}
++
+ void PostWorker::clear() {
+     runTask(std::packaged_task<void()>([this] { clearImpl(); }));
+ }
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 01959d3..5dc866a 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/resource.h>
+ #endif
+ #include <time.h>
++#include <chrono>
+ 
+ #include <iomanip>
+ #include <mutex>
+@@ -628,6 +629,22 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void setVsyncHz(int vsyncHz);
+     void scheduleVsyncTask(VsyncThread::VsyncTask task);
+     void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
++    /* P0 M1.2: extra on-screen windows sharing the composed frame texture. */
++    void p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height, const float crop[4]);
++    void p0WindowUpdate(uintptr_t hwnd, const float crop[4]);
++    void p0WindowRemove(uintptr_t hwnd);
++    void p0WindowClear();
++    /* M4 route B: per-physical-display window painting its own color buffer. */
++    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle);
++    void p0MultiWindowRemove(uintptr_t hwnd);
++    bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);
++    bool p0CaptureMain(const char* bmpPath);
++    void* p0CaptureMainBitmap();
++    void* p0CaptureDisplayBitmap(uintptr_t hwnd);
++    int p0MainPostCount();
++    void p0MainSigWanted(bool wanted);
++    bool p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter);
++    bool p0ResetMultiSurface(uintptr_t hwnd);
+     void setDisplayActiveConfig(int configId);
+     int getDisplayConfigsCount();
+     int getDisplayConfigsParam(int configId, EGLint param);
+@@ -1573,6 +1590,9 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
+         auto displayGl = impl->m_emulationGl->getDisplay();
+         impl->m_displayGl = displayGl;
+         impl->m_displaySurfaceUsers.push_back(displayGl);
++        /* P0 M1.2: let the display create extra window surfaces on the post
++         * thread using this same (shared) EGL context. */
++        displayGl->p0SetEmulation(impl->m_emulationGl.get());
+     }
+ #endif
+ 
+@@ -1790,6 +1810,10 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+             m_postWorker->compose(std::move(composeRequest), std::move(composeCallback));
+             break;
+         }
++        case PostCmd::PaintMultiDisplay: {
++            m_postWorker->paintMultiDisplay(post.displayId, post.cbHandle);
++            break;
++        }
+         case PostCmd::Clear:
+             m_postWorker->clear();
+             break;
+@@ -2893,6 +2917,21 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
+     // display 0 and Pixel Fold's outer display 6 to post.
+     const std::optional<uint32_t> effectiveDisplayId =
+         postedDisplayId.has_value() ? postedDisplayId : resolveColorBufferDisplayId(p_colorbuffer);
++    {
++        /* Present-pipeline probe (env P0_PRESENT_TIMING): external frame
++         * became ready (its cb was set as current); its window paint only
++         * happens piggybacked on a later main-display post, so this
++         * timestamp minus the paintcall timestamp measures that wait. */
++        static const bool s_presTiming = getenv("P0_PRESENT_TIMING") != nullptr;
++        if (s_presTiming && effectiveDisplayId.has_value() &&
++            effectiveDisplayId.value() != 0) {
++            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++            fprintf(stderr, "[p0-presstage] t=%lld stage=enq disp=%u cb=%u\n", tms,
++                    effectiveDisplayId.value(), p_colorbuffer);
++            fflush(stderr);
++        }
++    }
+     if (!shouldPostColorBufferToMainDisplay(effectiveDisplayId)) {
+         colorBuffer->touch();
+         decColorBufferRefCountLocked(p_colorbuffer);
+@@ -3609,11 +3648,6 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
+         case 2: {
+             // support for multi-display
+             ComposeDevice_v2* p2 = (ComposeDevice_v2*)buffer;
+-            if (p2->displayId != 0) {
+-                mutex.unlock();
+-                setDisplayColorBuffer(p2->displayId, p2->targetHandle);
+-                mutex.lock();
+-            }
+             Post composeCmd;
+             composeCmd.composeVersion = 2;
+             composeCmd.composeBuffer.resize(bufferSize);
+@@ -3621,6 +3655,16 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
+             composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
+             composeCmd.cmd = PostCmd::Compose;
+             sendPostWorkerCmd(std::move(composeCmd));
++            if (p2->displayId != 0) {
++                /* Register + enqueue the external paint AFTER the compose
++                 * command: paint draws the just-composed target buffer, so
++                 * it must execute after compose on the post thread.  (It
++                 * previously ran first and repainted the previous frame's
++                 * content, adding a fixed one-frame lag to externals.) */
++                mutex.unlock();
++                setDisplayColorBuffer(p2->displayId, p2->targetHandle);
++                mutex.lock();
++            }
+             return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
+         }
+ 
+@@ -4279,8 +4323,32 @@ int FrameBuffer::Impl::destroyDisplay(uint32_t displayId) {
+ }
+ 
+ int FrameBuffer::Impl::setDisplayColorBuffer(uint32_t displayId, uint32_t colorBuffer) {
+-    return get_gfxstream_multi_display_operations().set_display_color_buffer(displayId,
+-                                                                             colorBuffer);
++    {
++        /* Present-pipeline probe: this is where an external display's
++         * new color buffer becomes current (rcSetDisplayColorBuffer and
++         * the compose path both funnel here). Its paint happens later,
++         * piggybacked on a main-display post. */
++        static const bool s_presTiming = getenv("P0_PRESENT_TIMING") != nullptr;
++        if (s_presTiming && displayId != 0) {
++            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++            fprintf(stderr, "[p0-presstage] t=%lld stage=enq disp=%u cb=%u\n", tms,
++                    displayId, colorBuffer);
++            fflush(stderr);
++        }
++    }
++    int res = get_gfxstream_multi_display_operations().set_display_color_buffer(displayId,
++                                                                                colorBuffer);
++    if (res == 0 && displayId != 0 && colorBuffer != 0) {
++        /* Paint promptly on the post thread instead of waiting for the
++         * next main-display post to piggyback this display's paint. */
++        Post paintCmd;
++        paintCmd.cmd = PostCmd::PaintMultiDisplay;
++        paintCmd.displayId = displayId;
++        paintCmd.cbHandle = colorBuffer;
++        sendPostWorkerCmd(std::move(paintCmd));
++    }
++    return res;
+ }
+ 
+ int FrameBuffer::Impl::getDisplayColorBuffer(uint32_t displayId, uint32_t* colorBuffer) {
+@@ -5154,6 +5222,119 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+ 
+ bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
+ 
++/* P0 M1.2: forward extra windows to DisplayGl.  No pixel data crosses this
++ * boundary; only an HWND, a size and a crop rectangle. */
++void FrameBuffer::Impl::p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height,
++                                    const float crop[4]) {
++    AutoLock mutex(m_lock);
++    if (m_displayGl) m_displayGl->p0WindowAdd(hwnd, width, height, crop);
++}
++
++void FrameBuffer::Impl::p0WindowUpdate(uintptr_t hwnd, const float crop[4]) {
++    AutoLock mutex(m_lock);
++    if (m_displayGl) m_displayGl->p0WindowUpdate(hwnd, crop);
++}
++
++void FrameBuffer::Impl::p0WindowRemove(uintptr_t hwnd) {
++    AutoLock mutex(m_lock);
++    if (m_displayGl) m_displayGl->p0WindowRemove(hwnd);
++}
++
++void FrameBuffer::Impl::p0WindowClear() {
++    AutoLock mutex(m_lock);
++    if (m_displayGl) m_displayGl->p0WindowClear();
++}
++
++void FrameBuffer::p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height,
++                              const float crop[4]) {
++    mImpl->p0WindowAdd(hwnd, width, height, crop);
++}
++void FrameBuffer::p0WindowUpdate(uintptr_t hwnd, const float crop[4]) {
++    mImpl->p0WindowUpdate(hwnd, crop);
++}
++void FrameBuffer::p0WindowRemove(uintptr_t hwnd) { mImpl->p0WindowRemove(hwnd); }
++void FrameBuffer::p0WindowClear() { mImpl->p0WindowClear(); }
++
++/* M4 route B: resolve the display's color buffer and paint it whole into the
++ * display's window.  Deliberately no m_lock here: this runs on the post
++ * thread inside PostWorkerGl::postImpl, where holding the FrameBuffer lock
++ * across a GL paint (and a possible main-context restore) risks stalling or
++ * deadlocking other FrameBuffer entry points.  findColorBuffer has its own
++ * lock; m_displayGl is set once at init and read-only afterwards. */
++bool FrameBuffer::Impl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle) {
++    if (!hwnd || !cbHandle || !m_displayGl) return false;
++    IColorBufferRef ref = findColorBuffer(cbHandle);
++    if (!ref) return false;
++    auto* cbGl = ref->getColorBufferGl();
++    if (!cbGl) return false;
++    const uint32_t w = cbGl->getWidth();
++    const uint32_t h = cbGl->getHeight();
++    if (!w || !h) return false;
++    return m_displayGl->p0PaintMultiDisplay(hwnd, w, h, cbGl->getTexture(), (int)w, (int)h);
++}
++
++void FrameBuffer::Impl::p0MultiWindowRemove(uintptr_t hwnd) {
++    if (!hwnd || !m_displayGl) return;
++    m_displayGl->p0MultiWindowRemove(hwnd);
++}
++
++bool FrameBuffer::Impl::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath) {
++    if (!hwnd || !bmpPath || !m_displayGl) return false;
++    return m_displayGl->p0CaptureMultiDisplay(hwnd, bmpPath);
++}
++bool FrameBuffer::Impl::p0CaptureMain(const char* bmpPath) {
++    if (!bmpPath || !m_displayGl) return false;
++    /* TK-S4-D main capture is deferred-only: direct redraw attempts
++     * (raw texture name, then postLayer replay) both sampled black --
++     * the colorbuffer EGLImage attachment is per-context and neither
++     * survived the cross-thread direct draw. The post-thread hook dumps
++     * the real composed frame pre-swap; it needs a post within 5s
++     * (snapshot eviction captures right after the victim was live, so
++     * frames are flowing; a long-idle static main may time out and the
++     * caller retries). */
++    return m_displayGl->p0CaptureMain(bmpPath);
++}
++
++bool FrameBuffer::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle) {
++    return mImpl->p0PaintMultiDisplay(hwnd, cbHandle);
++}
++void FrameBuffer::p0MultiWindowRemove(uintptr_t hwnd) { mImpl->p0MultiWindowRemove(hwnd); }
++bool FrameBuffer::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath) {
++    return mImpl->p0CaptureMultiDisplay(hwnd, bmpPath);
++}
++bool FrameBuffer::p0CaptureMain(const char* bmpPath) { return mImpl->p0CaptureMain(bmpPath); }
++void* FrameBuffer::Impl::p0CaptureMainBitmap() {
++    if (!m_displayGl) return nullptr;
++    return m_displayGl->p0CaptureMainBitmap();
++}
++void* FrameBuffer::Impl::p0CaptureDisplayBitmap(uintptr_t hwnd) {
++    if (!hwnd || !m_displayGl) return nullptr;
++    return m_displayGl->p0CaptureDisplayBitmap(hwnd);
++}
++void* FrameBuffer::p0CaptureMainBitmap() { return mImpl->p0CaptureMainBitmap(); }
++void* FrameBuffer::p0CaptureDisplayBitmap(uintptr_t hwnd) { return mImpl->p0CaptureDisplayBitmap(hwnd); }
++int FrameBuffer::Impl::p0MainPostCount() {
++    if (!m_displayGl) return 0;
++    return m_displayGl->p0MainPostCount();
++}
++int FrameBuffer::p0MainPostCount() { return mImpl->p0MainPostCount(); }
++void FrameBuffer::Impl::p0MainSigWanted(bool wanted) {
++    if (m_displayGl) m_displayGl->p0MainSigWanted(wanted);
++}
++bool FrameBuffer::Impl::p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter) {
++    if (!m_displayGl) return false;
++    return m_displayGl->p0MainSigQuery(outSig576, outMean, outCounter);
++}
++void FrameBuffer::p0MainSigWanted(bool wanted) { mImpl->p0MainSigWanted(wanted); }
++bool FrameBuffer::p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter) {
++    return mImpl->p0MainSigQuery(outSig576, outMean, outCounter);
++}
++bool FrameBuffer::Impl::p0ResetMultiSurface(uintptr_t hwnd) {
++    if (!hwnd || !m_displayGl) return false;
++    return m_displayGl->p0ResetMultiSurface(hwnd);
++}
++bool FrameBuffer::p0ResetMultiSurface(uintptr_t hwnd) { return mImpl->p0ResetMultiSurface(hwnd); }
++
+ int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
+ 
+ int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index b845f07..6b5a647 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -115,6 +115,29 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+     // Return true on success, false otherwise.
+     bool removeSubWindow();
+ 
++    // P0 M1.2: extra windows that present a cropped region of the same
++    // composed frame texture.  crop is normalized {l,t,r,b} in composed-frame
++    // space, y-down (same convention as HWC ComposeLayer.crop).
++    void p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height, const float crop[4]);
++    void p0WindowUpdate(uintptr_t hwnd, const float crop[4]);
++    void p0WindowRemove(uintptr_t hwnd);
++    void p0WindowClear();
++
++    /* M4 route B: paint one display's own color buffer whole into its window. */
++    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle);
++    void p0MultiWindowRemove(uintptr_t hwnd);
++
++    /* TK-S4-D: on-demand capture of the last painted frame to BMP. */
++    bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);
++    bool p0CaptureMain(const char* bmpPath);
++    /* §42: in-process HBITMAP variants (caller owns; nullptr on failure). */
++    void* p0CaptureMainBitmap();
++    void* p0CaptureDisplayBitmap(uintptr_t hwnd);
++    int p0MainPostCount();
++    void p0MainSigWanted(bool wanted);
++    bool p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter);
++    bool p0ResetMultiSurface(uintptr_t hwnd);
++
+     // Return a pointer to the global instance. initialize() must be called
+     // previously, or this will return NULL.
+     static FrameBuffer* getFB();
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index 122d0ca..99f5266 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -67,6 +67,31 @@ void unbindFbo() {
+     s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ }
+ 
++// P0: Microsoft OpenGL-on-D3D12 (Mesa, WoA) rejects BGRA8_EXT texture
++// storage (glTexImage2D -> GL_INVALID_VALUE, FBO incomplete), silently
++// discarding every guest draw into colorbuffers -> black frames on
++// ARM while x64 NVIDIA works. Probe once (requires current GL
++// context); fall back to RGBA8 storage - readback/sampling convert
++// channel order via the format parameters. Env P0_CB_RGBA8=1 forces.
++static std::optional<bool> s_bgra8Supported;
++static bool Bgra8Supported() {
++    if (getenv("P0_CB_RGBA8")) { s_bgra8Supported = false; return false; }
++    if (s_bgra8Supported) return *s_bgra8Supported;
++    GLuint t = 0;
++    s_gles2.glGenTextures(1, &t);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, t);
++    (void)s_gles2.glGetError();
++    s_gles2.glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA8_EXT, 1, 1, 0, GL_BGRA_EXT,
++                         GL_UNSIGNED_BYTE, nullptr);
++    const bool ok = s_gles2.glGetError() == GL_NO_ERROR;
++    s_gles2.glBindTexture(GL_TEXTURE_2D, 0);
++    s_gles2.glDeleteTextures(1, &t);
++    s_bgra8Supported = ok;
++    GFXSTREAM_ERROR("[p0-bgra] BGRA8_EXT supported=%d (B8G8R8A8 storage=%s)", (int)ok,
++                    ok ? "GL_BGRA8_EXT" : "GL_RGBA8 fallback");
++    return ok;
++}
++
+ std::optional<GLenum> GetSizedInternalFormat(GfxstreamFormat format) {
+     switch (format) {
+         case GfxstreamFormat::B4G4R4A4_UNORM:
+@@ -74,7 +99,7 @@ std::optional<GLenum> GetSizedInternalFormat(GfxstreamFormat format) {
+         case GfxstreamFormat::B5G5R5A1_UNORM:
+             return GL_RGBA8;
+         case GfxstreamFormat::B8G8R8A8_UNORM:
+-            return GL_BGRA8_EXT;
++            return Bgra8Supported() ? GL_BGRA8_EXT : GL_RGBA8;
+         case GfxstreamFormat::BLOB:
+             return GL_R8;
+         case GfxstreamFormat::D16_UNORM:
+@@ -311,6 +336,12 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+         gfxstream::host::GfxstreamFormat format, HandleType hndl, ContextHelper* helper,
+         TextureDraw* textureDraw, bool fastBlitSupported, const gfxstream::host::FeatureSet& features,
+         PixelReadFormats& pixelReadFormats) {
++    // P0: bind helper context first so BGRA8 support probing (inside
++    // GetSizedInternalFormat) runs with a current GL context.
++    RecursiveScopedContextBind earlyContext(helper);
++    if (!earlyContext.isOk()) {
++        return nullptr;
++    }
+     auto formatOpenglParamsOpt = GetFormatOpenglParameters(format);
+     if (!formatOpenglParamsOpt) {
+         const std::string formatString = ToString(format);
+@@ -387,9 +418,10 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+         cb->m_BRSwizzle = true;
+     }
+ 
++    const EGLint kImgAttribs[] = {0x9F00, 1, EGL_WIDTH, (EGLint)p_width, EGL_HEIGHT, (EGLint)p_height, EGL_NONE};
+     cb->m_blitEGLImage = s_egl.eglCreateImageKHR(
+             p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+-            (EGLClientBuffer)SafePointerFromUInt(cb->m_blitTex), NULL);
++            (EGLClientBuffer)SafePointerFromUInt(cb->m_blitTex), kImgAttribs);
+ 
+     cb->m_resizer = new TextureResize(p_width, p_height);
+ 
+@@ -407,7 +439,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+ 
+     cb->m_eglImage =
+         s_egl.eglCreateImageKHR(p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+-                                (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), NULL);
++                                (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), kImgAttribs);
+ 
+     s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
+ 
+@@ -1080,6 +1112,7 @@ bool ColorBufferGl::bindToTexture() {
+     } else {
+         s_gles1.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
+     }
++
+     return true;
+ }
+ 
+@@ -1113,6 +1146,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+         s_gles1.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER_OES,
+                                                        m_eglImage);
+     }
++
+     return true;
+ }
+ 
+diff --git a/host/gl/color_buffer_gl.h b/host/gl/color_buffer_gl.h
+index ac20fac..9ca124f 100644
+--- a/host/gl/color_buffer_gl.h
++++ b/host/gl/color_buffer_gl.h
+@@ -172,6 +172,11 @@ class ColorBufferGl {
+     bool bindToTexture();
+     bool bindToTexture2();
+ 
++    // P0 (Mesa WoA): first non-m_tex host texture bound for this
++    // colorbuffer (the object guest draws actually land in when the
++    // EGLImage guest-name lookup wraps the wrong texture). Recorded
++    // in bindToTexture; copied from at later binds and at post time.
++
+     // Bind the current context's EGL_RENDERBUFFER_OES render buffer to this
+     // ColorBufferGl's EGLImage. This is intended to implement
+     // glEGLImageTargetRenderbufferStorageOES() for all GLES versions.
+diff --git a/host/gl/compositor_gl.cpp b/host/gl/compositor_gl.cpp
+index c6ef5f7..3aaef5d 100644
+--- a/host/gl/compositor_gl.cpp
++++ b/host/gl/compositor_gl.cpp
+@@ -14,6 +14,177 @@
+ 
+ #include "compositor_gl.h"
+ 
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#define P0_LAYER_SINK_IMPL 1
++#include "gfxstream/host/p0_layer_sink.h"
++
++/* P0 M1: optional per-layer sink.  Registered once from the qemu host at init
++ * time; the render thread only does a relaxed load.  Never called when null. */
++static std::atomic<p0_layer_sink_fn> sP0LayerSink{nullptr};
++
++extern "C" void stream_renderer_set_p0_layer_sink(p0_layer_sink_fn sink) {
++    sP0LayerSink.store(sink, std::memory_order_release);
++}
++
++/* P0 M1.3: app-task rectangles that must not be drawn into the desktop frame.
++ * Written from the layer-sink callback (render thread, once per compose) and
++ * read at the top of the next compose.  A tiny mutex is fine here: there is no
++ * contention (single writer) and the critical section is a vector swap. */
++static std::mutex sP0SkipMx;
++static std::vector<int32_t> sP0SkipRects;  /* 4 ints per rect: l,t,r,b */
++
++extern "C" void stream_renderer_p0_skip_set(const int32_t* rects, int32_t count) {
++    std::lock_guard<std::mutex> lk(sP0SkipMx);
++    if (!rects || count <= 0) {
++        sP0SkipRects.clear();
++        return;
++    }
++    sP0SkipRects.assign(rects, rects + (size_t)count * 4);
++}
++
++/* True when the layer belongs to an app task and must stay out of the desktop
++ * frame.  "Entirely inside" with a small tolerance: HWC occasionally rounds a
++ * caption or a rounded-corner layer a couple of pixels outside the task rect,
++ * and skipping on partial overlap would punch half a window out of the desktop. */
++static bool p0LayerIsAppRect(const gfxstream::host::hwc_rect_t& f,
++                             const std::vector<int32_t>& skip) {
++    if (skip.empty()) return false;
++    constexpr int kTol = 4;
++    for (size_t i = 0; i + 3 < skip.size(); i += 4) {
++        if (f.left >= skip[i] - kTol && f.top >= skip[i + 1] - kTol &&
++            f.right <= skip[i + 2] + kTol && f.bottom <= skip[i + 3] + kTol) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* A layer counts as app content when it either sits inside a known task rect
++ * (that is how a window is discovered) or carries a colorbuffer already known to
++ * belong to an app task.  Geometry alone is not enough: animations move the
++ * task out of its rect -- the shade scales the whole task and Recents shrinks it
++ * into a card -- so the rect test fails mid-animation and the app flashed
++ * through into the desktop frame.  Identity survives those frames. */
++struct P0AppCbEntry {
++    uint32_t cb;
++    uint64_t lastSeenGen;
++};
++static std::mutex sP0AppCbMx;
++static std::vector<P0AppCbEntry> sP0AppCbEntries;
++static uint64_t sP0AppCbGen = 0;
++constexpr uint64_t kP0AppCbTtl = 900; /* composes; ~15s at 60fps, ~15min idle */
++
++/* P0_M1_NO_CBID=1 drops the identity rule, leaving pure geometry.  Kept so the
++ * flash can be reproduced on the same binary for A/B verification. */
++static bool p0CbIdEnabled() {
++    static const bool enabled = getenv("P0_M1_NO_CBID") == nullptr;
++    return enabled;
++}
++
++static bool p0AppCbKnown(uint32_t cb) {
++    if (!cb || !p0CbIdEnabled()) return false;
++    std::lock_guard<std::mutex> lk(sP0AppCbMx);
++    for (const P0AppCbEntry& e : sP0AppCbEntries) {
++        if (e.cb == cb) return true;
++    }
++    return false;
++}
++
++static void p0AppCbTouch(uint32_t cb, uint64_t gen) {
++    if (!cb) return;
++    std::lock_guard<std::mutex> lk(sP0AppCbMx);
++    for (P0AppCbEntry& e : sP0AppCbEntries) {
++        if (e.cb == cb) {
++            e.lastSeenGen = gen;
++            return;
++        }
++    }
++    sP0AppCbEntries.push_back({cb, gen});
++}
++
++static void p0AppCbExpire(uint64_t gen) {
++    std::lock_guard<std::mutex> lk(sP0AppCbMx);
++    for (size_t i = 0; i < sP0AppCbEntries.size();) {
++        if (sP0AppCbEntries[i].lastSeenGen + kP0AppCbTtl < gen) {
++            sP0AppCbEntries.erase(sP0AppCbEntries.begin() + (long)i);
++        } else {
++            ++i;
++        }
++    }
++}
++
++/* P0_M1_LAYERDBG=1: name every layer that is neither inside a task rect nor a
++ * known app colorbuffer yet gets drawn into the desktop frame -- that is exactly
++ * the set that can flash through during an animation.  Logged once per new cb so
++ * the output stays readable. */
++static void p0LogSuspectLayer(uint32_t cb, const gfxstream::host::hwc_rect_t& f) {
++    static const bool enabled = getenv("P0_M1_LAYERDBG") != nullptr;
++    if (!enabled) return;
++    static std::vector<uint32_t> seen;
++    for (uint32_t s : seen) {
++        if (s == cb) return;
++    }
++    seen.push_back(cb);
++    if (seen.size() > 64) seen.erase(seen.begin());
++    fprintf(stderr, "[p0-m1] suspect cb=%u frame=(%d,%d %dx%d)\n", cb, f.left, f.top,
++            f.right - f.left, f.bottom - f.top);
++    fflush(stderr);
++}
++
++static void p0DumpAppCbs() {
++    static const bool enabled = getenv("P0_M1_LAYERDBG") != nullptr;
++    if (!enabled) return;
++    static std::vector<uint32_t> last;
++    std::vector<uint32_t> cur;
++    {
++        std::lock_guard<std::mutex> lk(sP0AppCbMx);
++        cur.reserve(sP0AppCbEntries.size());
++        for (const P0AppCbEntry& e : sP0AppCbEntries) cur.push_back(e.cb);
++    }
++    if (cur == last) return;
++    last = cur;
++    fprintf(stderr, "[p0-m1] appcbs n=%zu:", cur.size());
++    for (uint32_t cb : cur) fprintf(stderr, " %u", cb);
++    fprintf(stderr, "\n");
++    fflush(stderr);
++}
++
++/* App layers of the last compose, WITH their texture.  Read by DisplayGl when it
++ * replays a window's own content, so a window never samples the desktop frame. */
++static std::mutex sP0AppLayersMx;
++static std::vector<P0AppLayerInfo> sP0AppLayers;
++static uint64_t sP0AppLayersStamp = 0; /* compose gen of the last real set */
++
++extern "C" int32_t stream_renderer_p0_app_layers(P0AppLayerInfo* out, int32_t cap) {
++    std::lock_guard<std::mutex> lk(sP0AppLayersMx);
++    const int32_t n = (int32_t)sP0AppLayers.size();
++    if (!out || cap <= 0) return n;
++    const int32_t copy = n < cap ? n : cap;
++    for (int32_t i = 0; i < copy; ++i) out[i] = sP0AppLayers[(size_t)i];
++    return copy;
++}
++
++static void p0RecordAppLayer(std::vector<P0AppLayerInfo>& dst,
++                             const gfxstream::host::Compositor::CompositionRequestLayer& layer,
++                             uint32_t srcW, uint32_t srcH, uint32_t tex) {
++    P0AppLayerInfo r = {};
++    const gfxstream::host::hwc_rect_t& f = layer.props.displayFrame;
++    const gfxstream::host::hwc_frect_t& c = layer.props.crop;
++    r.tex = tex;
++    r.l = f.left; r.t = f.top; r.r = f.right; r.b = f.bottom;
++    r.cropL = c.left; r.cropT = c.top; r.cropR = c.right; r.cropB = c.bottom;
++    r.srcW = (int32_t)srcW; r.srcH = (int32_t)srcH;
++    r.alpha = (float)layer.props.alpha;
++    r.blendMode = (int32_t)layer.props.blendMode;
++    r.transform = (int32_t)layer.props.transform;
++    r.composeMode = (int32_t)layer.props.composeMode;
++    dst.push_back(r);
++}
++
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "color_buffer_gl.h"
+ #include "debug_gl.h"
+@@ -58,6 +229,62 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+ 
+     const uint32_t targetWidth = targetCbGl->getWidth();
+     const uint32_t targetHeight = targetCbGl->getHeight();
++
++    /* P0 M1 探针 P2 文本埋点（P0_LAYER_LOG=1 才开） + M1 layer sink。
++     * 两条路径共用一次遍历：未设 env 且 sink 未注册时只有一次 getenv +
++     * 一次 relaxed atomic load，零分配、零日志。
++     * sink 回调必须非阻塞（宿主侧只做 memcpy + PostMessage 到 UI 线程）。 */
++    const char* p0LayerEnv = getenv("P0_LAYER_LOG");
++    const bool p0LayerLog = p0LayerEnv && p0LayerEnv[0] == '1';
++    const p0_layer_sink_fn p0Sink = sP0LayerSink.load(std::memory_order_relaxed);
++    if (p0LayerLog || p0Sink) {
++        static unsigned long long sP0ComposeSeq = 0;
++        const unsigned long long seq = ++sP0ComposeSeq;
++        std::vector<P0LayerInfo> p0Infos;
++        if (p0Sink) p0Infos.reserve(composeRequest.layers.size());
++        if (p0LayerLog) {
++            fprintf(stderr, "[p0-layer] #%llu n=%zu target=%ux%u\n", seq,
++                    composeRequest.layers.size(), targetWidth, targetHeight);
++        }
++        size_t idx = 0;
++        for (const CompositionRequestLayer& l : composeRequest.layers) {
++            const hwc_rect_t& f = l.props.displayFrame;
++            const hwc_frect_t& c = l.props.crop;
++            if (p0Sink) {
++                P0LayerInfo info = {};
++                info.cb = l.props.cbHandle;
++                info.composeMode = (int32_t)l.props.composeMode;
++                info.l = f.left; info.t = f.top; info.r = f.right; info.b = f.bottom;
++                info.cropL = c.left; info.cropT = c.top;
++                info.cropR = c.right; info.cropB = c.bottom;
++                info.alpha = (float)l.props.alpha;
++                info.blendMode = (int32_t)l.props.blendMode;
++                info.transform = (int32_t)l.props.transform;
++                p0Infos.push_back(info);
++            }
++            if (p0LayerLog) {
++                fprintf(stderr,
++                        "[p0-layer]   L[%zu] cb=%u mode=%d frame=(%d,%d %dx%d) "
++                        "crop=(%.1f,%.1f %.1fx%.1f) blend=%d alpha=%.2f tf=%d\n",
++                        idx, l.props.cbHandle, (int)l.props.composeMode, f.left, f.top,
++                        f.right - f.left, f.bottom - f.top, c.left, c.top, c.right - c.left,
++                        c.bottom - c.top, (int)l.props.blendMode, (double)l.props.alpha,
++                        (int)l.props.transform);
++            }
++            ++idx;
++        }
++        if (p0Sink) {
++            P0LayerFrame frame = {};
++            frame.displayId = composeRequest.displayId;
++            frame.width = targetWidth;
++            frame.height = targetHeight;
++            frame.layerCount = (uint32_t)p0Infos.size();
++            frame.layers = p0Infos.data();
++            p0Sink(&frame);
++        }
++        if (p0LayerLog) fflush(stderr);
++    }
++
+     const GLuint targetTexture = targetCbGl->getTexture();
+     GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() into texture:%d", targetTexture);
+ 
+@@ -75,7 +302,21 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+ 
+     m_textureDraw->prepareForDrawLayer();
+ 
++    /* Snapshot after the sink ran above, so an app window discovered in this
++     * very compose already stays out of the desktop frame. */
++    std::vector<int32_t> p0Skip;
++    {
++        std::lock_guard<std::mutex> lk(sP0SkipMx);
++        if (!sP0SkipRects.empty()) p0Skip = sP0SkipRects;
++    }
++
++    std::vector<P0AppLayerInfo> p0Apps;
++    const uint64_t p0Gen = ++sP0AppCbGen;
+     for (const CompositionRequestLayer& layer : composeRequest.layers) {
++        const uint32_t p0Cb = layer.props.cbHandle;
++        const bool isApp = p0LayerIsAppRect(layer.props.displayFrame, p0Skip) ||
++                           p0AppCbKnown(p0Cb);
++        if (isApp && p0Cb) p0AppCbTouch(p0Cb, p0Gen);
+         if (layer.props.composeMode == HWC2_COMPOSITION_DEVICE) {
+             auto layerCb = layer.source;
+             if (!layerCb) {
+@@ -88,13 +329,37 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+             }
+ 
+             const GLuint layerTexture = layerCbGl->getTexture();
++            if (isApp) {
++                /* Keep it out of the desktop frame, but remember its texture so
++                 * the app's own window can replay it. */
++                p0RecordAppLayer(p0Apps, layer, layerCbGl->getWidth(), layerCbGl->getHeight(),
++                                 layerTexture);
++                continue;
++            }
++            p0LogSuspectLayer(p0Cb, layer.props.displayFrame);
+             GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() from layer texture:%d", layerTexture);
+             m_textureDraw->drawLayer(layer.props, targetWidth, targetHeight, layerCbGl->getWidth(),
+                                      layerCbGl->getHeight(), layerTexture);
+         } else {
++            if (isApp) continue;  /* solid app backdrop has nothing to replay */
+             m_textureDraw->drawLayer(layer.props, targetWidth, targetHeight, 1, 1, 0);
+         }
+     }
++    /* Only replace the replay set when this frame actually had separable app
++     * layers.  Frames where SurfaceFlinger pre-composes the screen (shade pull,
++     * Recents) contain no app layer at all; clearing the set there would blank
++     * every app window, so the last real content is kept (frozen) instead. */
++    {
++        std::lock_guard<std::mutex> lk(sP0AppLayersMx);
++        if (!p0Apps.empty()) {
++            sP0AppLayers.swap(p0Apps);
++            sP0AppLayersStamp = p0Gen;
++        } else if (sP0AppLayersStamp + kP0AppCbTtl < p0Gen) {
++            sP0AppLayers.clear();
++        }
++    }
++    p0AppCbExpire(p0Gen);
++    p0DumpAppCbs();
+ 
+     s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     s_gles2.glViewport(restoredViewport[0], restoredViewport[1], restoredViewport[2],
+diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
+index fe04628..b7bba89 100644
+--- a/host/gl/display_gl.cpp
++++ b/host/gl/display_gl.cpp
+@@ -14,12 +14,32 @@
+ 
+ #include "display_gl.h"
+ 
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
+ #include "color_buffer_gl.h"
+ #include "display_surface_gl.h"
++#include "emulation_gl.h"
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/display_operations.h"
++#include "gfxstream/host/p0_layer_sink.h"
+ #include "texture_draw.h"
+ 
+ namespace gfxstream {
+@@ -34,6 +54,68 @@ std::shared_future<void> getCompletedFuture() {
+     return completedFuture;
+ }
+ 
++/* P0 present instrumentation (env P0_PRESENT_LOG=1): counts actual
++ * DisplayGl::post executions (Windows window presents via eglSwapBuffers)
++ * and SwapBuffers durations, printed once per second to stderr.
++ * Lets us compare host-side on-screen present rate against guest-side
++ * fence/framestats rates to detect dropped or duplicated frames. */
++bool p0PresentLogEnabled() {
++    static const bool enabled = getenv("P0_PRESENT_LOG") != nullptr;
++    return enabled;
++}
++
++std::atomic<unsigned long long> g_p0PresentCount{0};
++std::atomic<long long> g_p0PresentGapSumNs{0};
++std::atomic<unsigned long long> g_p0PresentGapCount{0};
++std::atomic<long long> g_p0LastPresentNs{0};
++std::atomic<long long> g_p0SwapSumUs{0};
++std::atomic<long long> g_p0SwapMaxUs{0};
++std::atomic<unsigned long long> g_p0SwapCount{0};
++std::atomic<bool> g_p0PresentThreadStarted{false};
++
++void p0PresentThread() {
++    unsigned long long prev = 0;
++    for (;;) {
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++        unsigned long long cur = g_p0PresentCount.load();
++        double rate = (double)(cur - prev);
++        prev = cur;
++        long long gapSum = g_p0PresentGapSumNs.exchange(0);
++        unsigned long long gapCnt = g_p0PresentGapCount.exchange(0);
++        double gapMs = gapCnt ? (double)gapSum / (double)gapCnt / 1e6 : 0.0;
++        long long swapSum = g_p0SwapSumUs.exchange(0);
++        long long swapMax = g_p0SwapMaxUs.exchange(0);
++        unsigned long long swapCnt = g_p0SwapCount.exchange(0);
++        double swapAvgUs = swapCnt ? (double)swapSum / (double)swapCnt : 0.0;
++        fprintf(stderr,
++                "[p0-present] presents/s=%.1f gap_avg=%.2fms swap_avg=%.1fus swap_max=%lldus "
++                "total=%llu\n",
++                rate, gapMs, swapAvgUs, swapMax, cur);
++        fflush(stderr);
++    }
++}
++
++void p0PresentTick(long long swapUs) {
++    g_p0PresentCount.fetch_add(1);
++    auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                     std::chrono::steady_clock::now().time_since_epoch())
++                     .count();
++    long long last = g_p0LastPresentNs.exchange(nowNs);
++    if (last && nowNs > last && (nowNs - last) < 100 * 1000LL * 1000LL) {
++        g_p0PresentGapSumNs.fetch_add(nowNs - last);
++        g_p0PresentGapCount.fetch_add(1);
++    }
++    g_p0SwapSumUs.fetch_add(swapUs);
++    g_p0SwapCount.fetch_add(1);
++    long long curMax = g_p0SwapMaxUs.load();
++    while (swapUs > curMax &&
++           !g_p0SwapMaxUs.compare_exchange_weak(curMax, swapUs)) {
++    }
++    if (!g_p0PresentThreadStarted.exchange(true)) {
++        std::thread(p0PresentThread).detach();
++    }
++}
++
+ }  // namespace
+ 
+ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -73,12 +155,961 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+     if (hasDrawLayer) {
+         mTextureDraw->cleanupForDrawLayer();
+     }
++    /* TK-S4-D: deferred main-display capture, dumped pre-swap while the
++     * composed frame is still in the bound default framebuffer.
++     * post.frameWidth/Height are 0 on this path (measured), so fall back
++     * to the viewport size set at surface setup. */
++    mP0MainPostCount.fetch_add(1); /* §48: reveal gate's main-frame clock */
++    p0MainCaptureIfPending(post.frameWidth ? post.frameWidth : (uint32_t)mViewportWidth,
++                           post.frameHeight ? post.frameHeight : (uint32_t)mViewportHeight);
++    p0StoreLastMainFrame(post.frameWidth ? post.frameWidth : (uint32_t)mViewportWidth,
++                         post.frameHeight ? post.frameHeight : (uint32_t)mViewportHeight);
++    if (p0PresentLogEnabled()) {
++        auto p0t0 = std::chrono::steady_clock::now();
++        s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++        auto p0t1 = std::chrono::steady_clock::now();
++        long long swapUs = (long long)std::chrono::duration_cast<
++                               std::chrono::microseconds>(p0t1 - p0t0)
++                               .count();
++        p0PresentTick(swapUs);
++    } else {
++        s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++    }
++    {
++        /* Per-frame main-swap timestamp (env P0_PRESENT_TIMING=1):
++         * cadence comparison against external enq/paintcall series. */
++        static const bool s_swap0Timing = getenv("P0_PRESENT_TIMING") != nullptr;
++        if (s_swap0Timing) {
++            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++            fprintf(stderr, "[p0-swap0] t=%lld\n", tms);
++            fflush(stderr);
++        }
++    }
+ 
+-    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++    /* P0 M1.2: same composed texture, cropped per app window. No readback. */
++    p0PresentWindows(post);
+ 
+     return getCompletedFuture();
+ }
+ 
++/* ---- P0 M1.2: per-app windows --------------------------------------------
++ * The composed frame already lives in a GPU texture (CompositorGl renders all
++ * layers into targetCbGl->getTexture(), and the main window just draws that
++ * texture as one quad).  A per-app window is therefore nothing but the same
++ * texture drawn with a different source crop into another window surface that
++ * shares this context.  No glReadPixels, no onPost memcpy, no GDI. */
++namespace {
++
++bool p0M1LogEnabled() {
++    static const bool enabled = getenv("P0_M1_LOG") != nullptr;
++    return enabled;
++}
++
++typedef EGLBoolean (*P0SwapIntervalFn)(EGLDisplay display, EGLint interval);
++
++P0SwapIntervalFn p0SwapIntervalFn() {
++    static P0SwapIntervalFn fn =
++        (P0SwapIntervalFn)s_egl.eglGetProcAddress("eglSwapInterval");
++    return fn;
++}
++
++#ifdef _WIN32
++/* In desktop-WGL mode the translator EGL does not implement
++ * eglSwapInterval (getProcAddress returns null), and its
++ * WinSurface::onMakeCurrent sets wglSwapInterval(0) on the first
++ * makeCurrent of every window surface.  To pace a multi-display
++ * surface to vsync we must therefore call the real
++ * wglSwapIntervalEXT after binding, and read it back with
++ * wglGetSwapIntervalEXT so the applied interval is observable. */
++typedef BOOL(WINAPI* P0WglSwapIntervalExtFn)(int);
++typedef int(WINAPI* P0WglGetSwapIntervalExtFn)(void);
++typedef void*(WINAPI* P0WglGetProcAddressFn)(const char*);
++
++P0WglSwapIntervalExtFn p0WglSwapIntervalExtFn() {
++    static P0WglSwapIntervalExtFn fn = []() -> P0WglSwapIntervalExtFn {
++        HMODULE gl = LoadLibraryA("opengl32.dll");
++        if (!gl) return nullptr;
++        auto getProc = (P0WglGetProcAddressFn)(void*)GetProcAddress(gl, "wglGetProcAddress");
++        if (!getProc) return nullptr;
++        return (P0WglSwapIntervalExtFn)(void*)getProc("wglSwapIntervalEXT");
++    }();
++    return fn;
++}
++
++P0WglGetSwapIntervalExtFn p0WglGetSwapIntervalExtFn() {
++    static P0WglGetSwapIntervalExtFn fn = []() -> P0WglGetSwapIntervalExtFn {
++        HMODULE gl = LoadLibraryA("opengl32.dll");
++        if (!gl) return nullptr;
++        auto getProc = (P0WglGetProcAddressFn)(void*)GetProcAddress(gl, "wglGetProcAddress");
++        if (!getProc) return nullptr;
++        return (P0WglGetSwapIntervalExtFn)(void*)getProc("wglGetSwapIntervalEXT");
++    }();
++    return fn;
++}
++#endif
++
++/* Set the swap interval for the currently bound multi-display context
++ * through whichever path the active backend implements; readback is
++ * reported via wglGetSwapIntervalEXT when available (-999 otherwise). */
++bool p0SetMultiSwapInterval(EGLDisplay display, int interval, int* readback) {
++    bool ok = false;
++    *readback = -999;
++    if (auto* eglFn = p0SwapIntervalFn()) {
++        if (eglFn(display, interval) == EGL_TRUE) ok = true;
++    }
++#ifdef _WIN32
++    if (auto* wglFn = p0WglSwapIntervalExtFn()) {
++        if (wglFn(interval)) ok = true;
++    }
++    if (auto* getFn = p0WglGetSwapIntervalExtFn()) {
++        *readback = getFn();
++    }
++#endif
++    return ok;
++}
++
++/* Diagnostic only (P0_M1_PNG=1): read back our own window surface once and dump
++ * a 24-bit BMP.  Reads the EGL back buffer inside the render thread, so it never
++ * touches DWM/GDI (the GDI path is what crashed nvoglv64 before). */
++static void p0WriteBmpFromRgba(const char* path, int w, int h, const unsigned char* px) {
++    if (!path || w <= 0 || h <= 0 || !px) return;
++    const size_t stride = ((size_t)w * 3 + 3) & ~(size_t)3;
++    FILE* f = fopen(path, "wb");
++    if (!f) return;
++    unsigned char hdr[54] = {0};
++    const uint32_t imgSize = (uint32_t)(stride * h);
++    hdr[0] = 'B'; hdr[1] = 'M';
++    uint32_t fileSize = 54 + imgSize;
++    memcpy(hdr + 2, &fileSize, 4);
++    uint32_t off = 54;
++    memcpy(hdr + 10, &off, 4);
++    uint32_t ihs = 40;
++    memcpy(hdr + 14, &ihs, 4);
++    int32_t ww = w, hh = h;
++    memcpy(hdr + 18, &ww, 4);
++    memcpy(hdr + 22, &hh, 4);
++    uint16_t planes = 1, bpp = 24;
++    memcpy(hdr + 26, &planes, 2);
++    memcpy(hdr + 28, &bpp, 2);
++    memcpy(hdr + 34, &imgSize, 4);
++    fwrite(hdr, 1, 54, f);
++    std::vector<unsigned char> row(stride, 0);
++    for (int y = 0; y < h; ++y) {
++        const unsigned char* src = px + (size_t)y * w * 4;
++        for (int x = 0; x < w; ++x) {
++            row[(size_t)x * 3 + 0] = src[(size_t)x * 4 + 2];
++            row[(size_t)x * 3 + 1] = src[(size_t)x * 4 + 1];
++            row[(size_t)x * 3 + 2] = src[(size_t)x * 4 + 0];
++        }
++        fwrite(row.data(), 1, stride, f);
++    }
++    fclose(f);
++}
++
++void p0DumpWindowBmp(const char* path, int w, int h) {
++    if (w <= 0 || h <= 0) return;
++    std::vector<unsigned char> px((size_t)w * h * 4);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    s_gles2.glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
++    p0WriteBmpFromRgba(path, w, h, px.data());
++}
++
++/* §42: RGBA bottom-up pixels (glReadPixels layout) -> 32bpp HBITMAP with
++ * the same bottom-up row order (positive height). Caller owns the bitmap. */
++static HBITMAP p0HBitmapFromRgbaBottomUp(const unsigned char* px, int w, int h) {
++    if (!px || w <= 0 || h <= 0) return nullptr;
++    BITMAPINFO bi{};
++    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    bi.bmiHeader.biWidth = w;
++    bi.bmiHeader.biHeight = h;
++    bi.bmiHeader.biPlanes = 1;
++    bi.bmiHeader.biBitCount = 32;
++    bi.bmiHeader.biCompression = BI_RGB;
++    HDC screen = GetDC(nullptr);
++    void* bits = nullptr;
++    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
++    ReleaseDC(nullptr, screen);
++    if (!bmp || !bits) return nullptr;
++    uint32_t* dst = (uint32_t*)bits;
++    const uint32_t* src = (const uint32_t*)px;
++    const long n = (long)w * (long)h;
++    for (long i = 0; i < n; ++i) {
++        const uint32_t p = src[i]; /* LE bytes R,G,B,A */
++        dst[i] = (p & 0xFF00FF00u) | ((p & 0x000000FFu) << 16) | ((p & 0x00FF0000u) >> 16) | 0xFF000000u;
++    }
++    return bmp;
++}
++
++bool p0M1PngEnabled() {
++    static const bool enabled = getenv("P0_M1_PNG") != nullptr;
++    return enabled;
++}
++
++/* One-shot diagnostic (P0_M1_LOG=1): dump the EGL objects and GL state the
++ * first small-window draw runs with, so a wrong surface/framebuffer can be told
++ * apart from a wrong crop without relying on a screenshot. */
++bool p0DiagDone = false;
++
++/* Only dump a window image once it has presented steadily.  Frame 0 is a
++ * splash / partially composed image; 180 frames in, after the app has scrolled,
++ * the list is fully laid out and carries text -- which is the only reliable way
++ * to tell upright from upside down. */
++constexpr uint64_t kP0DumpFrame = 600;
++
++/* On-demand capture series: while this file exists, every composed frame is
++ * written to m1-full-%03d.bmp, up to kP0SeriesFrames, then the request is
++ * removed.  A single-frame trigger can never land on a transient animation
++ * frame (shade drag, Recents), which is exactly where the app used to flash. */
++const char* kP0DumpRequestPath = "F:/WorkBuddy/WSArebuild/output/p0/log/m1-dump.req";
++constexpr int kP0SeriesFrames = 90;
++
++int p0DumpSeries() {
++    static bool active = false;
++    static int idx = 0;
++    if (!active) {
++        FILE* f = fopen(kP0DumpRequestPath, "rb");
++        if (!f) return -1;
++        fclose(f);
++        active = true;
++        idx = 0;
++    }
++    if (idx >= kP0SeriesFrames) {
++        ::remove(kP0DumpRequestPath);
++        active = false;
++        return -1;
++    }
++    return idx++;
++}
++
++/* Set when a small window has been dumped, so the next frame also dumps the
++ * whole composed frame.  With both images we can measure the alignment error
++ * numerically instead of judging it by eye. */
++std::atomic<bool> p0WantFullDump{false};
++
++}  // namespace
++
++void DisplayGl::p0SetEmulation(EmulationGl* emulation) {
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    mP0Emulation = emulation;
++}
++
++void DisplayGl::p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height,
++                            const float crop[4]) {
++    if (!hwnd || !width || !height) return;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    for (P0WindowTarget& t : mP0Windows) {
++        if (t.hwnd != hwnd) continue;
++        t.width = width;
++        t.height = height;
++        if (crop) memcpy(t.crop, crop, sizeof(t.crop));
++        /* Surface size is fixed at creation; a resize needs a new surface. */
++        if (t.surface && (t.surface->getWidth() != width || t.surface->getHeight() != height)) {
++            t.surface.reset();
++        }
++        return;
++    }
++    P0WindowTarget t;
++    t.hwnd = hwnd;
++    t.width = width;
++    t.height = height;
++    if (crop) memcpy(t.crop, crop, sizeof(t.crop));
++    mP0Windows.push_back(std::move(t));
++    if (p0M1LogEnabled()) {
++        fprintf(stderr, "[p0-m1] win add hwnd=%llx %ux%u crop=%.4f,%.4f,%.4f,%.4f\n",
++                (unsigned long long)hwnd, width, height, t.crop[0], t.crop[1], t.crop[2],
++                t.crop[3]);
++        fflush(stderr);
++    }
++}
++
++void DisplayGl::p0WindowUpdate(uintptr_t hwnd, const float crop[4]) {
++    if (!hwnd || !crop) return;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    for (P0WindowTarget& t : mP0Windows) {
++        if (t.hwnd != hwnd) continue;
++        memcpy(t.crop, crop, sizeof(t.crop));
++        return;
++    }
++}
++
++void DisplayGl::p0WindowRemove(uintptr_t hwnd) {
++    if (!hwnd) return;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    for (size_t i = 0; i < mP0Windows.size(); ++i) {
++        if (mP0Windows[i].hwnd != hwnd) continue;
++        if (p0M1LogEnabled()) {
++            fprintf(stderr, "[p0-m1] win remove hwnd=%llx presented=%llu\n",
++                    (unsigned long long)hwnd,
++                    (unsigned long long)mP0Windows[i].presented);
++            fflush(stderr);
++        }
++        mP0Windows.erase(mP0Windows.begin() + i);
++        return;
++    }
++}
++
++void DisplayGl::p0WindowClear() {
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    mP0Windows.clear();
++}
++
++/* M4 route B: draw one physical display's composed color buffer whole into
++ * that display's window.  This is the stock post primitive (one cb texture,
++ * one drawLayer quad) targeted at the display's own window surface -- not a
++ * crop of the main frame and not a layer replay.  Runs on the post thread
++ * with the main window context bound; the main context/surface/viewport are
++ * restored exactly as found (a failed restore is the hard flicker signal). */
++bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
++                                    int cbWidth, int cbHeight) {
++    if (!hwnd || !tex || cbWidth <= 0 || cbHeight <= 0) return false;
++    auto p0t0 = std::chrono::steady_clock::now();
++    auto p0tBind = p0t0;
++    auto p0tDraw = p0t0;
++    /* Defense in depth: never create a surface from a garbage size (a
++     * 3670072x0 "pose" created a screen-spanning window and wedged the UI
++     * thread in surface creation on 2026-12-12). */
++    if (width < 16 || width > 4096 || height < 16 || height > 4096) return false;
++    const auto* mainSurface = getBoundSurface();
++    if (!mainSurface) return false;
++    const auto* mainGl = static_cast<const DisplaySurfaceGl*>(mainSurface->getImpl());
++    if (!mainGl) return false;
++
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    P0MultiTarget* t = nullptr;
++    for (P0MultiTarget& c : mP0MultiWindows) {
++        if (c.hwnd == hwnd) { t = &c; break; }
++    }
++    if (!t) {
++        P0MultiTarget nt;
++        nt.hwnd = hwnd;
++        nt.width = width;
++        nt.height = height;
++        mP0MultiWindows.push_back(std::move(nt));
++        t = &mP0MultiWindows.back();
++    }
++    if (t->width != width || t->height != height) {
++        /* Surface size is fixed at creation; a size change needs a new one. */
++        t->width = width;
++        t->height = height;
++        t->surface.reset();
++        t->attempts = 0;
++    }
++    bool fresh = false;
++    if (!t->surface) {
++        if (t->attempts >= 3) return false;
++        ++t->attempts;
++        if (!mP0Emulation) return false;
++        t->surface = mP0Emulation->createWindowSurface(width, height,
++                                                       (EGLNativeWindowType)hwnd);
++        if (!t->surface) {
++            fprintf(stderr, "[p0-multi] surface create failed hwnd=%llx %ux%u attempt=%u\n",
++                    (unsigned long long)hwnd, width, height, t->attempts);
++            fflush(stderr);
++            return false;
++        }
++        fresh = true;
++    }
++    const auto* sg = static_cast<const DisplaySurfaceGl*>(t->surface->getImpl());
++    if (!sg) return false;
++    /* D: bind through this surface's ContextHelper (stack-based
++     * setup/teardown, the same mechanism every other shared-context
++     * user goes through) instead of a raw bindContext().  The helper
++     * saves and restores the previously current context/surfaces. */
++    ContextHelper* helper = sg->getContextHelper();
++    if (!helper || !helper->setupContext()) return false;
++    p0tBind = std::chrono::steady_clock::now();
++    if (fresh) {
++        /* A: pace this display's swaps to vsync (interval 1, env
++         * P0_MULTI_SWAPINT overrides) instead of the translator's
++         * default 0, so the driver flip queue cannot accumulate
++         * frames behind DWM.  Must run after the bind: the WGL
++         * translator sets wglSwapInterval(0) on first makeCurrent. */
++        static const int s_swapInt =
++            getenv("P0_MULTI_SWAPINT") ? atoi(getenv("P0_MULTI_SWAPINT")) : 1;
++        int readback = -999;
++        const bool ok = p0SetMultiSwapInterval(sg->mDisplay, s_swapInt, &readback);
++        fprintf(stderr,
++                "[p0-multi] surface created hwnd=%llx %ux%u swapint_req=%d ok=%d readback=%d\n",
++                (unsigned long long)hwnd, width, height, s_swapInt, ok ? 1 : 0, readback);
++        fflush(stderr);
++    }
++
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glDisable(GL_SCISSOR_TEST);
++    s_gles2.glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
++    s_gles2.glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
++    s_gles2.glClear(GL_COLOR_BUFFER_BIT);
++
++    ComposeLayer lc;
++    memset(&lc, 0, sizeof(lc));
++    lc.composeMode = HWC2_COMPOSITION_DEVICE;
++    lc.blendMode = HWC2_BLEND_MODE_NONE;
++    lc.alpha = 1.0f;
++    /* The cb texture is GL-oriented; the received frame must be flipped once
++     * (P0_MULTI_NO_FLIP=1 selects the unflipped quad for A/B). */
++    static const bool noFlip = getenv("P0_MULTI_NO_FLIP") != nullptr;
++    lc.transform = noFlip ? HWC_TRANSFORM_NONE : HWC_TRANSFORM_FLIP_V;
++    lc.displayFrame.left = 0;
++    lc.displayFrame.top = 0;
++    lc.displayFrame.right = (int32_t)t->width;
++    lc.displayFrame.bottom = (int32_t)t->height;
++    lc.crop.left = 0.0f;
++    lc.crop.top = 0.0f;
++    lc.crop.right = (float)cbWidth;
++    lc.crop.bottom = (float)cbHeight;
++    mTextureDraw->drawLayer(lc, (int)t->width, (int)t->height, cbWidth, cbHeight, tex,
++                            std::nullopt);
++    mTextureDraw->cleanupForDrawLayer();
++    t->lastTex = tex;
++    t->lastCbW = cbWidth;
++    t->lastCbH = cbHeight;
++    p0tDraw = std::chrono::steady_clock::now();
++
++    if (p0M1LogEnabled() && t->presented == 30 && getenv("P0_MULTI_DUMP")) {
++        p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/multi-disp.bmp",
++                        (int)t->width, (int)t->height);
++    }
++    s_egl.eglSwapBuffers(sg->mDisplay, sg->mSurface);
++    const uint64_t n = ++t->presented;
++    {
++        /* Per-frame present timing for the 1024-wide display (env
++         * P0_PRESENT_TIMING=1): host steady-clock ms after swap, used
++         * to check whether burst-tail frames present late. */
++        static const bool s_presTiming = getenv("P0_PRESENT_TIMING") != nullptr;
++        if (s_presTiming && (t->width == 1024 || t->width == 800)) {
++            auto p0t1 = std::chrono::steady_clock::now();
++            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                p0t1.time_since_epoch()).count();
++            long long bindUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
++                p0tBind - p0t0).count();
++            long long drawUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
++                p0tDraw - p0tBind).count();
++            long long swapUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
++                p0t1 - p0tDraw).count();
++            fprintf(stderr, "[p0-present7] t=%lld w=%u n=%llu bind=%lld draw=%lld swap=%lld\n",
++                    tms, t->width, (unsigned long long)n, bindUs, drawUs, swapUs);
++            fflush(stderr);
++        }
++    }
++    if (n == 1 || (p0M1LogEnabled() && (n % 600) == 0)) {
++        fprintf(stderr,
++                "[p0-multi] paint hwnd=%llx %ux%u tex=%u cb=%dx%d n=%llu\n",
++                (unsigned long long)hwnd, t->width, t->height, tex, cbWidth, cbHeight,
++                (unsigned long long)n);
++        fflush(stderr);
++    }
++
++    /* Hand the frame back to the main post exactly as found: helper
++     * teardown restores the saved context, then verify and fall back
++     * to an explicit main-surface restore.  The fallback matters on
++     * WGL, where eglGetCurrentSurface may answer EGL_NO_SURFACE and a
++     * NO_SURFACE restore would leave the main post drawing nowhere. */
++    helper->teardownContext();
++    if (s_egl.eglGetCurrentContext() != mainGl->getContextForShareContext() ||
++        s_egl.eglGetCurrentSurface(EGL_DRAW) != mainGl->mSurface) {
++        if (!s_egl.eglMakeCurrent(mainGl->mDisplay, mainGl->mSurface, mainGl->mSurface,
++                                  mainGl->getContextForShareContext())) {
++            fprintf(stderr, "[p0-multi] restore main context failed err=0x%x\n",
++                    (unsigned)s_egl.eglGetError());
++            fflush(stderr);
++            return false;
++        }
++    }
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
++    return true;
++}
++
++void DisplayGl::p0MainCaptureIfPending(uint32_t frameW, uint32_t frameH)
++{
++    std::string path;
++    bool wantPx = false;
++    {
++        std::lock_guard<std::mutex> lk(mP0Mx);
++        if (mP0MainCapPath.empty() && !mP0MainCapWantPixels) return;
++        path = mP0MainCapPath;
++        wantPx = mP0MainCapWantPixels;
++    }
++    /* Called from post() pre-swap: default FB is the bound main surface
++     * with the composed frame already drawn (same readback point as the
++     * M1 diagnostic dumps). §42: read back once; serve the file dump
++     * and/or the in-process pixel stash for the bitmap variant. */
++    bool existed = false;
++    {
++        std::vector<unsigned char> px((size_t)frameW * frameH * 4);
++        s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++        s_gles2.glReadPixels(0, 0, (GLsizei)frameW, (GLsizei)frameH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
++        if (!path.empty()) {
++            p0WriteBmpFromRgba(path.c_str(), (int)frameW, (int)frameH, px.data());
++            if (FILE* probe = fopen(path.c_str(), "rb")) { fclose(probe); existed = true; }
++        } else {
++            existed = true;
++        }
++        if (wantPx) {
++            std::lock_guard<std::mutex> lk(mP0Mx);
++            mP0MainCapPx = std::move(px);
++            mP0MainCapW = (int)frameW;
++            mP0MainCapH = (int)frameH;
++        }
++    }
++    fprintf(stderr, "[p0-cap] main dump path=%s %ux%u existed=%d\n", path.c_str(), frameW, frameH,
++            (int)existed);
++    fflush(stderr);
++    {
++        std::lock_guard<std::mutex> lk(mP0Mx);
++        mP0MainCapPath.clear();
++        mP0MainCapWantPixels = false;
++        mP0MainCapOk = existed;
++        if (mP0MainCapDone) SetEvent((HANDLE)mP0MainCapDone);
++    }
++}
++
++void DisplayGl::p0StoreLastMainFrame(uint32_t frameW, uint32_t frameH)
++{
++    if (!frameW || !frameH) return;
++    const int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    /* §48: while QEMU's reveal gate wants presented-frame signatures,
++     * read back every post (not just the 250ms storage cadence) and
++     * fingerprint the frame being presented right now. */
++    const bool wantSig = mP0SigWanted.load();
++    bool doStore = true;
++    {
++        std::lock_guard<std::mutex> lk(mP0Mx);
++        if ((!mP0MainCapPath.empty() || mP0MainCapWantPixels) && !wantSig) return;  /* pending hook dumps this frame directly */
++        if (mP0LastMainW == (int)frameW && mP0LastMainH == (int)frameH && !mP0LastMainPx.empty() &&
++            nowMs - mP0LastStoreMs < 250) {
++            doStore = false;
++            if (!wantSig) return;
++        }
++    }
++    std::vector<unsigned char> px((size_t)frameW * frameH * 4);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    s_gles2.glReadPixels(0, 0, (GLsizei)frameW, (GLsizei)frameH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
++    if (wantSig) {
++        /* 32x18 luma grid; px rows are bottom-up (GL), grid row 0 = top. */
++        std::vector<unsigned char> sig(32 * 18);
++        double sum = 0;
++        for (int gy = 0; gy < 18; ++gy) {
++            int yFromBottom = (gy * 2 + 1) * (int)frameH / 36;
++            int y = (int)frameH - 1 - yFromBottom;
++            const unsigned char* row = px.data() + (size_t)y * (size_t)frameW * 4;
++            for (int gx = 0; gx < 32; ++gx) {
++                int x = (gx * 2 + 1) * (int)frameW / 64;
++                const unsigned char* p = row + (size_t)x * 4;
++                int luma = (299 * p[0] + 587 * p[1] + 114 * p[2]) / 1000;
++                sig[gy * 32 + gx] = (unsigned char)luma;
++                sum += luma;
++            }
++        }
++        std::lock_guard<std::mutex> lk(mP0Mx);
++        mP0Sig = sig;
++        mP0SigMean = (float)(sum / (32 * 18));
++        mP0SigCounter = mP0MainPostCount.load();
++    }
++    if (!doStore) return;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    mP0LastMainPx = std::move(px);
++    mP0LastMainW = (int)frameW;
++    mP0LastMainH = (int)frameH;
++    mP0LastStoreMs = nowMs;
++}
++
++bool DisplayGl::p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter)
++{
++    if (!outSig576 || !outMean || !outCounter) return false;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    if (mP0Sig.size() != 32 * 18) return false;
++    std::memcpy(outSig576, mP0Sig.data(), mP0Sig.size());
++    *outMean = mP0SigMean;
++    *outCounter = mP0SigCounter;
++    return true;
++}
++
++/* §42 core: deferred main capture shared by the BMP-file variant (legacy
++ * CAPTURE) and the in-process bitmap variant (FREEZE_APP). When outPx is
++ * set, pixels are returned instead of/in addition to any file write. */
++bool DisplayGl::p0CaptureMain(const char* bmpPath)
++{
++    if (!bmpPath || !*bmpPath) return false;
++    return p0CaptureMainCore(bmpPath, false, nullptr, nullptr, nullptr);
++}
++
++void* DisplayGl::p0CaptureMainBitmap()
++{
++    std::vector<unsigned char> px;
++    int w = 0, h = 0;
++    if (!p0CaptureMainCore(nullptr, true, &px, &w, &h)) return nullptr;
++    return (void*)p0HBitmapFromRgbaBottomUp(px.data(), w, h);
++}
++
++bool DisplayGl::p0CaptureMainCore(const char* bmpPath, bool wantPixels,
++                                  std::vector<unsigned char>* outPx, int* outW, int* outH)
++{
++    /* Deferred path (only route): wait for the next post() to dump
++     * (pre-swap). Direct cross-thread redraws sampled black (EGLImage
++     * attachment is per-context); see frame_buffer.cpp note. */
++    HANDLE done = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(this->mP0Mx);
++        if (!this->mP0MainCapDone) {
++            this->mP0MainCapDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++            if (!this->mP0MainCapDone) return false;
++        }
++        ResetEvent((HANDLE)this->mP0MainCapDone);
++        this->mP0MainCapPath = bmpPath ? bmpPath : "";
++        this->mP0MainCapWantPixels = wantPixels;
++        this->mP0MainCapPx.clear();
++        this->mP0MainCapW = this->mP0MainCapH = 0;
++        this->mP0MainCapOk = false;
++        done = (HANDLE)this->mP0MainCapDone;
++    }
++    /* 100ms hook window, then stored-frame fallback: a static screen
++     * never posts again, and waiting the full 5s made every swap-out of
++     * a static app (e.g. Settings) lag seconds while ticking apps (the
++     * frame hook hits instantly) switched fast -- very asymmetric.
++     * §37: 600ms was still paid on every static victim; the stored
++     * frame (refreshed every 250ms on post) is at most ~450ms stale,
++     * invisible for a freeze thumbnail.
++     * §42: 200ms -> 100ms (same reasoning; staleness <=~350ms). */
++    if (WaitForSingleObject(done, 100) != WAIT_OBJECT_0) {
++        std::vector<unsigned char> px;
++        int w = 0, h = 0;
++        {
++            std::lock_guard<std::mutex> lk(this->mP0Mx);
++            this->mP0MainCapPath.clear();  /* abandon the deferred dump */
++            this->mP0MainCapWantPixels = false;
++            if (this->mP0LastMainW > 0 && this->mP0LastMainH > 0 && !this->mP0LastMainPx.empty()) {
++                px = this->mP0LastMainPx;
++                w = this->mP0LastMainW;
++                h = this->mP0LastMainH;
++            }
++        }
++        if (!px.empty()) {
++            /* Static screen: no further post() arrived within the window.
++             * Fall back to the last completed frame kept CPU-side. */
++            if (outPx) {
++                *outPx = std::move(px);
++                *outW = w;
++                *outH = h;
++                return true;
++            }
++            p0WriteBmpFromRgba(bmpPath, w, h, px.data());
++            FILE* probe = fopen(bmpPath, "rb");
++            if (probe) {
++                bool ok = false;
++                if (fseek(probe, 0, SEEK_END) == 0 && ftell(probe) > 54) ok = true;
++                fclose(probe);
++                if (ok) {
++                    fprintf(stderr, "[p0-cap] main dump from stored frame %ux%u\n", w, h);
++                    fflush(stderr);
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(this->mP0Mx);
++    if (!this->mP0MainCapOk) return false;
++    if (outPx) {
++        if (this->mP0MainCapPx.empty()) return false;
++        *outPx = this->mP0MainCapPx;
++        *outW = this->mP0MainCapW;
++        *outH = this->mP0MainCapH;
++        return true;
++    }
++    return true;
++}
++
++/* §42: shared core -- replay the stored frame, read back into RGBA
++ * pixels (bottom-up). File and HBITMAP variants wrap this. */
++bool DisplayGl::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath)
++{
++    if (!hwnd || !bmpPath) return false;
++    std::vector<unsigned char> px;
++    int w = 0, h = 0;
++    if (!p0CaptureMultiPixels(hwnd, px, w, h)) return false;
++    p0WriteBmpFromRgba(bmpPath, w, h, px.data());
++    FILE* probe = fopen(bmpPath, "rb");
++    if (!probe) return false;
++    fseek(probe, 0, SEEK_END);
++    long sz = ftell(probe);
++    fclose(probe);
++    return sz > 54;
++}
++
++void* DisplayGl::p0CaptureDisplayBitmap(uintptr_t hwnd)
++{
++    if (!hwnd) return nullptr;
++    std::vector<unsigned char> px;
++    int w = 0, h = 0;
++    if (!p0CaptureMultiPixels(hwnd, px, w, h)) return nullptr;
++    return (void*)p0HBitmapFromRgbaBottomUp(px.data(), w, h);
++}
++
++bool DisplayGl::p0CaptureMultiPixels(uintptr_t hwnd,
++                                     std::vector<unsigned char>& outPx, int& outW, int& outH)
++{
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    P0MultiTarget* t = nullptr;
++    for (P0MultiTarget& c : this->mP0MultiWindows) {
++        if (c.hwnd == hwnd) { t = &c; break; }
++    }
++    if (!t || !t->surface || !t->lastTex || t->lastCbW <= 0 || t->lastCbH <= 0) return false;
++    const auto* sg = static_cast<const DisplaySurfaceGl*>(t->surface->getImpl());
++    if (!sg) return false;
++    ContextHelper* helper = sg->getContextHelper();
++    if (!helper || !helper->setupContext()) return false;
++    /* Replay the stored frame exactly as paint does, read back, NO swap:
++     * the next paint clears+redraws, so the back buffer touched here
++     * never reaches the screen. */
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glDisable(GL_SCISSOR_TEST);
++    s_gles2.glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
++    s_gles2.glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
++    s_gles2.glClear(GL_COLOR_BUFFER_BIT);
++    ComposeLayer lc;
++    memset(&lc, 0, sizeof(lc));
++    lc.composeMode = HWC2_COMPOSITION_DEVICE;
++    lc.blendMode = HWC2_BLEND_MODE_NONE;
++    lc.alpha = 1.0f;
++    static const bool noFlip = getenv("P0_MULTI_NO_FLIP") != nullptr;
++    lc.transform = noFlip ? HWC_TRANSFORM_NONE : HWC_TRANSFORM_FLIP_V;
++    lc.displayFrame.left = 0;
++    lc.displayFrame.top = 0;
++    lc.displayFrame.right = (int32_t)t->width;
++    lc.displayFrame.bottom = (int32_t)t->height;
++    lc.crop.left = 0.0f;
++    lc.crop.top = 0.0f;
++    lc.crop.right = (float)t->lastCbW;
++    lc.crop.bottom = (float)t->lastCbH;
++    this->mTextureDraw->drawLayer(lc, (int)t->width, (int)t->height, t->lastCbW, t->lastCbH, t->lastTex,
++                                  std::nullopt);
++    this->mTextureDraw->cleanupForDrawLayer();
++    outPx.assign((size_t)t->width * t->height * 4, 0);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    s_gles2.glReadPixels(0, 0, (GLsizei)t->width, (GLsizei)t->height, GL_RGBA, GL_UNSIGNED_BYTE,
++                         outPx.data());
++    outW = (int)t->width;
++    outH = (int)t->height;
++    helper->teardownContext();
++    return true;
++}
++
++bool DisplayGl::p0ResetMultiSurface(uintptr_t hwnd)
++{
++    if (!hwnd) return false;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    for (P0MultiTarget& c : mP0MultiWindows) {
++        if (c.hwnd == hwnd) {
++            c.surface.reset();
++            c.attempts = 0;
++            c.lastTex = 0;
++            c.lastCbW = c.lastCbH = 0;
++            fprintf(stderr, "[p0-multi] surface reset hwnd=%llx (reparent)\n", (unsigned long long)hwnd);
++            fflush(stderr);
++            return true;
++        }
++    }
++    return false;
++}
++
++void DisplayGl::p0MultiWindowRemove(uintptr_t hwnd) {
++    if (!hwnd) return;
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    for (size_t i = 0; i < mP0MultiWindows.size(); ++i) {
++        if (mP0MultiWindows[i].hwnd != hwnd) continue;
++        fprintf(stderr, "[p0-multi] win remove hwnd=%llx presented=%llu\n",
++                (unsigned long long)hwnd,
++                (unsigned long long)mP0MultiWindows[i].presented);
++        fflush(stderr);
++        mP0MultiWindows.erase(mP0MultiWindows.begin() + i);
++        return;
++    }
++}
++
++void DisplayGl::p0PresentWindows(const Post& post) {
++    std::lock_guard<std::mutex> lk(mP0Mx);
++    if (mP0Windows.empty()) return;
++    if (post.layers.empty() || !post.frameWidth || !post.frameHeight) return;
++
++    /* Source = the composed frame texture (what the main window presents). */
++    IColorBuffer* source = nullptr;
++    for (const PostLayer& layer : post.layers) {
++        if (layer.colorBuffer) { source = layer.colorBuffer; break; }
++    }
++    if (!source) return;
++    auto* sourceGl = source->getColorBufferGl();
++    if (!sourceGl) return;
++
++    const auto* mainSurface = getBoundSurface();
++    if (!mainSurface) return;
++    const auto* mainGl = static_cast<const DisplaySurfaceGl*>(mainSurface->getImpl());
++
++    /* Restoring via eglGetCurrentSurface() is not trustworthy here: the WGL
++     * backend may answer EGL_NO_SURFACE, and a bad restore is exactly what makes
++     * the main window take on a small window's content.  The main surface knows
++     * its own display/surface/context, so restore from that instead. */
++    const int frameW = (int)post.frameWidth;
++    const int frameH = (int)post.frameHeight;
++    bool boundExtra = false;
++    const int p0Series = p0M1PngEnabled() ? p0DumpSeries() : -1;
++
++    /* Full-frame reference dumps: the fixed trigger pairs with a window dump for
++     * alignment checks, the series captures transient animation frames. */
++    if (p0M1PngEnabled() && (p0WantFullDump.exchange(false) || p0Series >= 0)) {
++        s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        s_gles2.glViewport(0, 0, (GLsizei)frameW, (GLsizei)frameH);
++        if (p0Series >= 0) {
++            char path[512];
++            snprintf(path, sizeof(path),
++                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-full-%03d.bmp", p0Series);
++            p0DumpWindowBmp(path, frameW, frameH);
++        } else {
++            p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/m1-full.bmp", frameW, frameH);
++        }
++        s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
++    }
++
++    for (P0WindowTarget& t : mP0Windows) {
++        if (!t.hwnd || !t.width || !t.height) continue;
++        bool fresh = false;
++        if (!t.surface) {
++            /* Creating a window surface that fails also leaks its context
++             * inside DisplaySurfaceGl::createWindowSurface(), so retry a
++             * bounded number of times instead of once per frame. */
++            if (t.attempts >= 3) continue;
++            ++t.attempts;
++            if (!mP0Emulation) continue;
++            t.surface = mP0Emulation->createWindowSurface(
++                t.width, t.height, (EGLNativeWindowType)(uintptr_t)t.hwnd);
++            if (!t.surface) {
++                if (p0M1LogEnabled()) {
++                    fprintf(stderr, "[p0-m1] surface create failed hwnd=%llx %ux%u\n",
++                            (unsigned long long)t.hwnd, t.width, t.height);
++                    fflush(stderr);
++                }
++                continue;
++            }
++            fresh = true;
++        }
++        const auto* sg = static_cast<const DisplaySurfaceGl*>(t.surface->getImpl());
++        if (!sg->bindContext()) continue;
++        boundExtra = true;
++        /* Extra windows must never gate the frame: no vblank wait here.  Set
++         * while the surface is current, since eglSwapInterval is per-context. */
++        if (fresh) {
++            if (auto* fn = p0SwapIntervalFn()) fn(sg->mDisplay, 0);
++        }
++
++        /* Replay this window's own layers instead of cropping the composed
++         * frame.  The desktop frame deliberately omits app layers, so cropping
++         * it would hand this window a picture of the wallpaper; replaying also
++         * keeps each window's content independent of the desktop and of every
++         * other window.  Layers whose displayFrame sits above cy0 (the guest's
++         * caption bar) are simply not inside the content rect and get dropped. */
++        s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        s_gles2.glDisable(GL_SCISSOR_TEST);
++        s_gles2.glViewport(0, 0, (GLsizei)t.width, (GLsizei)t.height);
++        s_gles2.glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
++        s_gles2.glClear(GL_COLOR_BUFFER_BIT);
++
++        const int cx0 = (int)(t.crop[0] * (float)frameW);
++        const int cy0 = (int)(t.crop[1] * (float)frameH);
++        const int cx1 = (int)(t.crop[2] * (float)frameW);
++        const int cy1 = (int)(t.crop[3] * (float)frameH);
++
++        int appCount = stream_renderer_p0_app_layers(nullptr, 0);
++        std::vector<P0AppLayerInfo> apps;
++        if (appCount > 0) {
++            apps.resize((size_t)appCount);
++            appCount = stream_renderer_p0_app_layers(apps.data(), appCount);
++        }
++        int drawn = 0;
++        for (int i = 0; i < appCount; ++i) {
++            const P0AppLayerInfo& L = apps[(size_t)i];
++            if (L.r <= L.l || L.b <= L.t) continue;
++            /* Translate only -- never touch crop.  The caption part of the task
++             * maps to a negative y after subtracting cy0, so the GPU clips it
++             * outside the window; rewriting crop to clip it instead got the
++             * direction wrong (HWC crop is not guaranteed top-down here) and
++             * collapsed the whole window into a single stripe. */
++            ComposeLayer lc;
++            memset(&lc, 0, sizeof(lc));
++            lc.composeMode = HWC2_COMPOSITION_DEVICE;
++            lc.blendMode = drawn == 0 ? HWC2_BLEND_MODE_NONE : L.blendMode;
++            lc.alpha = L.alpha > 0.0f ? L.alpha : 1.0f;
++            /* A layer drawn straight into a window surface needs the same single
++             * vertical flip that postLayer applies to the main window. */
++            lc.transform = (hwc_transform_t)(L.transform == HWC_TRANSFORM_NONE
++                                                 ? HWC_TRANSFORM_FLIP_V
++                                                 : L.transform);
++            lc.displayFrame.left = L.l - cx0;
++            lc.displayFrame.top = L.t - cy0;
++            lc.displayFrame.right = L.r - cx0;
++            lc.displayFrame.bottom = L.b - cy0;
++            lc.crop.left = L.cropL;
++            lc.crop.top = L.cropT;
++            lc.crop.right = L.cropR;
++            lc.crop.bottom = L.cropB;
++            mTextureDraw->drawLayer(lc, (int)t.width, (int)t.height, L.srcW, L.srcH, L.tex,
++                                   post.colorTransform);
++            ++drawn;
++        }
++        mTextureDraw->cleanupForDrawLayer();
++
++        if (!p0DiagDone && p0M1LogEnabled()) {
++            p0DiagDone = true;
++            fprintf(stderr,
++                    "[p0-m1] diag mainSurf=%llx winSurf=%llx winCtx=%llx apps=%d drawn=%d "
++                    "rect=%d,%d,%d,%d\n",
++                    (unsigned long long)(uintptr_t)mainGl->mSurface,
++                    (unsigned long long)(uintptr_t)sg->mSurface,
++                    (unsigned long long)(uintptr_t)sg->getContextForShareContext(),
++                    appCount, drawn, cx0, cy0, cx1, cy1);
++            fflush(stderr);
++        }
++
++        if (p0M1PngEnabled() && t.presented == kP0DumpFrame) {
++            char path[512];
++            snprintf(path, sizeof(path),
++                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-win-%llx.bmp",
++                     (unsigned long long)t.hwnd);
++            p0WantFullDump.store(true);
++            p0DumpWindowBmp(path, (int)t.width, (int)t.height);
++        }
++
++        s_egl.eglSwapBuffers(sg->mDisplay, sg->mSurface);
++
++        t.presented++;
++        if (p0M1LogEnabled() && (t.presented % 120) == 1) {
++            fprintf(stderr, "[p0-m1] win %llx present=%llu %ux%u\n",
++                    (unsigned long long)t.hwnd, (unsigned long long)t.presented,
++                    t.width, t.height);
++            fflush(stderr);
++        }
++    }
++
++    if (boundExtra) {
++        /* Hand the frame back to PostWorker exactly as we found it: its own
++         * display/surface/context, default framebuffer, and the viewport it had
++         * set for the main window.  Leaving any of these pointing at a small
++         * window is what made the main window flicker between the desktop and a
++         * stretched app. */
++        if (!s_egl.eglMakeCurrent(mainGl->mDisplay, mainGl->mSurface, mainGl->mSurface,
++                                  mainGl->getContextForShareContext())) {
++            if (p0M1LogEnabled()) {
++                fprintf(stderr, "[p0-m1] restore main context failed err=0x%x\n",
++                        (unsigned)s_egl.eglGetError());
++                fflush(stderr);
++            }
++        }
++        s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
++    }
++}
++
+ void DisplayGl::viewport(int width, int height) {
+     mViewportWidth = width;
+     mViewportHeight = height;
+diff --git a/host/gl/display_gl.h b/host/gl/display_gl.h
+index c0afd1f..3337507 100644
+--- a/host/gl/display_gl.h
++++ b/host/gl/display_gl.h
+@@ -20,10 +20,16 @@
+ #include <GLES2/gl2ext.h>
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <future>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
+ 
+ #include "gfxstream/host/color_buffer_interface.h"
+ #include "gfxstream/host/display.h"
++#include "gfxstream/host/display_surface.h"
+ #include "gfxstream/host/hwc2.h"
+ #include "texture_draw.h"
+ 
+@@ -31,6 +37,40 @@ namespace gfxstream {
+ namespace host {
+ namespace gl {
+ 
++class EmulationGl;
++
++/* P0 M1.2: one extra on-screen target for a per-app window.  The composed
++ * frame texture is already on the GPU, so a window only needs a crop rectangle
++ * (normalized to the composed frame, y-down like HWC's ComposeLayer.crop) and
++ * its own window surface.  Surface is created lazily on the post thread so it
++ * is always created from the thread that binds it. */
++struct P0WindowTarget {
++    uintptr_t hwnd = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    float crop[4] = {0.0f, 0.0f, 1.0f, 1.0f};
++    std::unique_ptr<DisplaySurface> surface;
++    uint64_t presented = 0;
++    uint32_t attempts = 0;   /* surface creation attempts; give up after a few */
++};
++
++/* M4 route B: one full-frame target per physical display window.  Unlike the
++ * M1 targets above, the source is that display's own composed color buffer,
++ * drawn whole (no crop, no layer replay). */
++struct P0MultiTarget {
++    uintptr_t hwnd = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    std::unique_ptr<DisplaySurface> surface;
++    uint64_t presented = 0;
++    uint32_t attempts = 0;
++    /* TK-S4-D: last successfully painted cb texture + dims, for on-demand
++     * capture. Written on the post thread under mP0Mx (same lock as paint). */
++    GLuint lastTex = 0;
++    int lastCbW = 0;
++    int lastCbH = 0;
++};
++
+ class DisplayGl : public Display {
+   public:
+     DisplayGl(TextureDraw* textureDraw): mTextureDraw(textureDraw) {}
+@@ -73,6 +113,48 @@ class DisplayGl : public Display {
+     void exit();
+ 
+     void setupContext();
++
++    /* P0 M1.2: per-app windows rendered from the same composed texture.
++     * All three are called off the render thread (UI thread); the vector is
++     * only consumed on the post thread under mP0Mx. */
++    void p0SetEmulation(EmulationGl* emulation);
++    void p0WindowAdd(uintptr_t hwnd, uint32_t width, uint32_t height, const float crop[4]);
++    void p0WindowUpdate(uintptr_t hwnd, const float crop[4]);
++    void p0WindowRemove(uintptr_t hwnd);
++    void p0WindowClear();
++
++    /* M4: paint one display's color buffer texture whole into its window.
++     * Called on the post thread from paint_multi_display_window forwarding. */
++    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
++                             int cbWidth, int cbHeight);
++    void p0MultiWindowRemove(uintptr_t hwnd);
++
++    /* TK-S4-D: on-demand capture of the last painted frame to a BMP file.
++     * Multi: direct redraw of the stored texture on the caller thread
++     * (serialized against paint by mP0Mx). Main: deferred to the next
++     * post() (the main surface is only safely bound there); blocks until
++     * that post dumps or a 5s timeout fires. */
++    bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);
++    bool p0CaptureMain(const char* bmpPath);
++    /* §42: in-process variants returning an HBITMAP (caller owns it and
++     * DeleteObject()s it; GDI handles are process-wide). Skip the BMP
++     * file round-trip of the path-based captures above. */
++    void* p0CaptureMainBitmap();
++    void* p0CaptureDisplayBitmap(uintptr_t hwnd);
++    /* §48: monotonically increasing count of main-display post() calls
++     * (guest frames produced), for the QEMU reveal content gate. */
++    int p0MainPostCount() { return mP0MainPostCount.load(); }
++    /* §48: last PRESENTED main frame's 32x18 luma signature, computed
++     * in the post path while wanted (QEMU reveal content gate). */
++    void p0MainSigWanted(bool wanted) { mP0SigWanted.store(wanted); }
++    bool p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter);
++    /* Drop a multi target's EGL surface so the next paint recreates it on
++     * the (possibly reparented) HWND. Reparenting a WGL/EGL window across
++     * top-levels orphans its old DWM redirection surface: swaps keep
++     * landing in the orphan and the window freezes on its last frame. */
++    bool p0ResetMultiSurface(uintptr_t hwnd);
++    /* (direct main capture removed -- see member note below; deferred only) */
++
+   protected:
+     void bindToSurfaceImpl(DisplaySurface* surface) override {}
+     void surfaceUpdated(DisplaySurface* surface) override {}
+@@ -83,6 +165,43 @@ class DisplayGl : public Display {
+     int mViewportHeight = 0;
+ 
+     TextureDraw* mTextureDraw = nullptr;
++
++    void p0PresentWindows(const Post& post);
++
++    EmulationGl* mP0Emulation = nullptr;
++    std::mutex mP0Mx;
++    std::vector<P0WindowTarget> mP0Windows;
++    std::vector<P0MultiTarget> mP0MultiWindows;
++
++    /* TK-S4-D main-capture rendezvous (all guarded by mP0Mx; the done
++     * event is created lazily and never destroyed). */
++    std::string mP0MainCapPath;
++    bool mP0MainCapWantPixels = false; /* §42: hook also stashes pixels for the bitmap variant */
++    std::vector<unsigned char> mP0MainCapPx;
++    int mP0MainCapW = 0;
++    int mP0MainCapH = 0;
++    bool mP0MainCapOk = false;
++    void* mP0MainCapDone = nullptr;  /* HANDLE */
++    std::atomic<int> mP0MainPostCount{0}; /* §48: ++ per main post() */
++    std::atomic<bool> mP0SigWanted{false}; /* §48: compute present signatures in post path */
++    std::vector<unsigned char> mP0Sig;     /* §48: guarded by mP0Mx */
++    float mP0SigMean = -1.0f;
++    int mP0SigCounter = 0;
++    /* Last completed main frame kept CPU-side (RGBA glReadPixels layout) as
++     * a fallback when a static screen produces no further post() for the
++     * deferred capture hook. Stored from post() at most every 250ms. */
++    std::vector<unsigned char> mP0LastMainPx;
++    int mP0LastMainW = 0;
++    int mP0LastMainH = 0;
++    int64_t mP0LastStoreMs = 0;
++    void p0StoreLastMainFrame(uint32_t frameW, uint32_t frameH);
++    /* (TK-S4-D direct main capture was tried and removed: both raw-texture
++     * and postLayer-replay direct draws sampled black cross-thread; main
++     * capture is deferred-only via the post() hook.) */
++    void p0MainCaptureIfPending(uint32_t frameW, uint32_t frameH);
++    bool p0CaptureMainCore(const char* bmpPath, bool wantPixels,
++                           std::vector<unsigned char>* outPx, int* outW, int* outH);
++    bool p0CaptureMultiPixels(uintptr_t hwnd, std::vector<unsigned char>& outPx, int& outW, int& outH);
+ };
+ 
+ }  // namespace gl
+diff --git a/host/gl/gles_version_detector.cpp b/host/gl/gles_version_detector.cpp
+index b739b77..91a1c8a 100644
+--- a/host/gl/gles_version_detector.cpp
++++ b/host/gl/gles_version_detector.cpp
+@@ -101,6 +101,10 @@ GLESDispatchMaxVersion calcMaxVersionFromDispatch(const gfxstream::host::Feature
+     // TODO: 3.1 is the highest
+     GLESDispatchMaxVersion maxVersion =
+        GLES_DISPATCH_MAX_VERSION_3_1;
++    const char* forceMax = getenv("P0_MAX_GLES");
++    if (forceMax && atoi(forceMax) == 2) {
++        return GLES_DISPATCH_MAX_VERSION_2;
++    }
+ 
+     if (get_gfxstream_renderer() == SELECTED_RENDERER_HOST
+         || get_gfxstream_renderer() == SELECTED_RENDERER_SWIFTSHADER_INDIRECT
+@@ -126,6 +130,9 @@ GLESDispatchMaxVersion calcMaxVersionFromDispatch(const gfxstream::host::Feature
+ // (Note: This does not affect the detection of possible core profile configs,
+ // just whether to use them)
+ bool shouldEnableCoreProfile() {
++    if (gfxstream::base::getEnvironmentVariable("P0_FORCE_COMPAT_PROFILE") == "1") {
++        return false;
++    }
+     static const bool kEglOnEgl =
+         gfxstream::base::getEnvironmentVariable("ANDROID_EGL_ON_EGL") == "1";
+     if (kEglOnEgl) {
+diff --git a/host/gl/glestranslator/egl/egl_imp.cpp b/host/gl/glestranslator/egl/egl_imp.cpp
+index c5cfe0c..4100739 100644
+--- a/host/gl/glestranslator/egl/egl_imp.cpp
++++ b/host/gl/glestranslator/egl/egl_imp.cpp
+@@ -1389,7 +1389,6 @@ ImagePtr getEGLImage(unsigned int imageId)
+ EGLAPI EGLImageKHR EGLAPIENTRY eglCreateImageKHR(EGLDisplay display, EGLContext context, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list)
+ {
+     VALIDATE_DISPLAY(display);
+-
+     if (target != EGL_GL_TEXTURE_2D_KHR) {
+         // Create image from underlying and add to registry
+         EGLImage image = dpy->createNativeImage(dpy->getHostDriverDisplay(), 0, target, buffer, attrib_list);
+@@ -1428,14 +1427,23 @@ EGLAPI EGLImageKHR EGLAPIENTRY eglCreateImageKHR(EGLDisplay display, EGLContext
+     ThreadInfo* thread  = getThreadInfo();
+     ShareGroupPtr sg = thread->shareGroup;
+     if (sg.get() != NULL) {
+-        NamedObjectPtr globalTexObject = sg->getNamedObject(NamedObjectType::TEXTURE,
+-                                                            SafeUIntFromPointer(buffer));
++        // P0 (R130): restored upstream lookup. Host ColorBufferGl
++        // textures are minted through the translator (s_gles2 is the
++        // translator dispatch), so |buffer| (m_tex) is a LOCAL name in
++        // the helper context's share group -- exactly what the
++        // original lookup below expects. The R115-R125 marker
++        // registration misread locals as ICD globals (the R113
++        // "globalTex=44 vs m_tex=45" off-by-one was local-vs-global
++        // drift, not a mismatch) and wrapped wrong/empty textures.
++        NamedObjectPtr globalTexObject = sg->getNamedObject(
++                NamedObjectType::TEXTURE, SafeUIntFromPointer(buffer));
+         if (!globalTexObject) return EGL_NO_IMAGE_KHR;
+ 
+         ImagePtr img( new EglImage() );
+         if (img.get() != NULL) {
+             auto objData = sg->getObjectData(
+-                    NamedObjectType::TEXTURE, SafeUIntFromPointer(buffer));
++                    NamedObjectType::TEXTURE,
++                    (ObjectLocalName)SafeUIntFromPointer(buffer));
+             if (!objData) return EGL_NO_IMAGE_KHR;
+ 
+             TextureData *texData = (TextureData *)objData;
+diff --git a/host/gl/glestranslator/egl/egl_os_api_wgl.cpp b/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
+index 27d5c25..f266e9d 100644
+--- a/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
+@@ -1045,9 +1045,27 @@ public:
+ 
+         HGLRC ctx;
+         if (useCoreProfile) {
++            /* P0: Microsoft OpenGL-on-D3D12 (WoA) only hands out Core
++             * contexts (even legacy creation yields Core 4.2), which
++             * rejects the translator's own ES1.00-style internal
++             * shaders (TextureDraw blit). Request a Compatibility
++             * context first - Mesa supports it and it accepts both
++             * legacy GLSL 1.20 and GLSL 330, matching desktop-GL
++             * behavior on x64. Fall back to Core if unavailable. */
++            static const int kCompatAttribs[] = {
++                WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
++                WGL_CONTEXT_MINOR_VERSION_ARB, 2,
++                WGL_CONTEXT_PROFILE_MASK_ARB,
++                WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
++                0 };
+             ctx = mDispatch->wglCreateContextAttribs(
+                       dpy, WinContext::from(sharedContext),
+-                      mCoreProfileCtxAttribs);
++                      kCompatAttribs);
++            if (!ctx) {
++                ctx = mDispatch->wglCreateContextAttribs(
++                          dpy, WinContext::from(sharedContext),
++                          mCoreProfileCtxAttribs);
++            }
+         } else {
+             ctx = mDispatch->wglCreateContext(dpy);
+             if (ctx && sharedContext) {
+diff --git a/host/gl/glestranslator/gles_v2/program_data.cpp b/host/gl/glestranslator/gles_v2/program_data.cpp
+index 3e9727d..3148e7f 100644
+--- a/host/gl/glestranslator/gles_v2/program_data.cpp
++++ b/host/gl/glestranslator/gles_v2/program_data.cpp
+@@ -814,6 +814,14 @@ void ProgramData::setLinkStatus(GLint status) {
+         } else {
+ #ifdef USE_ANGLE_SHADER_PARSER
+             sInitializeUniformLocs(this, allUniforms);
++#else
++            // P0: without ANGLE reflection, sInitializeUniformLocs is not
++            // compiled and mUniNameToGuestLoc stays empty, so
++            // getGuestUniformLocation() returns -1 for every uniform and
++            // all guest glUniform* calls silently no-op (black frames,
++            // zero errors). The fallback ESSL->GLSL transpiler preserves
++            // uniform names, so direct host lookups are correct here.
++            mUseDirectDriverUniformInfo = true;
+ #endif
+         }
+         for (const auto &attribLoc : boundAttribLocs) {
+diff --git a/host/gl/glestranslator/gles_v2/shader_parser.cpp b/host/gl/glestranslator/gles_v2/shader_parser.cpp
+index 732f567..fdfac79 100644
+--- a/host/gl/glestranslator/gles_v2/shader_parser.cpp
++++ b/host/gl/glestranslator/gles_v2/shader_parser.cpp
+@@ -21,6 +21,7 @@
+ #include <memory>
+ #include <stdlib.h>
+ #include <string.h>
++#include <regex>
+ #include <string>
+ #include <vector>
+ 
+@@ -123,7 +124,38 @@ void ShaderParser::convertESSLToGLSL() {
+             &parsedSource,
+             &m_shaderLinkInfo);
+ #else
+-    m_valid = false;
++    {
++        // P0 fallback ESSL -> desktop GLSL transpiler (ANGLE parser is
++        // not part of the standalone CMake build). ES 1.00 -> GLSL 1.20,
++        // ES 3.x -> GLSL 330; precision qualifiers stripped (desktop
++        // GLSL has none). Good enough for Skia/system shaders whose
++        // ES->GL differences are mostly syntactic.
++        std::string src = m_originalSrc;
++        int ver = 100;
++        const size_t vpos = src.find("#version");
++        if (vpos != std::string::npos) {
++            const size_t i = src.find_first_of("0123456789", vpos);
++            if (i != std::string::npos) {
++                ver = atoi(src.c_str() + i);
++            }
++            const size_t eol = src.find('\n', vpos);
++            src.erase(vpos, (eol == std::string::npos ? src.size() : eol + 1) - vpos);
++        }
++        {
++            const std::regex re(R"(precision\s+(highp|mediump|lowp)\s+\w+\s*;)");
++            src = std::regex_replace(src, re, "");
++        }
++        {
++            const std::regex re(R"(\b(highp|mediump|lowp)\s+)");
++            src = std::regex_replace(src, re, "");
++        }
++        {
++            const std::regex re(R"(\btexture(1D|2D|3D|Cube)(Proj)?EXT\b)");
++            src = std::regex_replace(src, re, "texture$1$2Lod");
++        }
++        parsedSource = std::string(ver >= 300 ? "#version 330\n" : "#version 120\n") + src;
++        m_valid = true;
++    }
+ #endif
+ 
+     if (!m_valid) {
+diff --git a/host/gl/post_worker_gl.cpp b/host/gl/post_worker_gl.cpp
+index 4ef29f6..bd80a4c 100644
+--- a/host/gl/post_worker_gl.cpp
++++ b/host/gl/post_worker_gl.cpp
+@@ -14,7 +14,10 @@
+  * limitations under the License.
+  */
+ #include "post_worker_gl.h"
++#include <chrono>
+ 
++#include "OpenGLESDispatch/DispatchTables.h"
++#include "OpenGLESDispatch/EGLDispatch.h"
+ #include "display_gl.h"
+ #include "display_surface_gl.h"
+ #include "gfxstream/common/logging.h"
+@@ -54,6 +57,23 @@ PostWorkerGl::PostWorkerGl(bool mainThreadPostingOnly, gfxstream::host::GlobalSt
+     }
+ }
+ 
++void PostWorkerGl::paintMultiDisplayImpl(uint32_t displayId, uint32_t cbHandle) {
++    if (!mContextBound || m_mainThreadPostingOnly) {
++        setupContext();
++    }
++    {
++        static const bool s_presTiming = getenv("P0_PRESENT_TIMING") != nullptr;
++        if (s_presTiming) {
++            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++            fprintf(stderr, "[p0-presstage] t=%lld stage=paintcall disp=%u cb=%u\n",
++                    tms, displayId, cbHandle);
++            fflush(stderr);
++        }
++    }
++    get_gfxstream_window_operations().paint_multi_display_window(displayId, cbHandle);
++}
++
+ std::shared_future<void> PostWorkerGl::postImpl(
+     IColorBuffer* cb, const std::optional<std::array<float, 16>>& colorTransform) {
+     if (!mContextBound || m_mainThreadPostingOnly) {
+@@ -84,26 +104,26 @@ std::shared_future<void> PostWorkerGl::postImpl(
+ #endif
+     } else if (multiDisplay.is_multi_display_enabled()) {
+         if (multiDisplay.is_multi_window()) {
+-            int32_t previousDisplayId = -1;
+-            uint32_t currentDisplayId;
+-            uint32_t currentDisplayColorBufferHandle;
+-            while (multiDisplay.get_next_display_info(previousDisplayId, &currentDisplayId,
+-                                                      /*x=*/nullptr,
+-                                                      /*y=*/nullptr,
+-                                                      /*w=*/nullptr,
+-                                                      /*h=*/nullptr,
+-                                                      /*dpi=*/nullptr,
+-                                                      /*flags=*/nullptr,
+-                                                      &currentDisplayColorBufferHandle)) {
+-                previousDisplayId = currentDisplayId;
+-
+-                if (currentDisplayColorBufferHandle == 0) {
+-                    continue;
++            /* External windows are painted by PaintMultiDisplay tasks
++             * enqueued from setDisplayColorBuffer at frame-ready time.
++             * Piggybacking them on this main post made external frames
++             * wait for the next main post (up to seconds when the main
++             * display is idle) and, alongside the task path, repainted
++             * stale frames over newer ones (visible twitch). */
++            post.layers.push_back(postWithOverlay(cb, colorTransform));
++            /* P0_MIRROR_MAIN=1 diagnostic: also paint this main frame
++             * into the mirror pseudo-display window (id 90) through the
++             * exact external paint path, so output-path lag on a
++             * secondary-style window can be told apart from guest-side
++             * per-display lag.  Runs before the main post below; the
++             * external paint binds/restores via its surface helper. */
++            {
++                static const bool s_mirrorMain = getenv("P0_MIRROR_MAIN") != nullptr;
++                if (s_mirrorMain && cb) {
++                    get_gfxstream_window_operations().paint_multi_display_window(
++                        90, cb->getHndl());
+                 }
+-                get_gfxstream_window_operations().paint_multi_display_window(
+-                    currentDisplayId, currentDisplayColorBufferHandle);
+             }
+-            post.layers.push_back(postWithOverlay(cb, colorTransform));
+         } else {
+             uint32_t combinedDisplayW = 0;
+             uint32_t combinedDisplayH = 0;
+@@ -205,7 +225,9 @@ std::shared_future<void> PostWorkerGl::postImpl(
+ 
+         post.layers.push_back(postWithOverlay(cb, colorTransform));
+     }
+-    return m_displayGl->post(post);
++    auto postFut = m_displayGl->post(post);
++
++    return postFut;
+ }
+ 
+ DisplayGl::PostLayer PostWorkerGl::postWithOverlay(
+@@ -287,6 +309,24 @@ std::shared_future<void> PostWorkerGl::composeImpl(const FlatComposeRequest& com
+ }
+ 
+ void PostWorkerGl::setupContext() {
++#ifdef _WIN32
++    // P0 R135: this thread binds the window-surface context and touches
++    // its DC. The backend binary has no DPI manifest, so threads inherit
++    // UNAWARE_GDISCALED from the process and DC extents come back in
++    // logical (virtualized) pixels: Mesa sizes the window backbuffer to
++    // 1280/scale (640x360 at 200% host scaling) and the 1280x720 post
++    // clips to that corner. Switch this thread to PER_MONITOR_AWARE_V2
++    // once (it never creates windows) so DC extents are physical pixels
++    // and the blit stays 1:1 at any host scaling, like x64.
++    static thread_local bool s_p0DpiV2Set = false;
++    if (!s_p0DpiV2Set) {
++        s_p0DpiV2Set = true;
++        typedef HANDLE(WINAPI* PFNSETTHREADCTX)(HANDLE);
++        HMODULE u32 = GetModuleHandleA("user32.dll");
++        auto fn = u32 ? (PFNSETTHREADCTX)(void*)GetProcAddress(u32, "SetThreadDpiAwarenessContext") : nullptr;
++        if (fn) fn((HANDLE)(intptr_t)-4);
++    }
++#endif
+     std::lock_guard<std::mutex> lock(mMutex);
+     const auto* surface = getBoundSurface();
+     const DisplaySurfaceGl* surfaceGl = nullptr;
+diff --git a/host/gl/post_worker_gl.h b/host/gl/post_worker_gl.h
+index 8611085..bd63b76 100644
+--- a/host/gl/post_worker_gl.h
++++ b/host/gl/post_worker_gl.h
+@@ -46,6 +46,7 @@ class PostWorkerGl : public PostWorker, public DisplaySurfaceUser {
+     void exitImpl() override;
+     void unbindContext() override;
+     std::shared_future<void> composeImpl(const FlatComposeRequest& composeRequest) override;
++    void paintMultiDisplayImpl(uint32_t displayId, uint32_t cbHandle) override;
+ 
+     void bindToSurfaceImpl(DisplaySurface* surface) override {}
+     void surfaceUpdated(DisplaySurface* surface) override {}
+diff --git a/host/gl/texture_draw.cpp b/host/gl/texture_draw.cpp
+index b2ea995..f027ead 100644
+--- a/host/gl/texture_draw.cpp
++++ b/host/gl/texture_draw.cpp
+@@ -34,32 +34,147 @@ namespace host {
+ namespace gl {
+ namespace {
+ 
++
++#ifdef _WIN32
++#include <windows.h>
++#include <GL/wglext.h>
++#include <string>
++#endif
++
++// P0: TextureDraw dispatch selector. Our arm64 backend build lacks
++// USE_ANGLE_SHADER_PARSER (see shader_parser.cpp: without it every
++// translation fails and the empty-invalid placeholder is substituted),
++// so EVERY shader routed through the translator s_gles2 dispatch fails
++// to compile - TextureDraw's blit program included (guest rendering
++// survives via Vulkan fallback). In native-WGL mode (P0_EGL2EGL=0)
++// load host GL entry points directly via wglGetProcAddress and use
++// desktop GLSL 330 sources for TextureDraw only. EglOnEgl mode keeps
++// the translator path unchanged.
++#ifdef _WIN32
++GLESv2Dispatch s_hostGl;
++bool s_hostGlTried = false;
++bool s_useHostGl = false;
++
++bool tdLoadHostGl() {
++    if (s_hostGlTried) return s_useHostGl;
++    s_hostGlTried = true;
++    const char* mode = getenv("P0_EGL2EGL");
++    if (!mode || std::string(mode) != "0") return false;
++    /* P0 (R132): host-direct TextureDraw binds the texture by raw
++     * name via ICD entry points, but ColorBufferGl textures are
++     * translator LOCAL names (s_gles2 is the translator dispatch).
++     * Binding a local number as an ICD name in the display context
++     * samples a wrong/empty texture -> black window (screencap,
++     * which readbacks via the helper context, was fine). The R74
++     * fallback shader transpiler now compiles TextureDraw ES3.00
++     * sources through the translator, so default to the translator
++     * dispatch (display context shares the helper share group, so
++     * local-name binds resolve correctly). Host-direct remains
++     * available via P0_TD_HOST=1 for diagnostics. */
++    {
++        const char* tdHost = getenv("P0_TD_HOST");
++        if (!tdHost || std::string(tdHost) != "1") return false;
++    }
++    /* Backend does not link opengl32.lib (translator resolves GL at
++     * runtime); fetch wglGetProcAddress itself dynamically. */
++    typedef void* (WINAPI* PFNWGLGETPROCADDRESS)(const char*);
++    HMODULE opengl32 = GetModuleHandleA("opengl32.dll");
++    PFNWGLGETPROCADDRESS pfnGetProc = opengl32
++        ? reinterpret_cast<PFNWGLGETPROCADDRESS>(
++              GetProcAddress(opengl32, "wglGetProcAddress"))
++        : nullptr;
++    if (!pfnGetProc) return false;
++#define TD_LOAD(field) \
++    s_hostGl.field = reinterpret_cast<decltype(s_hostGl.field)>(pfnGetProc(#field))
++    TD_LOAD(glActiveTexture);
++    TD_LOAD(glAttachShader);
++    TD_LOAD(glBindBuffer);
++    TD_LOAD(glBindTexture);
++    TD_LOAD(glBlendFunc);
++    TD_LOAD(glBufferData);
++    TD_LOAD(glClear);
++    TD_LOAD(glClearColor);
++    TD_LOAD(glCompileShader);
++    TD_LOAD(glCreateProgram);
++    TD_LOAD(glCreateShader);
++    TD_LOAD(glDeleteBuffers);
++    TD_LOAD(glDeleteProgram);
++    TD_LOAD(glDeleteShader);
++    TD_LOAD(glDeleteTextures);
++    TD_LOAD(glDisable);
++    TD_LOAD(glDisableVertexAttribArray);
++    TD_LOAD(glDrawElements);
++    TD_LOAD(glEnable);
++    TD_LOAD(glEnableVertexAttribArray);
++    TD_LOAD(glGenBuffers);
++    TD_LOAD(glGenTextures);
++    TD_LOAD(glGetAttribLocation);
++    TD_LOAD(glGetError);
++    TD_LOAD(glGetIntegerv);
++    TD_LOAD(glGetProgramInfoLog);
++    TD_LOAD(glGetProgramiv);
++    TD_LOAD(glGetShaderInfoLog);
++    TD_LOAD(glGetShaderiv);
++    TD_LOAD(glGetString);
++    TD_LOAD(glGetUniformfv);
++    TD_LOAD(glGetUniformLocation);
++    TD_LOAD(glLinkProgram);
++    TD_LOAD(glPixelStorei);
++    TD_LOAD(glShaderSource);
++    TD_LOAD(glTexImage2D);
++    TD_LOAD(glTexParameteri);
++    TD_LOAD(glTexSubImage2D);
++    TD_LOAD(glUniform1f);
++    TD_LOAD(glUniform1i);
++    TD_LOAD(glUniform2f);
++    TD_LOAD(glUniform4f);
++    TD_LOAD(glUniformMatrix4fv);
++    TD_LOAD(glUseProgram);
++    TD_LOAD(glValidateProgram);
++    TD_LOAD(glVertexAttribPointer);
++#undef TD_LOAD
++    s_useHostGl = s_hostGl.glCreateShader && s_hostGl.glCompileShader &&
++                  s_hostGl.glCreateProgram && s_hostGl.glDrawElements;
++    return s_useHostGl;
++}
++bool tdIsHost() { return tdLoadHostGl(); }
++const GLESv2Dispatch* td() { return tdLoadHostGl() ? &s_hostGl : &s_gles2; }
++#else
++bool tdIsHost() { return false; }
++const GLESv2Dispatch* td() { return &s_gles2; }
++#endif
++
+ // Helper function to create a new shader.
+ // |shaderType| is the shader type (e.g. GL_VERTEX_SHADER).
+ // |shaderText| is a 0-terminated C string for the shader source to use.
+ // On success, return the handle of the new compiled shader, or 0 on failure.
+ GLuint createShader(GLint shaderType, const char* shaderText) {
+     // Create new shader handle and attach source.
+-    GLuint shader = s_gles2.glCreateShader(shaderType);
++    GLuint shader = td()->glCreateShader(shaderType);
+     if (!shader) {
+         return 0;
+     }
+     const GLchar* text = static_cast<const GLchar*>(shaderText);
+     const GLint textLen = ::strlen(shaderText);
+-    s_gles2.glShaderSource(shader, 1, &text, &textLen);
++    td()->glShaderSource(shader, 1, &text, &textLen);
+ 
+     // Compiler the shader.
+     GLint success;
+-    s_gles2.glCompileShader(shader);
+-    s_gles2.glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
++    td()->glCompileShader(shader);
++    td()->glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+     if (success == GL_FALSE) {
+         GLint infoLogLength;
+-        s_gles2.glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &infoLogLength);
++        td()->glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &infoLogLength);
+         std::string infoLog(infoLogLength + 1, '\0');
+-        s_gles2.glGetShaderInfoLog(shader, infoLogLength, 0, &infoLog[0]);
++        td()->glGetShaderInfoLog(shader, infoLogLength, 0, &infoLog[0]);
+         GFXSTREAM_ERROR("%s: TextureDraw shader compile failed: \n%s", __func__, shaderText);
+         GFXSTREAM_ERROR("%s: Info log: %s", __func__, infoLog.c_str());
+-        s_gles2.glDeleteShader(shader);
++        GFXSTREAM_ERROR("[p0-diag] ctx GL_VERSION=%s GL_RENDERER=%s GLSL=%s err=0x%x",
++                        (const char*)td()->glGetString(GL_VERSION),
++                        (const char*)td()->glGetString(GL_RENDERER),
++                        (const char*)td()->glGetString(0x8B8C),
++                        (unsigned)td()->glGetError());
++        td()->glDeleteShader(shader);
+ 
+         // No point in continuing as it's going to be a black screen.
+         // Send a crash report.
+@@ -68,7 +183,11 @@ GLuint createShader(GLint shaderType, const char* shaderText) {
+         //     "There may be an issue with the GPU drivers on your machine. "
+         //     "Try using software rendering; launch the emulator "
+         //     "from the command line with -gpu swiftshader_indirect. ");
+-        GFXSTREAM_FATAL("Could not compile shader for guest framebuffer blit.");
++        /* P0: degrade instead of fatal - headless runs never blit, and
++         * Microsoft OpenGL-on-D3D12 silently rejects this transpiled
++         * ES1.00 shader (empty info log). TextureDraw ctor already
++         * handles link failure (mProgram=0) and draw() guards it. */
++        GFXSTREAM_ERROR("Could not compile shader for guest framebuffer blit (degraded, continuing).");
+     }
+ 
+     return shader;
+@@ -81,10 +200,15 @@ GLuint createShader(GLint shaderType, const char* shaderText) {
+ //  for gl_Position/varyings or just doesn't like trigonometric functions in
+ //  shader; anyway the new code has hardcoded texture coordinate mapping for
+ //  different rotation angles and works in both native OpenGL and SwiftShader.
++/* P0: ES 3.00 rewrite - the version-less ES1.00 form fails ANGLE
++ * translation on ES3 host contexts (empty invalid placeholder),
++ * which Microsoft Mesa then rejects silently. Names preserved so
++ * glGetAttribLocation("position"/"inCoord") still binds. */
+ const char kVertexShaderSource[] =
+-    "attribute vec2 position;\n"
+-    "attribute vec2 inCoord;\n"
+-    "varying vec2 outCoord;\n"
++    "#version 300 es\n"
++    "in vec2 position;\n"
++    "in vec2 inCoord;\n"
++    "out vec2 outCoord;\n"
+     "uniform vec2 translation;\n"
+     "uniform vec2 scale;\n"
+     "uniform vec2 coordTranslation;\n"
+@@ -97,27 +221,68 @@ const char kVertexShaderSource[] =
+     "}\n";
+ 
+ // Similarly, just interpolate texture coordinates.
++/* P0: ES 3.00 rewrite, see vertex shader note above. */
+ const char kFragmentShaderSource[] =
++    "#version 300 es\n"
+     "#define HWC2_COMPOSITION_DEVICE 2\n"
+     "precision mediump float;\n"
+-    "varying lowp vec2 outCoord;\n"
++    "in highp vec2 outCoord;\n"
+     "uniform sampler2D tex;\n"
+     "uniform float alpha;\n"
+     "uniform int composeMode;\n"
+     "uniform vec4 color ;\n"
+     "uniform mat4 colorTransform;\n"
++    "out vec4 fragColor;\n"
+ 
+     "void main(void) {\n"
+     "  vec4 outColor;\n"
+     "  if (composeMode == HWC2_COMPOSITION_DEVICE) {\n"
+-    "    outColor = alpha * texture2D(tex, outCoord);\n"
++    "    outColor = alpha * texture(tex, outCoord);\n"
+     "  } else {\n"
+     "    outColor = alpha * color;\n"
+     "  }\n"
+     "  outColor = colorTransform * outColor;\n"
+-    "  gl_FragColor = outColor;\n"
++    "  fragColor = outColor;\n"
++    "}\n";
++/* P0: desktop GLSL 330 variants for the host-direct dispatch path. */
++const char kVertexShaderSourceGL[] =
++    "#version 330 core\n"
++    "in vec2 position;\n"
++    "in vec2 inCoord;\n"
++    "out vec2 outCoord;\n"
++    "uniform vec2 translation;\n"
++    "uniform vec2 scale;\n"
++    "uniform vec2 coordTranslation;\n"
++    "uniform vec2 coordScale;\n"
++    "void main(void) {\n"
++    "  gl_Position.xy = position.xy * scale.xy - translation.xy;\n"
++    "  gl_Position.zw = vec2(0.0, 1.0);\n"
++    "  outCoord = inCoord * coordScale + coordTranslation;\n"
+     "}\n";
+ 
++const char kFragmentShaderSourceGL[] =
++    "#version 330 core\n"
++    "in vec2 outCoord;\n"
++    "uniform sampler2D tex;\n"
++    "uniform float alpha;\n"
++    "uniform int composeMode;\n"
++    "uniform vec4 color;\n"
++    "uniform mat4 colorTransform;\n"
++    "out vec4 fragColor;\n"
++    "#define HWC2_COMPOSITION_DEVICE 2\n"
++    "void main(void) {\n"
++    "  vec4 outColor;\n"
++    "  if (composeMode == HWC2_COMPOSITION_DEVICE) {\n"
++    "    outColor = alpha * texture(tex, outCoord);\n"
++    "  } else {\n"
++    "    outColor = alpha * color;\n"
++    "  }\n"
++    "  outColor = colorTransform * outColor;\n"
++    "  fragColor = outColor;\n"
++    "}\n";
++
++
++
+ static const GLfloat kIdentityMatrix[16] = {
+     1.0f, 0.0f, 0.0f, 0.0f,
+     0.0f, 1.0f, 0.0f, 0.0f,
+@@ -203,53 +368,55 @@ TextureDraw::TextureDraw()
+       mTranslationSlot(-1),
+       mColorTransform(-1) {
+     // Create shaders and program.
+-    mVertexShader = createShader(GL_VERTEX_SHADER, kVertexShaderSource);
+-    mFragmentShader = createShader(GL_FRAGMENT_SHADER, kFragmentShaderSource);
++    mVertexShader = createShader(GL_VERTEX_SHADER,
++                                 tdIsHost() ? kVertexShaderSourceGL : kVertexShaderSource);
++    mFragmentShader = createShader(GL_FRAGMENT_SHADER,
++                                   tdIsHost() ? kFragmentShaderSourceGL : kFragmentShaderSource);
+ 
+-    mProgram = s_gles2.glCreateProgram();
+-    s_gles2.glAttachShader(mProgram, mVertexShader);
+-    s_gles2.glAttachShader(mProgram, mFragmentShader);
++    mProgram = td()->glCreateProgram();
++    td()->glAttachShader(mProgram, mVertexShader);
++    td()->glAttachShader(mProgram, mFragmentShader);
+ 
+     GLint success;
+-    s_gles2.glLinkProgram(mProgram);
+-    s_gles2.glGetProgramiv(mProgram, GL_LINK_STATUS, &success);
++    td()->glLinkProgram(mProgram);
++    td()->glGetProgramiv(mProgram, GL_LINK_STATUS, &success);
+     if (success == GL_FALSE) {
+         GLchar messages[256];
+-        s_gles2.glGetProgramInfoLog(
++        td()->glGetProgramInfoLog(
+                 mProgram, sizeof(messages), 0, &messages[0]);
+         GFXSTREAM_ERROR("%s: Could not create/link program: %s\n", __FUNCTION__, messages);
+-        s_gles2.glDeleteProgram(mProgram);
++        td()->glDeleteProgram(mProgram);
+         mProgram = 0;
+         return;
+     }
+ 
+-    s_gles2.glUseProgram(mProgram);
++    td()->glUseProgram(mProgram);
+ 
+     // Retrieve attribute/uniform locations.
+-    mPositionSlot = s_gles2.glGetAttribLocation(mProgram, "position");
+-    s_gles2.glEnableVertexAttribArray(mPositionSlot);
+-
+-    mInCoordSlot = s_gles2.glGetAttribLocation(mProgram, "inCoord");
+-    s_gles2.glEnableVertexAttribArray(mInCoordSlot);
+-
+-    mAlpha = s_gles2.glGetUniformLocation(mProgram, "alpha");
+-    mComposeMode = s_gles2.glGetUniformLocation(mProgram, "composeMode");
+-    mColor = s_gles2.glGetUniformLocation(mProgram, "color");
+-    mCoordTranslation = s_gles2.glGetUniformLocation(mProgram, "coordTranslation");
+-    mCoordScale = s_gles2.glGetUniformLocation(mProgram, "coordScale");
+-    mScaleSlot = s_gles2.glGetUniformLocation(mProgram, "scale");
+-    mTranslationSlot = s_gles2.glGetUniformLocation(mProgram, "translation");
+-    mTextureSlot = s_gles2.glGetUniformLocation(mProgram, "tex");
+-    mColorTransform = s_gles2.glGetUniformLocation(mProgram, "colorTransform");
++    mPositionSlot = td()->glGetAttribLocation(mProgram, "position");
++    td()->glEnableVertexAttribArray(mPositionSlot);
++
++    mInCoordSlot = td()->glGetAttribLocation(mProgram, "inCoord");
++    td()->glEnableVertexAttribArray(mInCoordSlot);
++
++    mAlpha = td()->glGetUniformLocation(mProgram, "alpha");
++    mComposeMode = td()->glGetUniformLocation(mProgram, "composeMode");
++    mColor = td()->glGetUniformLocation(mProgram, "color");
++    mCoordTranslation = td()->glGetUniformLocation(mProgram, "coordTranslation");
++    mCoordScale = td()->glGetUniformLocation(mProgram, "coordScale");
++    mScaleSlot = td()->glGetUniformLocation(mProgram, "scale");
++    mTranslationSlot = td()->glGetUniformLocation(mProgram, "translation");
++    mTextureSlot = td()->glGetUniformLocation(mProgram, "tex");
++    mColorTransform = td()->glGetUniformLocation(mProgram, "colorTransform");
+ 
+     // set default uniform values
+-    s_gles2.glUniform1f(mAlpha, 1.0);
+-    s_gles2.glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
+-    s_gles2.glUniform2f(mTranslationSlot, 0.0, 0.0);
+-    s_gles2.glUniform2f(mScaleSlot, 1.0, 1.0);
+-    s_gles2.glUniform2f(mCoordTranslation, 0.0, 0.0);
+-    s_gles2.glUniform2f(mCoordScale, 1.0, 1.0);
+-    s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
++    td()->glUniform1f(mAlpha, 1.0);
++    td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
++    td()->glUniform2f(mTranslationSlot, 0.0, 0.0);
++    td()->glUniform2f(mScaleSlot, 1.0, 1.0);
++    td()->glUniform2f(mCoordTranslation, 0.0, 0.0);
++    td()->glUniform2f(mCoordScale, 1.0, 1.0);
++    td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
+ 
+ #if 0
+     GFXSTREAM_INFO("SLOTS position=%d inCoord=%d texture=%d translation=%d\n",
+@@ -257,26 +424,26 @@ TextureDraw::TextureDraw()
+ #endif
+ 
+     // Create vertex and index buffers.
+-    s_gles2.glGenBuffers(1, &mVertexBuffer);
+-    s_gles2.glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
+-    s_gles2.glBufferData(
++    td()->glGenBuffers(1, &mVertexBuffer);
++    td()->glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
++    td()->glBufferData(
+             GL_ARRAY_BUFFER, sizeof(kVertices), kVertices, GL_STATIC_DRAW);
+ 
+-    s_gles2.glGenBuffers(1, &mIndexBuffer);
+-    s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
+-    s_gles2.glBufferData(GL_ELEMENT_ARRAY_BUFFER,
++    td()->glGenBuffers(1, &mIndexBuffer);
++    td()->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
++    td()->glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                          sizeof(kIndices),
+                          kIndices,
+                          GL_STATIC_DRAW);
+ 
+     // Reset state.
+-    s_gles2.glUseProgram(0);
+-    s_gles2.glDisableVertexAttribArray(mPositionSlot);
+-    s_gles2.glDisableVertexAttribArray(mInCoordSlot);
+-    s_gles2.glBindBuffer(GL_ARRAY_BUFFER, 0);
+-    s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++    td()->glUseProgram(0);
++    td()->glDisableVertexAttribArray(mPositionSlot);
++    td()->glDisableVertexAttribArray(mInCoordSlot);
++    td()->glBindBuffer(GL_ARRAY_BUFFER, 0);
++    td()->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+ 
+-    GLenum err = s_gles2.glGetError();
++    GLenum err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("TextureDraw::%s: GL error=0x%x\n",
+                         __FUNCTION__, err);
+@@ -300,27 +467,27 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+ 
+     // TODO(digit): Save previous program state.
+ 
+-    s_gles2.glUseProgram(mProgram);
++    td()->glUseProgram(mProgram);
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+-    GLenum err = s_gles2.glGetError();
++    GLenum err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not use program error=0x%x\n", __FUNCTION__, err);
+     }
+ #endif
+ 
+     // Setup the |position| attribute values.
+-    s_gles2.glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
++    td()->glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not bind GL_ARRAY_BUFFER error=0x%x\n", __FUNCTION__, err);
+     }
+ #endif
+ 
+-    s_gles2.glEnableVertexAttribArray(mPositionSlot);
+-    s_gles2.glVertexAttribPointer(mPositionSlot,
++    td()->glEnableVertexAttribArray(mPositionSlot);
++    td()->glVertexAttribPointer(mPositionSlot,
+                                   2,
+                                   GL_FLOAT,
+                                   GL_FALSE,
+@@ -328,7 +495,7 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+                                   0);
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could glVertexAttribPointer with mPositionSlot error=0x%x\n",
+                         __FUNCTION__, err);
+@@ -336,8 +503,8 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+ #endif
+ 
+     // Setup the |inCoord| attribute values.
+-    s_gles2.glEnableVertexAttribArray(mInCoordSlot);
+-    s_gles2.glVertexAttribPointer(mInCoordSlot,
++    td()->glEnableVertexAttribArray(mInCoordSlot);
++    td()->glVertexAttribPointer(mInCoordSlot,
+                                   2,
+                                   GL_FLOAT,
+                                   GL_FALSE,
+@@ -348,12 +515,12 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+     // Validate program, just to be sure.
+-    s_gles2.glValidateProgram(mProgram);
++    td()->glValidateProgram(mProgram);
+     GLint validState = 0;
+-    s_gles2.glGetProgramiv(mProgram, GL_VALIDATE_STATUS, &validState);
++    td()->glGetProgramiv(mProgram, GL_VALIDATE_STATUS, &validState);
+     if (validState == GL_FALSE) {
+         GLchar messages[256] = {};
+-        s_gles2.glGetProgramInfoLog(
++        td()->glGetProgramInfoLog(
+                 mProgram, sizeof(messages), 0, &messages[0]);
+         GFXSTREAM_ERROR("%s: Could not run program: '%s'\n", __FUNCTION__, messages);
+         return false;
+@@ -361,9 +528,9 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+ #endif
+ 
+     // Do the rendering.
+-    s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
++    td()->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not glBindBuffer(GL_ELEMENT_ARRAY_BUFFER) error=0x%x\n",
+                         __FUNCTION__, err);
+@@ -388,60 +555,59 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+         indexShift = 6 * kIndicesPerDraw;
+         break;
+     }
+-    s_gles2.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+-    s_gles2.glClear(GL_COLOR_BUFFER_BIT);
++    td()->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    td()->glClear(GL_COLOR_BUFFER_BIT);
+ 
+     const bool drawBackground = wantOverlay && mBackgroundLayer.preDraw();
+ 
+     if (drawBackground) {
+-        s_gles2.glUniform2f(mScaleSlot, 1.0f, 1.0f);
+-        s_gles2.glDisable(GL_BLEND);
++        td()->glUniform2f(mScaleSlot, 1.0f, 1.0f);
++        td()->glDisable(GL_BLEND);
+ 
+         GLfloat prevCoordTranslation[2];
+         GLfloat prevCoordScale[2];
+-        s_gles2.glGetUniformfv(mProgram, mCoordTranslation, prevCoordTranslation);
+-        s_gles2.glGetUniformfv(mProgram, mCoordScale, prevCoordScale);
++        td()->glGetUniformfv(mProgram, mCoordTranslation, prevCoordTranslation);
++        td()->glGetUniformfv(mProgram, mCoordScale, prevCoordScale);
+ 
+-        s_gles2.glUniform2f(mCoordTranslation, mBackgroundOffset[0], mBackgroundOffset[1]);
+-        s_gles2.glUniform2f(mCoordScale, mBackgroundSize[0], mBackgroundSize[1]);
++        td()->glUniform2f(mCoordTranslation, mBackgroundOffset[0], mBackgroundOffset[1]);
++        td()->glUniform2f(mCoordScale, mBackgroundSize[0], mBackgroundSize[1]);
+ 
+         mBackgroundLayer.draw(mProgram, mScaleSlot, indexShift);
+ 
+         // reset previous values
+-        s_gles2.glUniform2f(mCoordTranslation, prevCoordTranslation[0], prevCoordTranslation[1]);
+-        s_gles2.glUniform2f(mCoordScale, prevCoordScale[0], prevCoordScale[1]);
++        td()->glUniform2f(mCoordTranslation, prevCoordTranslation[0], prevCoordTranslation[1]);
++        td()->glUniform2f(mCoordScale, prevCoordScale[0], prevCoordScale[1]);
+     }
+ 
+-    s_gles2.glEnable(GL_BLEND);
++    td()->glEnable(GL_BLEND);
+ 
+     if (drawBackground) {
+-        s_gles2.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
++        td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+     }else {
+-        s_gles2.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+     }
+ 
+     const bool hasGuestDisplay = (scaleX > 0.0f && scaleY > 0.0f);
+     if (hasGuestDisplay) {
+         // setup the |texture| and uniform values.
+-        s_gles2.glActiveTexture(GL_TEXTURE0);
+-        s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
+-        s_gles2.glUniform1i(mTextureSlot, 0);
+-        s_gles2.glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
+-        s_gles2.glUniform2f(mTranslationSlot, dx, dy);
+-        s_gles2.glUniform2f(mScaleSlot, scaleX, scaleY);
+-
++        td()->glActiveTexture(GL_TEXTURE0);
++        td()->glBindTexture(GL_TEXTURE_2D, texture);
++        td()->glUniform1i(mTextureSlot, 0);
++        td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
++        td()->glUniform2f(mTranslationSlot, dx, dy);
++        td()->glUniform2f(mScaleSlot, scaleX, scaleY);
+         if (colorTransform.has_value()) {
+-            s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, &(colorTransform.value()[0]));
++            td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, &(colorTransform.value()[0]));
+         } else {
+-            s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
++            td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
+         }
+ 
+-        s_gles2.glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
++        td()->glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
+                                (const GLvoid*)indexShift);
+ 
+         if (colorTransform.has_value()) {
+             // Reset color transform to identity, if set
+-            s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
++            td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
+         }
+     }
+ 
+@@ -449,12 +615,12 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+         mMaskLayer.draw(mProgram, mScaleSlot, indexShift);
+         // Reset to the "normal" texture
+         if (hasGuestDisplay) {
+-            s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
++            td()->glBindTexture(GL_TEXTURE_2D, texture);
+         }
+     }
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not glDrawElements() error=0x%x\n", __FUNCTION__, err);
+     }
+@@ -463,24 +629,24 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
+     // TODO(digit): Restore previous program state.
+     // For now, reset back to zero and assume other users will
+     // follow the same protocol.
+-    s_gles2.glUseProgram(0);
+-    s_gles2.glDisableVertexAttribArray(mPositionSlot);
+-    s_gles2.glDisableVertexAttribArray(mInCoordSlot);
+-    s_gles2.glBindBuffer(GL_ARRAY_BUFFER, 0);
+-    s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++    td()->glUseProgram(0);
++    td()->glDisableVertexAttribArray(mPositionSlot);
++    td()->glDisableVertexAttribArray(mInCoordSlot);
++    td()->glBindBuffer(GL_ARRAY_BUFFER, 0);
++    td()->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+ 
+     return true;
+ }
+ 
+ TextureDraw::~TextureDraw() {
+-    s_gles2.glDeleteBuffers(1, &mIndexBuffer);
+-    s_gles2.glDeleteBuffers(1, &mVertexBuffer);
++    td()->glDeleteBuffers(1, &mIndexBuffer);
++    td()->glDeleteBuffers(1, &mVertexBuffer);
+ 
+     if (mFragmentShader) {
+-        s_gles2.glDeleteShader(mFragmentShader);
++        td()->glDeleteShader(mFragmentShader);
+     }
+     if (mVertexShader) {
+-        s_gles2.glDeleteShader(mVertexShader);
++        td()->glDeleteShader(mVertexShader);
+     }
+     mMaskLayer.destroy();
+ }
+@@ -498,40 +664,40 @@ void TextureDraw::preDrawLayer() {
+         GFXSTREAM_ERROR("%s: no program\n", __FUNCTION__);
+         return;
+     }
+-    s_gles2.glUseProgram(mProgram);
++    td()->glUseProgram(mProgram);
+ #ifdef DEBUG_TEXTURE_DRAW
+-    GLenum err = s_gles2.glGetError();
++    GLenum err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not use program error=0x%x\n", __FUNCTION__, err);
+     }
+ #endif
+ 
+-    s_gles2.glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
++    td()->glBindBuffer(GL_ARRAY_BUFFER, mVertexBuffer);
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not bind GL_ARRAY_BUFFER error=0x%x\n", __FUNCTION__, err);
+     }
+ #endif
+-    s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
++    td()->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mIndexBuffer);
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not glBindBuffer(GL_ELEMENT_ARRAY_BUFFER) error=0x%x\n",
+                         __FUNCTION__, err);
+     }
+ #endif
+ 
+-    s_gles2.glEnableVertexAttribArray(mPositionSlot);
+-    s_gles2.glVertexAttribPointer(mPositionSlot,
++    td()->glEnableVertexAttribArray(mPositionSlot);
++    td()->glVertexAttribPointer(mPositionSlot,
+                                   2,
+                                   GL_FLOAT,
+                                   GL_FALSE,
+                                   sizeof(Vertex),
+                                   0);
+ 
+-    s_gles2.glEnableVertexAttribArray(mInCoordSlot);
+-    s_gles2.glVertexAttribPointer(mInCoordSlot,
++    td()->glEnableVertexAttribArray(mInCoordSlot);
++    td()->glVertexAttribPointer(mInCoordSlot,
+                                   2,
+                                   GL_FLOAT,
+                                   GL_FALSE,
+@@ -540,7 +706,7 @@ void TextureDraw::preDrawLayer() {
+                                         static_cast<uintptr_t>(
+                                                 offsetof(Vertex, coord))));
+ #ifdef DEBUG_TEXTURE_DRAW
+-    err = s_gles2.glGetError();
++    err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could glVertexAttribPointer with mPositionSlot error=0x%x\n",
+                         __FUNCTION__, err);
+@@ -548,16 +714,16 @@ void TextureDraw::preDrawLayer() {
+ #endif
+ 
+     // set composition default
+-    s_gles2.glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
+-    s_gles2.glActiveTexture(GL_TEXTURE0);
+-    s_gles2.glUniform1i(mTextureSlot, 0);
+-    s_gles2.glEnable(GL_BLEND);
+-    s_gles2.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++    td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
++    td()->glActiveTexture(GL_TEXTURE0);
++    td()->glUniform1i(mTextureSlot, 0);
++    td()->glEnable(GL_BLEND);
++    td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+ }
+ 
+ void TextureDraw::prepareForDrawLayer() {
+     // clear color
+-    s_gles2.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++    td()->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+ }
+ 
+ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frameHeight, int cbWidth,
+@@ -566,11 +732,11 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+     preDrawLayer();
+     switch(layer.composeMode) {
+         case HWC2_COMPOSITION_DEVICE:
+-            s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
++            td()->glBindTexture(GL_TEXTURE_2D, texture);
+             break;
+         case HWC2_COMPOSITION_SOLID_COLOR: {
+-            s_gles2.glUniform1i(mComposeMode, layer.composeMode);
+-            s_gles2.glUniform4f(mColor,
++            td()->glUniform1i(mComposeMode, layer.composeMode);
++            td()->glUniform4f(mColor,
+                                 layer.color.r/255.0, layer.color.g/255.0,
+                                 layer.color.b/255.0, layer.color.a/255.0);
+             break;
+@@ -586,7 +752,7 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+ 
+     switch(layer.blendMode) {
+         case HWC2_BLEND_MODE_NONE:
+-            s_gles2.glDisable(GL_BLEND);
++            td()->glDisable(GL_BLEND);
+             break;
+         case HWC2_BLEND_MODE_PREMULTIPLIED:
+             break;
+@@ -597,12 +763,12 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+             return;
+     }
+ 
+-    s_gles2.glUniform1f(mAlpha, layer.alpha);
++    td()->glUniform1f(mAlpha, layer.alpha);
+ 
+     if (colorTransform.has_value()) {
+-        s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, &(colorTransform.value()[0]));
++        td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, &(colorTransform.value()[0]));
+     } else {
+-        s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
++        td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
+     }
+ 
+     float edges[4];
+@@ -618,12 +784,12 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+     crop[3] = layer.crop.bottom/cbHeight;
+ 
+     // setup the |translation| uniform value.
+-    s_gles2.glUniform2f(mTranslationSlot, (-edges[2] - edges[0])/2,
++    td()->glUniform2f(mTranslationSlot, (-edges[2] - edges[0])/2,
+                         (-edges[3] - edges[1])/2);
+-    s_gles2.glUniform2f(mScaleSlot, (edges[2] - edges[0])/2,
++    td()->glUniform2f(mScaleSlot, (edges[2] - edges[0])/2,
+                         (edges[1] - edges[3])/2);
+-    s_gles2.glUniform2f(mCoordTranslation, crop[0], crop[3]);
+-    s_gles2.glUniform2f(mCoordScale, crop[2] - crop[0], crop[1] - crop[3]);
++    td()->glUniform2f(mCoordTranslation, crop[0], crop[3]);
++    td()->glUniform2f(mCoordScale, crop[2] - crop[0], crop[1] - crop[3]);
+ 
+     intptr_t indexShift;
+     switch(layer.transform) {
+@@ -651,10 +817,10 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+     default:
+         indexShift = 0;
+     }
+-    s_gles2.glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
++    td()->glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
+                            (const GLvoid*)indexShift);
+ #ifdef DEBUG_TEXTURE_DRAW
+-    GLenum err = s_gles2.glGetError();
++    GLenum err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("%s: Could not glDrawElements() error=0x%x\n", __FUNCTION__, err);
+     }
+@@ -662,23 +828,23 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
+ 
+     // restore the default value for the next draw layer
+     if (layer.composeMode != HWC2_COMPOSITION_DEVICE) {
+-        s_gles2.glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
++        td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
+     }
+     if (layer.blendMode != HWC2_BLEND_MODE_PREMULTIPLIED) {
+-        s_gles2.glEnable(GL_BLEND);
+-        s_gles2.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        td()->glEnable(GL_BLEND);
++        td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+     }
+ }
+ 
+ // Do Post right after drawing each layer, so keep using this program
+ void TextureDraw::cleanupForDrawLayer() {
+-    s_gles2.glUniform1f(mAlpha, 1.0);
+-    s_gles2.glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
+-    s_gles2.glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
+-    s_gles2.glUniform2f(mTranslationSlot, 0.0, 0.0);
+-    s_gles2.glUniform2f(mScaleSlot, 1.0, 1.0);
+-    s_gles2.glUniform2f(mCoordTranslation, 0.0, 0.0);
+-    s_gles2.glUniform2f(mCoordScale, 1.0, 1.0);
++    td()->glUniform1f(mAlpha, 1.0);
++    td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
++    td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
++    td()->glUniform2f(mTranslationSlot, 0.0, 0.0);
++    td()->glUniform2f(mScaleSlot, 1.0, 1.0);
++    td()->glUniform2f(mCoordTranslation, 0.0, 0.0);
++    td()->glUniform2f(mCoordScale, 1.0, 1.0);
+ }
+ 
+ TextureDraw::TexturedLayer::TexturedLayer()
+@@ -691,10 +857,10 @@ TextureDraw::TexturedLayer::TexturedLayer()
+ 
+ bool TextureDraw::TexturedLayer::create() {
+     // Create a texture handle for use with an overlay mask
+-    s_gles2.glGenTextures(1, &mTexture);
++    td()->glGenTextures(1, &mTexture);
+ 
+ #ifdef DEBUG_TEXTURE_DRAW
+-    GLenum err = s_gles2.glGetError();
++    GLenum err = td()->glGetError();
+     if (err != GL_NO_ERROR) {
+         GFXSTREAM_ERROR("TexturedLayer::%s: Could not create layer texture error=0x%x\n",
+                         __FUNCTION__, err);
+@@ -726,7 +892,7 @@ void TextureDraw::TexturedLayer::update(int width, int height, const uint8_t* rg
+ 
+ void TextureDraw::TexturedLayer::destroy() {
+     if (mTexture) {
+-        s_gles2.glDeleteTextures(1, &mTexture);
++        td()->glDeleteTextures(1, &mTexture);
+     }
+ }
+ 
+@@ -736,36 +902,36 @@ bool TextureDraw::TexturedLayer::preDraw() {
+         // Create a texture from the mask image and make it
+         // available to be blended
+         GLint prevUnpackAlignment;
+-        s_gles2.glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlignment);
+-        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        td()->glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlignment);
++        td()->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+ 
+-        s_gles2.glBindTexture(GL_TEXTURE_2D, mTexture);
++        td()->glBindTexture(GL_TEXTURE_2D, mTexture);
+ 
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        td()->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        td()->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+ 
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        td()->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        td()->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+         if (mShouldReallocateTexture) {
+             mTextureWidth = mWidth;
+             mTextureHeight = mHeight;
+             // mPixelData is actually not used here, we only use
+             // glTexImage2D here to resize the texture
+-            s_gles2.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mTextureWidth, mTextureHeight, 0,
++            td()->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mTextureWidth, mTextureHeight, 0,
+                                  GL_RGBA, GL_UNSIGNED_BYTE, mPixelData.data());
+             mShouldReallocateTexture = false;
+         }
+ 
+         // Put the new texture in the center.
+-        s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, (mTextureWidth - mWidth) / 2,
++        td()->glTexSubImage2D(GL_TEXTURE_2D, 0, (mTextureWidth - mWidth) / 2,
+                                 (mTextureHeight - mHeight) / 2, mWidth, mHeight, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, mPixelData.data());
+ 
+-        s_gles2.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-        s_gles2.glEnable(GL_BLEND);
++        td()->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++        td()->glEnable(GL_BLEND);
+ 
+-        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
++        td()->glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
+ 
+         mTextureDirty = false;
+         mIsValid = true;
+@@ -776,11 +942,11 @@ bool TextureDraw::TexturedLayer::preDraw() {
+ 
+ void TextureDraw::TexturedLayer::draw(GLuint program, GLint scaleSlot, intptr_t indexShift) {
+     GLfloat prevScale[2];
+-    s_gles2.glGetUniformfv(program, scaleSlot, prevScale);
++    td()->glGetUniformfv(program, scaleSlot, prevScale);
+     bool shouldDrawMask = preDraw();
+ 
+     if (shouldDrawMask) {
+-        s_gles2.glEnable(GL_BLEND);
++        td()->glEnable(GL_BLEND);
+ 
+         GLfloat overlayScale[2];
+         // Scale the texture to only show that actual mask.
+@@ -788,15 +954,15 @@ void TextureDraw::TexturedLayer::draw(GLuint program, GLint scaleSlot, intptr_t
+             static_cast<float>(mTextureWidth) / static_cast<float>(mWidth) * prevScale[0];
+         overlayScale[1] =
+             static_cast<float>(mTextureHeight) / static_cast<float>(mHeight) * prevScale[1];
+-        s_gles2.glUniform2f(scaleSlot, overlayScale[0], overlayScale[1]);
++        td()->glUniform2f(scaleSlot, overlayScale[0], overlayScale[1]);
+ 
+         // mTexture should only be accessed on the thread where drawImpl is
+         // called, hence no need for lock.
+-        s_gles2.glBindTexture(GL_TEXTURE_2D, mTexture);
+-        s_gles2.glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
++        td()->glBindTexture(GL_TEXTURE_2D, mTexture);
++        td()->glDrawElements(GL_TRIANGLES, kIndicesPerDraw, GL_UNSIGNED_BYTE,
+                                (const GLvoid*)indexShift);
+ 
+-        s_gles2.glUniform2f(scaleSlot, prevScale[0], prevScale[1]);
++        td()->glUniform2f(scaleSlot, prevScale[0], prevScale[1]);
+     }
+ }
+ 
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index 001f1df..af9d4dc 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -965,4 +965,115 @@ static_assert(sizeof(struct GfxstreamMetrics) == 4, "GfxstreamMetrics must be 4
+ static_assert(offsetof(struct GfxstreamMetrics, render_thread_count) == 0,
+               "GfxstreamMetrics.render_thread_count must be at offset 0");
+ 
++/* ---- P0 M1.2: per-app window registration (VMM side) ----------------------
++ * The VMM owns the HWNDs; the renderer only needs the handle, the client size
++ * and the crop of the composed frame to draw.  No pixels cross this boundary.
++ * crop = {left, top, right, bottom}, normalized to the composed frame, y-down
++ * (same convention as HWC ComposeLayer.crop). */
++VG_EXPORT void stream_renderer_p0_window_add(void* hwnd, int width, int height, float left,
++                                             float top, float right, float bottom) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd || width <= 0 || height <= 0) return;
++    const float crop[4] = {left, top, right, bottom};
++    fb->p0WindowAdd((uintptr_t)hwnd, (uint32_t)width, (uint32_t)height, crop);
++}
++
++VG_EXPORT void stream_renderer_p0_window_update(void* hwnd, float left, float top, float right,
++                                                float bottom) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd) return;
++    const float crop[4] = {left, top, right, bottom};
++    fb->p0WindowUpdate((uintptr_t)hwnd, crop);
++}
++
++VG_EXPORT void stream_renderer_p0_window_remove(void* hwnd) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd) return;
++    fb->p0WindowRemove((uintptr_t)hwnd);
++}
++
++VG_EXPORT void stream_renderer_p0_window_clear(void) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return;
++    fb->p0WindowClear();
++}
++
++/* M4 route B: the VMM (qemu) owns one HWND per physical display and forwards
++ * paint_multi_display_window(displayId, cb) here; the renderer draws that
++ * display's own color buffer whole into the window.  Returns 1 on success. */
++VG_EXPORT int stream_renderer_p0_paint_multi_display(void* hwnd, uint32_t cbHandle) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd || !cbHandle) return 0;
++    return fb->p0PaintMultiDisplay((uintptr_t)hwnd, cbHandle) ? 1 : 0;
++}
++
++VG_EXPORT void stream_renderer_p0_multi_window_remove(void* hwnd) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd) return;
++    fb->p0MultiWindowRemove((uintptr_t)hwnd);
++}
++
++/* Lifecycle v2: after the VMM reparents a display window (per-app frames),
++ * drop its EGL surface so the next paint recreates it under the new parent
++ * (the old surface's DWM redirection is orphaned by the reparent). */
++VG_EXPORT int stream_renderer_p0_reset_multi_surface(void* hwnd) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd) return 0;
++    return fb->p0ResetMultiSurface((uintptr_t)hwnd) ? 1 : 0;
++}
++
++/* TK-S4-D: on-demand capture of the last painted frame to BMP. Deviation
++ * from the TK-S4-D ticket's frozen name `p0_gfxstream_capture_display(
++ * dispGfx, path)`: this codebase's established export pattern is
++ * stream_renderer_p0_* taking the HWND the VMM owns (same as paint
++ * above), and the gfx->hwnd mapping lives in the VMM, not here. The
++ * p0ctl CAPTURE contract (dispGuest-based) is unchanged; TK-S4-C's
++ * QEMU side translates dispGuest->hwnd. Returns 1 on success. */
++VG_EXPORT int stream_renderer_p0_capture_display(void* hwnd, const char* bmpPath) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd || !bmpPath) return 0;
++    return fb->p0CaptureMultiDisplay((uintptr_t)hwnd, bmpPath) ? 1 : 0;
++}
++
++VG_EXPORT int stream_renderer_p0_capture_main(const char* bmpPath) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !bmpPath) return 0;
++    return fb->p0CaptureMain(bmpPath) ? 1 : 0;
++}
++
++/* §42: in-process HBITMAP captures for FREEZE_APP (no BMP file round-trip).
++ * Returns an HBITMAP handle (ownership to caller) or nullptr. */
++VG_EXPORT void* stream_renderer_p0_capture_main_bitmap() {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return nullptr;
++    return fb->p0CaptureMainBitmap();
++}
++
++VG_EXPORT void* stream_renderer_p0_capture_display_bitmap(void* hwnd) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !hwnd) return nullptr;
++    return fb->p0CaptureDisplayBitmap((uintptr_t)hwnd);
++}
++
++/* §48: main-display guest frame (post) counter for QEMU's reveal gate. */
++VG_EXPORT int stream_renderer_p0_main_post_count() {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return 0;
++    return fb->p0MainPostCount();
++}
++
++/* §48: presented-frame signature channel for QEMU's reveal content
++ * gate (slot 0 computes signatures in the post path while wanted). */
++VG_EXPORT void stream_renderer_p0_main_sig_wanted(int wanted) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return;
++    fb->p0MainSigWanted(wanted != 0);
++}
++
++VG_EXPORT int stream_renderer_p0_main_sig(unsigned char* outSig576, float* outMean, int* outCounter) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return 0;
++    return fb->p0MainSigQuery(outSig576, outMean, outCounter) ? 1 : 0;
++}
++
+ }  // extern "C"
+diff --git a/scripts/build-nested-vulkan-loader.sh b/scripts/build-nested-vulkan-loader.sh
+old mode 100755
+new mode 100644
+diff --git a/scripts/gen-entries.py b/scripts/gen-entries.py
+old mode 100755
+new mode 100644
+diff --git a/scripts/generate-apigen-sources.sh b/scripts/generate-apigen-sources.sh
+old mode 100755
+new mode 100644
+diff --git a/scripts/generate-compositor-shader-headers.py b/scripts/generate-compositor-shader-headers.py
+old mode 100755
+new mode 100644
+diff --git a/scripts/generate-compositor-shader-headers.sh b/scripts/generate-compositor-shader-headers.sh
+old mode 100755
+new mode 100644
+diff --git a/scripts/generate-dispatch-headers.sh b/scripts/generate-dispatch-headers.sh
+old mode 100755
+new mode 100644
+diff --git a/scripts/generate-gfxstream-vulkan.sh b/scripts/generate-gfxstream-vulkan.sh
+old mode 100755
+new mode 100644
+diff --git a/scripts/glsl-shader-to-spv.py b/scripts/glsl-shader-to-spv.py
+old mode 100755
+new mode 100644
+diff --git a/tests/cuttlefish/build_and_test_docker_flow.sh b/tests/cuttlefish/build_and_test_docker_flow.sh
+old mode 100755
+new mode 100644
+diff --git a/tests/cuttlefish/run_cuttlefish_xts_tests.sh b/tests/cuttlefish/run_cuttlefish_xts_tests.sh
+old mode 100755
+new mode 100644
+diff --git a/tests/deqp/tooling/deqp_wrapper.sh b/tests/deqp/tooling/deqp_wrapper.sh
+old mode 100755
+new mode 100644
+diff --git a/third_party/qnx/nto/build-gfxstream.sh b/third_party/qnx/nto/build-gfxstream.sh
+old mode 100755
+new mode 100644
+diff --git a/toolchain/bazel/install_bazel.sh b/toolchain/bazel/install_bazel.sh
+old mode 100755
+new mode 100644
+diff --git a/toolchain/bazel/install_toolchain_dependencies.sh b/toolchain/bazel/install_toolchain_dependencies.sh
+old mode 100755
+new mode 100644
+diff --git a/toolchain/meson/install_toolchain_dependencies.sh b/toolchain/meson/install_toolchain_dependencies.sh
+old mode 100755
+new mode 100644

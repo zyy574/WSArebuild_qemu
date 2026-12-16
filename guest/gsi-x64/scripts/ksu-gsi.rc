@@ -1,0 +1,45 @@
+# TK-2 GSI vendor init additions (ksu-gsi.rc):
+# - gsi_console: stock console service only auto-starts when ro.debuggable=1;
+#   GSI user build has debuggable=0, so start an equivalent console ourselves.
+# - mark refresh: KernelSU allowlist load (stock GSI init.rc execs ksud
+#   post-fs-data/services/boot-completed when /data/adb/ksud exists) does not
+#   mark already-running tasks; the serial shell is marked here at
+#   boot_completed (the long-lived console task exists by then). Init `exec`
+#   with seclabel is used because a shell-script service under the ksu domain
+#   cannot exec /system/bin/sh (exit 127, empirical).
+# - external displays blanking is handled guest-side via
+#   `settings put global stay_on_while_plugged_in 15` (see VERIFICATION.md);
+#   no wakeup-keyevent loop (rejected as a band-aid).
+# - UWB: patch-gsi-vendor.sh deletes /etc/permissions/android.hardware.uwb.xml
+#   from the vendor copy. That permission xml made PackageManager report the
+#   android.hardware.uwb feature, so the GSI's com.android.uwb system_server
+#   module initialized UwbService and blocked forever waiting for
+#   IUwb/default (ranchu has no UWB device); servicemanager's lazy-start
+#   retries flooded the console. The vendor UWB HAL apex is removed too.
+# - /vendor/bin/su is a hardlink to toybox_vendor (patch-gsi-vendor.sh):
+#   the GSI image ships no su binary; marked-shell execve of "su" is
+#   redirected by the KernelSU hook to /data/adb/ksud.
+service gsi_logcat /system/bin/logcat -f /dev/hvc1
+    class main
+    user root
+    group root logd
+    seclabel u:r:logcat:s0
+    disabled
+
+service gsi_console /system/bin/sh
+    class core
+    console
+    disabled
+    user shell
+    group shell log readproc
+    seclabel u:r:shell:s0
+    setenv HOSTNAME console
+    setenv PATH /data/local/tmp:/system/bin:/system/xbin:/vendor/bin:/vendor/xbin
+    shutdown critical
+
+on property:sys.boot_completed=1
+    exec u:r:ksu:s0 root -- /data/adb/ksud debug mark refresh
+on boot
+    start gsi_console
+    start gsi_logcat
+    exec u:r:ksu:s0 root -- /system/bin/logcat -f /data/local/tmp/gsi-boot-logcat.txt *:I

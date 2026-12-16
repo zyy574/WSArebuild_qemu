@@ -1,0 +1,124 @@
+# Copyright (C) 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_cc//cc:defs.bzl", "cc_library", "objc_library")
+load("//:build_variables.bzl", "GFXSTREAM_HOST_COPTS", "GFXSTREAM_HOST_DEFINES", "GFXSTREAM_HOST_LINKOPTS")
+
+package(
+    default_applicable_licenses = ["//:gfxstream_license"],
+    default_visibility = ["//:gfxstream"],
+)
+
+objc_library(
+    name = "gfxstream_oswindow_test_support_darwin",
+    testonly = True,
+    srcs = [
+        "osx/OSXWindow.mm",
+    ],
+    hdrs = glob(["include/**/*.h"]) + [
+        "osx/OSXWindow.h",
+    ],
+    copts = GFXSTREAM_HOST_COPTS + [
+        "-Wno-deprecated-declarations",
+        "-fno-objc-arc",
+        "-std=c++20",
+    ],
+    defines = GFXSTREAM_HOST_DEFINES,
+    includes = [
+        ".",
+        "include",
+    ],
+    sdk_frameworks = [
+        "AppKit",
+        "Carbon",
+        "Cocoa",
+        "CoreGraphics",
+        "QuartzCore",
+    ],
+    target_compatible_with = [
+        "@platforms//os:macos",
+    ],
+    deps = [
+        "//common/logging:gfxstream_common_logging",
+        "//third_party/opengl:gfxstream_egl_headers",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
+    name = "gfxstream_oswindow_test_support_windows",
+    testonly = True,
+    srcs = [
+        "windows/WindowsTimer.cpp",
+        "windows/WindowsTimer.h",
+        "windows/Windows_system_utils.cpp",
+        "windows/win32/Win32Window.cpp",
+        "windows/win32/Win32Window.h",
+    ],
+    hdrs = glob(["include/**/*.h"]),
+    copts = GFXSTREAM_HOST_COPTS,
+    defines = GFXSTREAM_HOST_DEFINES,
+    includes = [
+        ".",
+        "include",
+    ],
+    linkopts = GFXSTREAM_HOST_LINKOPTS + [
+        "-DEFAULTLIB:gdi32.lib",
+        "-DEFAULTLIB:user32.lib",
+    ],
+    target_compatible_with = [
+        "@platforms//os:windows",
+    ],
+    deps = [
+        "//common/logging:gfxstream_common_logging",
+        "//third_party/opengl:gfxstream_egl_headers",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
+    name = "gfxstream_oswindow_test_support",
+    testonly = True,
+    srcs = [
+        "OSWindow.cpp",
+    ] + select({
+        "@platforms//os:macos": [
+        ],
+        "@platforms//os:windows": [
+        ],
+        "@platforms//os:linux": [
+            "stub/StubWindow.cpp",
+        ],
+        "//conditions:default": [
+            "stub/StubWindow.cpp",
+        ],
+    }),
+    hdrs = glob(["include/**/*.h"]),
+    copts = GFXSTREAM_HOST_COPTS,
+    linkopts = GFXSTREAM_HOST_LINKOPTS,
+    local_defines = GFXSTREAM_HOST_DEFINES,
+    strip_include_prefix = "include",
+    deps = [
+        "//common/logging:gfxstream_common_logging",
+        "//third_party/opengl:gfxstream_egl_headers",
+    ] + select({
+        "@platforms//os:macos": [
+            ":gfxstream_oswindow_test_support_darwin",
+        ],
+        "@platforms//os:windows": [
+            ":gfxstream_oswindow_test_support_windows",
+        ],
+        "//conditions:default": [],
+    }),
+)
