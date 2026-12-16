@@ -79,8 +79,6 @@ open-source/
 | JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | 原开发机 `output/p0/rro-tools/` | 编译 `hostime.apk` 与 `p0am.dex` |
 | Android Emulator 36.1/37.4.2 官方包 | 原开发机 `output/p0/emu/emulator/` | 提供运行时 DLL 与生成 import libs（`work/SPIKE-A/import-libs`） |
 
-**路径说明**：脚本中保留了原开发机的绝对路径（`F:\WorkBuddy\WSArebuild\...`、`D:\aemu36`、`D:\abseil36` 等）。复现时可以把本源码包按原目录结构放回这些路径，或者批量修改脚本中的 `$Root/$Src/$LlvmBase/$GS/$GSB/$T3/$ImpLibs/$T2Sysroot` 等变量。脚本里出现的用户名（如 `zyy08`）在公开发布前建议一并清理。
-
 ### 构建顺序
 
 1. **第三方依赖 sysroot（原 `work/T2`）**
