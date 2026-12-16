@@ -420,8 +420,41 @@ bool IsQemuRunning() {
     return found;
 }
 
+// 进程映像路径，失败返回空
+std::wstring ProcessImagePath(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return L"";
+    wchar_t buf[32768];
+    DWORD sz = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+    std::wstring out;
+    if (QueryFullProcessImageNameW(h, 0, buf, &sz)) out.assign(buf, sz);
+    CloseHandle(h);
+    return out;
+}
+
 std::vector<DWORD> FindQemuPids() {
     std::vector<DWORD> out;
+    // Release layout: <pkgRoot>\p0mgr\bin\x64\p0mgr.exe and
+    // <pkgRoot>\bin\qemu-system-x86_64.exe. Compute <pkgRoot>\bin\qemu-system.
+    std::wstring modRoot;
+    {
+        wchar_t mbuf[32768];
+        DWORD mn = GetModuleFileNameW(nullptr, mbuf, (DWORD)(sizeof(mbuf) / sizeof(mbuf[0])));
+        if (mn > 0) {
+            modRoot.assign(mbuf, mn);
+            for (int i = 0; i < 4; ++i) {  // strip exe name + bin + p0mgr + x64 (3 dirs)
+                if (i == 0) {
+                    size_t p = modRoot.find_last_of(L"\\/");
+                    if (p != std::wstring::npos) modRoot.resize(p);
+                } else if (i <= 3) {
+                    size_t p = modRoot.find_last_of(L"\\/");
+                    if (p != std::wstring::npos) modRoot.resize(p);
+                }
+            }
+            for (auto& c : modRoot) c = (wchar_t)towlower(c);
+            modRoot += L"\\bin\\qemu-system";
+        }
+    }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return out;
     PROCESSENTRY32W pe{};
@@ -431,7 +464,16 @@ std::vector<DWORD> FindQemuPids() {
             std::wstring n = pe.szExeFile;
             for (auto& c : n) c = (wchar_t)towlower(c);
             if (n.find(L"qemu-system") == std::wstring::npos) continue;
-            // 只认本机实例（命令行里带 api36 的镜像/脚本路径），不误认官方 emulator 等其它 QEMU
+            // 只认本机实例，不误认官方 emulator 等其它 QEMU：
+            // 1) 发布包布局：可执行文件位于本包根目录 bin\qemu-system*.exe；
+            // 2) 开发布局：命令行含 api36 / run-p0 / 旧分支路径。
+            std::wstring img = ProcessImagePath(pe.th32ProcessID);
+            for (auto& c : img) c = (wchar_t)towlower(c);
+            if ((!modRoot.empty() && img.rfind(modRoot, 0) == 0) ||
+                img.find(L"\\share\\qemu\\") != std::wstring::npos) {
+                out.push_back(pe.th32ProcessID);
+                continue;
+            }
             std::wstring cl = ProcessCommandLine(pe.th32ProcessID);
             for (auto& c : cl) c = (wchar_t)towlower(c);
             if (cl.find(L"api36") != std::wstring::npos || cl.find(L"run-p0") != std::wstring::npos ||

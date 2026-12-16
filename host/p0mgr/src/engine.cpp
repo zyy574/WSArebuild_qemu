@@ -605,10 +605,14 @@ bool Engine::SpawnLauncher() {
         SetEnvironmentVariableW(L"P0_LOADING_TITLE", nullptr);
         SetEnvironmentVariableW(L"P0_LOADING_ICON", nullptr);
     }
+    /* Tell the launcher/run scripts that p0mgr owns serial 7002: they must not
+     * start wifi-prep.ps1 (p0mgr performs WiFi prep over its own serial link). */
+    SetEnvironmentVariableW(L"P0_MANAGED_BY_P0MGR", L"1");
     BOOL ok = CreateProcessW(nullptr, mut.data(), nullptr, nullptr, outH ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
                              nullptr, &si, &pi);
     if (outH) CloseHandle(outH);
     if (errH) CloseHandle(errH);
+    SetEnvironmentVariableW(L"P0_MANAGED_BY_P0MGR", nullptr);
     if (!coldLoadingPkg_.empty()) {
         /* 只给本次 QEMU 继承，随后清掉避免影响其它子进程。 */
         SetEnvironmentVariableW(L"P0_LOADING_PKG", nullptr);
@@ -1160,6 +1164,29 @@ bool Engine::AttachAll() {
      * baud-agnostic. Best-effort: probe already validated semantics. */
     serial_.Run("stty -F /dev/ttyS0 115200", 10000, false, 0);
     Logf("ATTACH serial baud -> 115200");
+    /* WiFi prep (ported from api36/wifi-prep.ps1): p0mgr is the sole client
+     * of serial 7002, so the standalone script is skipped when p0mgr manages
+     * the instance. Stop the vendor dhcpclient (which takes a no-gateway
+     * lease), let framework Wifi connect AndroidWifi, then add the fallback
+     * default route. Best-effort; do not fail attach if WiFi is unavailable. */
+    {
+        const std::string su = SuPrefix();
+        const std::string wifiCmd = su +
+            " sh -c \"exec 0</dev/null 2>&1; echo 1 > /proc/sys/kernel/printk; "
+            "setprop ctl.stop dhcpclient_wifi; "
+            "cmd wifi connect-network AndroidWifi open 2>&1 | head -2\"";
+        for (int i = 0; i < 2; ++i) {
+            std::string r = serial_.Run(wifiCmd, 20000, false, 0);
+            Logf("ATTACH wifi round%d out=[%s]", i, r.c_str());
+            Sleep(500);
+        }
+        const std::string routeCmd = su +
+            " sh -c \"exec 0</dev/null 2>&1; ip route add default via 10.0.2.2 dev wlan0 2>/dev/null; "
+            "ip route | head -3\"";
+        std::string rr = serial_.Run(routeCmd, 15000, false, 0);
+        Logf("ATTACH wifi route out=[%s]", rr.c_str());
+        Sleep(800);
+    }
     /* §44 Scheme A: deploy/reuse the resident guest helper (app_process
      * in the zygote namespace) so am-start / top queries leave the serial
      * console. Best-effort: any failure keeps the serial paths below. */

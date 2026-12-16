@@ -55,21 +55,39 @@ $serialPart = "-chardev file,id=forhvc0,path=log/guest-hvc0.txt " +
               "-device virtconsole,chardev=forhvc0 -device virtconsole,chardev=forhvc1 " +
               "-chardev null,id=modem -device virtserialport,chardev=modem,name=modem,bus=vser0.0 "
 
+function Test-P0PortOpen([int]$port) {
+  try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1',$port); $c.Close(); return $true } catch { return $false }
+}
+
+$btUp = $false
 if ($Bluetooth) {
-  $up = $false
-  try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1',7001); $up = $true; $c.Close() } catch { $up = $false }
-  if (-not $up) {
+  $btUp = Test-P0PortOpen 7001
+  if (-not $btUp) {
     $py = Get-Command python.exe -ErrorAction SilentlyContinue
     if (-not $py) { $py = Get-Command python -ErrorAction SilentlyContinue }
     if ($py) {
-      Start-Process $py.Source -ArgumentList 'fhci.py' -WorkingDirectory $scriptDir -WindowStyle Hidden -RedirectStandardOutput "$log\fhci.txt" -RedirectStandardError "$log\fhci-err.txt"
-      Start-Sleep -Seconds 2
-    } else {
-      Write-Warning 'python not found; fhci.py not started (Bluetooth HCI back-end absent)'
+      try {
+        Start-Process -FilePath $py.Source -ArgumentList 'fhci.py' -WorkingDirectory $scriptDir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $log 'fhci.txt') -RedirectStandardError (Join-Path $log 'fhci-err.txt') -ErrorAction Stop
+        for ($i = 0; $i -lt 10 -and -not $btUp; $i++) { Start-Sleep -Milliseconds 300; $btUp = Test-P0PortOpen 7001 }
+      } catch { $btUp = $false }
+    }
+    if (-not $btUp) {
+      $fhciPs1 = Join-Path $scriptDir 'fhci.ps1'
+      if (Test-Path -LiteralPath $fhciPs1) {
+        $psHost = (Get-Process -Id $PID).Path
+        $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $fhciPs1 + '"'
+        try {
+          Start-Process -FilePath $psHost -ArgumentList $argLine -WorkingDirectory $scriptDir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $log 'fhci.txt') -RedirectStandardError (Join-Path $log 'fhci-err.txt') -ErrorAction Stop
+          for ($i = 0; $i -lt 15 -and -not $btUp; $i++) { Start-Sleep -Milliseconds 300; $btUp = Test-P0PortOpen 7001 }
+        } catch { $btUp = $false }
+      }
+      if (-not $btUp) {
+        Write-Warning 'fake HCI backend not started; omitting Bluetooth chardev so QEMU can still start'
+      }
     }
   }
 }
-$btPart = if ($Bluetooth) { "-chardev socket,id=bluetooth,host=127.0.0.1,port=7001 -device virtserialport,chardev=bluetooth,name=bluetooth " } else { "" }
+$btPart = if ($Bluetooth -and $btUp) { "-chardev socket,id=bluetooth,host=127.0.0.1,port=7001 -device virtserialport,chardev=bluetooth,name=bluetooth " } else { "" }
 $inputDev = if ($env:P0_INPUT_DEV) { $env:P0_INPUT_DEV } elseif ($InputTablet) { "virtio-tablet-pci" } else { "virtio-multitouch-pci,serial=local:0" }
 $inputPart = if ($inputDev) { "-device $inputDev,bus=pcie.0,addr=0xa " } else { "" }
 $extraInputPart = ""
@@ -123,14 +141,18 @@ foreach ($f in @($console, $errf)) { if (Test-Path -LiteralPath $f) { Remove-Ite
 $p = Start-Process -FilePath $bin -ArgumentList $a -WorkingDirectory $root -RedirectStandardOutput $console -RedirectStandardError $errf -PassThru -WindowStyle Hidden
 "pid=$($p.Id) started"
 $psExe = (Get-Process -Id $PID).Path
-if ($AutoNet) { Start-Process $psExe -ArgumentList '-NoProfile','-File',(Join-Path $scriptDir 'net-boot.ps1') -WindowStyle Hidden -RedirectStandardOutput "$log\net-boot.txt" -RedirectStandardError "$log\net-boot-err.txt" }
-if ($env:P0_AUTO_WIFI -ne '0') {
-  Start-Process $psExe -ArgumentList '-NoProfile','-File',(Join-Path $scriptDir 'wifi-prep.ps1') -WindowStyle Hidden -RedirectStandardOutput "$log\wifi-prep.txt" -RedirectStandardError "$log\wifi-prep-err.txt"
+if ($AutoNet) { Start-Process $psExe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $scriptDir 'net-boot.ps1') + '"') -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput "$log\net-boot.txt" -RedirectStandardError "$log\net-boot-err.txt" }
+if ($env:P0_MANAGED_BY_P0MGR -ne '1' -and $env:P0_AUTO_WIFI -ne '0') {
+  Start-Process $psExe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $scriptDir 'wifi-prep.ps1') + '"') -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput "$log\wifi-prep.txt" -RedirectStandardError "$log\wifi-prep-err.txt"
 }
 $t = 0
 while (($WaitSec -le 0 -or $t -lt $WaitSec) -and -not $p.HasExited) { Start-Sleep -Seconds 2; $t += 2 }
 if ($p.HasExited) {
   "EXITED after ${t}s code=$($p.ExitCode) (hex=0x{0:X8})" -f ([int64]$p.ExitCode -band 0xFFFFFFFF)
+  if (Test-Path -LiteralPath $errf) {
+    $errTail = Get-Content -LiteralPath $errf -ErrorAction SilentlyContinue | Select-Object -Last 20
+    if ($errTail) { Write-Output '--- qemu stderr ---'; $errTail | ForEach-Object { Write-Output $_ } }
+  }
 } else {
   "alive at ${t}s (WaitSec timeout reached; stopping)"
 }
