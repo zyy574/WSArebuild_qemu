@@ -120,9 +120,7 @@ open-source/
 
 ---
 
-## 五、开源许可证约束（重点）
 
-本项目的许可证选择**不是完全自由的**，因为宿主核心是 QEMU（GPLv2）的衍生作品，同时包含 Apache-2.0、MIT、BSD、LGPL、GPLv3 等多种第三方代码。以下为按目录/组件的许可证梳理（**非法律意见，正式发布前建议请法务/律师复核**）。
 
 ### 5.1 组件许可证一览
 
@@ -140,41 +138,3 @@ open-source/
 | pixman / libffi / libxml2 / libpng / lz4 / pcre2 / zlib | MIT / BSD / 类 BSD / zlib 等宽松许可 | 保留各自版权与许可声明 |
 | Android Emulator 官方 DLL（若随包分发） | Apache-2.0 + 第三方 NOTICE | 随包附 `LICENSES/Android-Emulator-LICENSE.txt`、`Android-Emulator-NOTICE.txt` / `.csv` |
 | MSVC 运行库、JDK、LLVM、Android SDK 等工具 | Microsoft / GPLv2+CE / Apache-2.0-with-LLVM-exception 等 | 属于外部工具或运行库，按各自许可使用/分发，不属于本项目源码 |
-
-### 5.2 对“开源协议选择”的直接结论
-
-1. **整个项目不能选用 MIT / Apache-2.0 / 专有 / “仅学习使用”等协议来覆盖 QEMU 相关部分。**
-   QEMU 作为整体以 GPLv2 发布；你分发的 `qemu-system-*.exe` 及其修改（`hw/misc/p0_*`、`virtio-wifi`、`goldfish_*`、MSVC 移植改动等）属于 QEMU 衍生作品。根据 GPLv2，分发二进制时必须：
-   - 以 GPLv2 兼容许可提供完整对应源码（含你的修改和构建脚本）；
-   - 允许接收者再分发与修改；
-   - 不得在许可证上附加“禁止商用”“仅限学习”等额外限制。
-
-2. **建议采用分层许可（最现实）：**
-   - `host/qemu/` 及你对 QEMU 的修改：**GPL-2.0**（建议与 QEMU 一致；至少是 GPL-2.0 兼容）；
-   - `host/gfxstream/` 的修改：**Apache-2.0**（不能改成 GPLv2，因为 Apache-2.0 不是你的版权，且 Apache-2.0 本身要求衍生作品保持 Apache-2.0）；
-   - `host/p0mgr/`、`host/amhelper/`、`host/hostime/`：属于独立程序，可自行选择 **MIT / Apache-2.0**（宽松）或 **GPL-2.0**（与主程序保持一致）；若选宽松许可，保留 Dear ImGui 的 MIT 声明即可；
-   - `guest/kernel-x64/src/KernelSU-3.3.2/`：保持上游许可（`kernel/`、`uapi/` 为 GPL-2.0-only，其余 GPL-3.0-or-later）；
-   - `third_party/` 与 `LICENSES/` 中的第三方代码：保持各自原许可证，不再单独“统一”。
-   - 如果你希望整个仓库只挂一个总许可证，**GPL-2.0 是最稳妥的选择**（同时保留各第三方目录内的原许可证与 NOTICE）。
-
-3. **几个必须在发布前处理的兼容性风险：**
-   - **Apache-2.0 与 GPL-2.0 不兼容**（FSF 的立场：Apache-2.0 只与 GPLv3 兼容）。当前 `build_msvc.ps1` 把多个 gfxstream 静态库链接进了 `qemu-system-*.exe`（同时运行时又加载 `libgfxstream_backend.dll`）。严格解释下，这属于把 Apache-2.0 代码静态并入 GPLv2 二进制，存在许可证冲突风险。建议发布前改为只通过独立的 `libgfxstream_backend.dll`（动态加载/独立模块边界）使用 gfxstream、去掉静态链接；或者请律师评估后再发布。不要简单地把 gfxstream 源码改标为 GPLv2。
-   - **glib（LGPL-2.1-or-later）静态链接**：目前 T2 sysroot 是 `/MT` 静态库并链接进 QEMU exe。LGPL 要求接收者能够替换/重链接修改后的库；发布时需提供可重链接手段（目标文件/静态库+源码，或改为动态 DLL），并保留 LGPL 文本与声明。
-   - **内核与 KernelSU**：分发自编内核二进制时，必须提供 kernel/common 对应 commit 的完整源码（或有效的源码获取方式）、`.config`、集成补丁与构建脚本；KernelSU 的 `kernel/`、`uapi/` 是 GPL-2.0-only（与内核一致），`userspace/` 等是 GPL-3.0-or-later，两者按各自目录保留许可即可（不要删掉上游 LICENSE）。
-   - **Apache-2.0 修改标注**：Apache-2.0 第 4(b) 条要求对修改过的文件加显著修改说明。发布前请检查 gfxstream（以及其他 Apache-2.0 文件）改动过的文件头，补充如 `Modified by WSArebuild, 2026` 的说明。
-   - **运行时依赖的官方 Android Emulator DLL**：若随安装包分发，请附带其 `LICENSE` 与 `NOTICE.txt`（`LICENSES/` 已收集）；不要分发 `google_apis` 系统镜像或任何 Google 专有组件。
-   - **商标**：`Android` 是 Google 商标，`QEMU` 是 Fabrice Bellard 的商标，`Windows`/`WSA` 是 Microsoft 商标。产品命名请避免暗示官方背书，说明中注明 “for Android” 及非官方声明。
-
-4. **本包本身**：目前只收集了源码和许可证原文，**尚未替你的自有代码选定/写入最终 LICENSE 文件**；请按上面的建议在发布前添加根 `LICENSE`、在自有源文件加 SPDX 头，并在仓库说明中保留第三方许可证与 NOTICE。
-
-### 5.3 发布前检查清单
-
-- [ ] 为自有代码确定许可证并添加 `LICENSE` / SPDX 头（QEMU 相关必须 GPLv2 兼容）；
-- [ ] 为修改过的 Apache-2.0 文件（gfxstream 等）添加修改说明；
-- [ ] 处理 gfxstream 静态链接与 GPLv2 的兼容性问题（改为独立 DLL / 去静态链接 / 法律意见）；
-- [ ] 处理 glib 等 LGPL 静态链接的可重链接要求；
-- [ ] 确认发布二进制与源码版本完全对应，并随二进制提供对应源码获取方式；
-- [ ] 内核发布方案：附 kernel/common 源码或明确 commit + 补丁 + `.config` + 构建脚本；
-- [ ] 清理脚本里的本机绝对路径、用户名（如 `zyy08`、`F:\WorkBuddy`）及内部记录；
-- [ ] 汇总第三方 NOTICE（尤其若分发官方 Android Emulator DLL）；
-- [ ] 商标与非官方声明检查。
