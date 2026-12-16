@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import os, time, socket, subprocess
-ROOT=r'F:\WorkBuddy\WSArebuild\output\p0'; EXE=ROOT+r'\p0mgr\bin\x64\p0mgr.exe'
+_WSAR_ROOT = os.environ.get("WSAREBUILD_ROOT") or os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+ROOT = os.path.join(_WSAR_ROOT, "output", "p0"); EXE=os.path.join(ROOT, "p0mgr", "bin", "x64", "p0mgr.exe")
 MGR=ROOT+r'\p0mgr\bin\x64\logs\p0mgr.log'; CMDLINE=ROOT+r'\api36\log\p0-s1-cmdline.txt'
 def log(m): print('[%s] %s'%(time.strftime('%H:%M:%S'),m),flush=True)
 def tail(n=600):

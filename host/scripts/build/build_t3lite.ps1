@@ -15,17 +15,19 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Root     = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T3-lite'
-$Src      = Join-Path $Root 'aemu36-src'
-$BuildDir = Join-Path $Root 'build'
-$LogDir   = Join-Path $Root 'logs'
-$Upstream = 'D:\aemu36'
+$OpenSourceRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+$WorkParent = if ($env:WSAREBUILD_WORK) { $env:WSAREBUILD_WORK } else { Join-Path (Get-Location) 'work' }
+$Root      = if ($env:T3_ROOT) { $env:T3_ROOT } else { Join-Path $WorkParent 'T3-lite' }
+$Src       = Join-Path $Root 'aemu36-src'
+$BuildDir  = Join-Path $Root 'build'
+$LogDir    = Join-Path $Root 'logs'
+$Upstream  = if ($env:AEMU_SOURCE_DIR) { $env:AEMU_SOURCE_DIR } else { Join-Path $OpenSourceRoot 'third_party\aemu' }
 
-$LlvmBase = 'F:\WorkBuddy\WSArebuild\llvm-msvc'
-$VSBase   = 'C:\Program Files\Microsoft Visual Studio\18\Community'
+$LlvmBase = if ($env:LLVM_HOME) { $env:LLVM_HOME } else { 'C:\Program Files\LLVM' }
+$VSBase   = if ($env:VS_BASE) { $env:VS_BASE } else { 'C:\Program Files\Microsoft Visual Studio\18\Community' }
 $Vcvars   = Join-Path $VSBase 'VC\Auxiliary\Build\vcvars64.bat'
-$CMakeExe = Join-Path $VSBase 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-$NinjaDir = Join-Path $VSBase 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+$CMakeExe = if ($env:CMAKE_EXE) { $env:CMAKE_EXE } else { Join-Path $VSBase 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' }
+$NinjaDir = if ($env:NINJA_DIR) { $env:NINJA_DIR } else { Join-Path $VSBase 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja' }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
@@ -37,13 +39,13 @@ function Invoke-NativeLogged {
 }
 
 if ($Arch -eq 'x64') {
-    $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin'
+    $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
 } elseif ($Arch -eq 'arm64') {
-    $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-aarch64-pc-windows-msvc\bin'
+    $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
     if (-not (Test-Path -LiteralPath $LlvmBin)) {
         # aarch64 LLVM binaries would not run on this x64 host; x64 clang-cl
         # cross-compiles with --target=aarch64-pc-windows-msvc (proven pattern).
-        $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin'
+        $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
         Write-Host 'T3-lite: arm64 LLVM not installed; using x64 clang-cl --target=aarch64 cross' -ForegroundColor Yellow
     }
     $Vcvars   = Join-Path $VSBase 'VC\Auxiliary\Build\vcvarsamd64_arm64.bat'

@@ -14,8 +14,8 @@
 #   .allowlist         0644 root:root     adb_data_file
 # Prereqs: WSL with mke2fs, fuse2fs, debugfs, e2fsck.
 set -eu
-REPO=/mnt/f/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu
-KSU=/mnt/f/WorkBuddy/WSArebuild/output/p0/branches/ksu-common
+REPO=${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/branches/gsi-ksu
+KSU=${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/branches/ksu-common
 UD=$REPO/run/s1/ud-gsi.raw
 SZ=6442450944
 MNT=$(mktemp -d)

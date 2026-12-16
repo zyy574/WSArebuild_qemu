@@ -235,7 +235,7 @@ system_ss.add(files('p0_qemud_service.cpp'))
 # P0 阶段1: goldfish_sync 设备（HWC3 present fence 依赖；迁移 API 已裁）
 system_ss.add(files('goldfish_sync.c'))
 # goldfish_sync.cpp 暂不编（aemu GoldfishSyncCommandQueue 宿主服务未接入，设备内用本地空实现）
-# Restorable backup: H:\WSA-Rebuild-Backups\goldfish_sync\
+# Upstream goldfish_sync reference implementation
 
 # P0 官方对齐: goldfish_battery
 system_ss.add(files('goldfish_battery.c'))

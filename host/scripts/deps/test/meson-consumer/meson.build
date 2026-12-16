@@ -1,0 +1,6 @@
+project('t2_meson_consumer', 'c')
+glib = dependency('glib-2.0')
+gobj = dependency('gobject-2.0')
+pix  = dependency('pixman-1')
+z    = dependency('zlib')
+executable('mconsumer', 'main.c', dependencies: [glib, gobj, pix, z])

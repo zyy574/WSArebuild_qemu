@@ -43,6 +43,15 @@
 #include "texture_draw.h"
 
 namespace gfxstream {
+
+static const char* p0LogDir() {
+    const char* d = getenv("WSAREBUILD_LOG_DIR");
+    return (d && *d) ? d : "log";
+}
+
+static std::string p0LogPath(const char* name) {
+    return std::string(p0LogDir()) + "/" + name;
+}
 namespace host {
 namespace gl {
 namespace {
@@ -361,21 +370,21 @@ constexpr uint64_t kP0DumpFrame = 600;
  * written to m1-full-%03d.bmp, up to kP0SeriesFrames, then the request is
  * removed.  A single-frame trigger can never land on a transient animation
  * frame (shade drag, Recents), which is exactly where the app used to flash. */
-const char* kP0DumpRequestPath = "F:/WorkBuddy/WSArebuild/output/p0/log/m1-dump.req";
+static std::string p0DumpRequestPath() { return p0LogPath("m1-dump.req"); }
 constexpr int kP0SeriesFrames = 90;
 
 int p0DumpSeries() {
     static bool active = false;
     static int idx = 0;
     if (!active) {
-        FILE* f = fopen(kP0DumpRequestPath, "rb");
+        FILE* f = fopen(p0DumpRequestPath().c_str(), "rb");
         if (!f) return -1;
         fclose(f);
         active = true;
         idx = 0;
     }
     if (idx >= kP0SeriesFrames) {
-        ::remove(kP0DumpRequestPath);
+        ::remove(p0DumpRequestPath().c_str());
         active = false;
         return -1;
     }
@@ -567,7 +576,7 @@ bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t hei
     p0tDraw = std::chrono::steady_clock::now();
 
     if (p0M1LogEnabled() && t->presented == 30 && getenv("P0_MULTI_DUMP")) {
-        p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/multi-disp.bmp",
+        p0DumpWindowBmp(p0LogPath("multi-disp.bmp").c_str(),
                         (int)t->width, (int)t->height);
     }
     s_egl.eglSwapBuffers(sg->mDisplay, sg->mSurface);
@@ -964,10 +973,10 @@ void DisplayGl::p0PresentWindows(const Post& post) {
         if (p0Series >= 0) {
             char path[512];
             snprintf(path, sizeof(path),
-                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-full-%03d.bmp", p0Series);
+                     "%s/m1-full-%03d.bmp", p0LogDir(), p0Series);
             p0DumpWindowBmp(path, frameW, frameH);
         } else {
-            p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/m1-full.bmp", frameW, frameH);
+            p0DumpWindowBmp(p0LogPath("m1-full.bmp").c_str(), frameW, frameH);
         }
         s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
     }
@@ -1074,7 +1083,7 @@ void DisplayGl::p0PresentWindows(const Post& post) {
         if (p0M1PngEnabled() && t.presented == kP0DumpFrame) {
             char path[512];
             snprintf(path, sizeof(path),
-                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-win-%llx.bmp",
+                     "%s/m1-win-%llx.bmp", p0LogDir(),
                      (unsigned long long)t.hwnd);
             p0WantFullDump.store(true);
             p0DumpWindowBmp(path, (int)t.width, (int)t.height);

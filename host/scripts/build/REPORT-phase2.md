@@ -1,7 +1,7 @@
 # T1 Phase 2 报告：解耦 T2，打穿源码级障碍
 
 日期：2026-12-03　依据：`PLAN-phase2.md` + Phase 1 `REPORT.md`
-范围：只动 `work\T1\`；未改 mingw 树、共享组件源、`J:\TEMP\opencode\*`。
+范围：只动 `work\T1\`；未改 mingw 树、共享组件源、`<temp-dir>`。
 
 ---
 
@@ -16,8 +16,8 @@
 
 ## 1. T2.1 文档事实修正
 
-`MSVC-PATH-TICKETS/README.md:63` 原写“clang-cl ❌ 未装”。实测已装：
-`F:\WorkBuddy\WSArebuild\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（+ `lld-link.exe`）。
+`build notes` 原写“clang-cl ❌ 未装”。实测已装：
+`<workspace>\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（+ `lld-link.exe`）。
 README 属工单群共享分发文档，按“不越界”原则未擅改，在此记录建议修正；本工单全部按实测路径执行。
 
 ---
@@ -27,7 +27,7 @@ README 属工单群共享分发文档，按“不越界”原则未擅改，在�
 新增 `probe_compile.ps1`（可复跑）：
 
 - 导入 `vcvars64.bat` → `clang-cl -fsyntax-only`（只编不链，绕开 T2 的 `.lib`）。
-- include 路径 = `msvc-shim` + A03 头（`build-x64\include\glib-2.0`、`lib\glib-2.0\include`、`include`、`include\pixman-1`）+ `D:\abseil36` + `D:\aemu36\windows\includes` + `D:\gs36\include` + QEMU `include`/`build`/`hw`/`scripts`。
+- include 路径 = `msvc-shim` + A03 头（`build-x64\include\glib-2.0`、`lib\glib-2.0\include`、`include`、`include\pixman-1`）+ `<abseil-src>` + `<aemu-src>\windows\includes` + `<gfxstream-src>\include` + QEMU `include`/`build`/`hw`/`scripts`。
 - 生成的文本头（`config-host.h`、`config-poison.h`、`qapi/*`、`trace/*`）从 WSL mingw **build 树**复制（仅文本、ABI 中立，用于语法探测；不链接任何 mingw 产物）。
 - `-Broad` 跑 19 个候选；`-RefreshConfigHeaders` 刷新生成头；`-Files` 指定子集。
 - 输出 `logs/probe-*.log` + `logs/probe-summary.csv`。
@@ -123,7 +123,7 @@ T1 需要 T2 交付（MSVC ABI，静态库 + 头 + pkg-config）：
 ## 7. 复跑
 
 ```powershell
-cd F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1
+cd work\T1
 powershell -ExecutionPolicy Bypass -File probe_compile.ps1 -Broad -RefreshConfigHeaders
 powershell -ExecutionPolicy Bypass -File probe_compile.ps1 -Files util/osdep.c hw/misc/goldfish_pipe.c
 cmd /c cmake-spike\build_spike.cmd

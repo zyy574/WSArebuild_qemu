@@ -12,7 +12,7 @@
 # Prereqs: WSL, kernel tree at ~/tk0build/kernel-common with `make modules`
 # already built, kmod + fuse2fs installed, sudo passwordless (cpio mknod).
 set -eu
-REPO=/mnt/f/WorkBuddy/WSArebuild/output/p0/branches/ksu-common
+REPO=${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/branches/ksu-common
 KT=$HOME/tk0build/kernel-common
 REL=6.6.66-android15-8-gb66429556fb8-ab13070261
 VPART_SIZE=101711872
@@ -146,7 +146,7 @@ with open(outp, 'wb') as fh:
 # drive (03.0), is_boot_device(super)=false, the generic by-name symlink is
 # never created and first-stage init dies at realpath(/dev/block/by-name/super).
 import struct
-s3 = open('/mnt/f/WorkBuddy/WSArebuild/output/p0/api36/initrd-36s3', 'rb').read()
+s3 = open(os.environ['WSAREBUILD_ROOT'] + '/output/p0/api36/initrd-36s3', 'rb').read()
 assert s3.endswith(b'#BOOTCONFIG\n')
 tsz, tcsum = struct.unpack_from('<II', s3, len(s3) - 20)
 trailer = s3[len(s3) - 20 - tsz:]
@@ -160,7 +160,7 @@ mv "$REPO/image/initrd.img.new" "$REPO/image/initrd.img"
 echo "[images] initrd.img rebuilt: $(stat -c%s "$REPO/image/initrd.img") bytes"
 
 echo "[images] staging vendor (branch copy, our modules in /lib/modules)"
-cp /mnt/f/WorkBuddy/WSArebuild/output/p0/api36/vendor-patched120.img "$STAGE/vendor.img"
+cp "${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/api36/vendor-patched120.img" "$STAGE/vendor.img"
 dd if="$STAGE/vendor.img" of="$STAGE/vp.img" bs=1M skip=1 status=none
 truncate -s $VPART_SIZE "$STAGE/vp.img"
 # Decide kept/dropped from stock modules.load; generate depmod data for kept set.

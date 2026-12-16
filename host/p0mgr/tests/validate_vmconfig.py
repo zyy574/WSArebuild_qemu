@@ -3,7 +3,8 @@
 驱动真实 p0mgr.exe + 真 QEMU，不截图，按日志与 cmdline 判定。"""
 import os, sys, time, socket, subprocess, shutil
 
-ROOT = r'F:\WorkBuddy\WSArebuild\output\p0'
+_WSAR_ROOT = os.environ.get("WSAREBUILD_ROOT") or os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+ROOT = os.path.join(_WSAR_ROOT, "output", "p0")
 EXE  = ROOT + r'\p0mgr\bin\x64\p0mgr.exe'
 MGR_LOG = ROOT + r'\p0mgr\bin\x64\logs\p0mgr.log'
 GFX_LOG = ROOT + r'\api36\log\p0-gfx-host.txt'

@@ -39,13 +39,16 @@
 #include "aemu/base/system/System.h"
 
 #ifndef P0_GFX_HOST_LOG
-#define P0_GFX_HOST_LOG "F:/WorkBuddy/WSArebuild/output/p0/log/p0-gfx-host.txt"
+#define P0_GFX_HOST_LOG "p0-gfx-host.txt"
 #endif
 
+static const char* p0LogDir() {
+    const char* d = getenv("WSAREBUILD_LOG_DIR");
+    return (d && *d) ? d : "log";
+}
 static FILE *s_p0log;
-/* P0_GFX_HOST_LOG env overrides the compile-time path (ARM64 package runs
- * from D:\NewWSA_test where the F: path does not exist). Default unchanged. */
-#define LOGF(...) do { if (!s_p0log) { const char* _lp = getenv("P0_GFX_HOST_LOG"); s_p0log = fopen(_lp ? _lp : P0_GFX_HOST_LOG, "w"); } if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } while (0)
+/* P0_GFX_HOST_LOG overrides the default log file; WSAREBUILD_LOG_DIR selects its directory. */
+#define LOGF(...) do { if (!s_p0log) { const char* _lp = getenv("P0_GFX_HOST_LOG"); char _path[1024]; if (!_lp || !*_lp) { snprintf(_path, sizeof(_path), "%s/%s", p0LogDir(), P0_GFX_HOST_LOG); _lp = _path; } s_p0log = fopen(_lp, "w"); } if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } while (0)
 
 /* P0_PERF：最后一次"回复已可读"的 QPC 时刻（host 记录的），用于算 guest 唤醒延迟 */
 static std::atomic<uint64_t> g_perfEvtQpc{0};
@@ -92,7 +95,7 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
         static int s_n = 0;
         if (s_n++ < 4) {
             void* addr = ep->ExceptionRecord->ExceptionAddress;
-            FILE* f = fopen("F:/WorkBuddy/WSArebuild/output/p0/log/p0-crash.txt", "a");
+            char crashlog[1024]; snprintf(crashlog, sizeof(crashlog), "%s/p0-crash.txt", p0LogDir()); FILE* f = fopen(crashlog, "a");
             if (f) {
                 HMODULE mod = nullptr;
                 char path[MAX_PATH] = {0};
@@ -155,7 +158,7 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
                                                     PMINIDUMP_CALLBACK_INFORMATION);
                     PFN_MDWD mdwd = (PFN_MDWD)GetProcAddress(dbg, "MiniDumpWriteDump");
                     if (mdwd) {
-                        HANDLE hf = CreateFileA("F:/WorkBuddy/WSArebuild/output/p0/log/p0-crash.dmp",
+                        char dumppath[1024]; snprintf(dumppath, sizeof(dumppath), "%s/p0-crash.dmp", p0LogDir()); HANDLE hf = CreateFileA(dumppath,
                                                 GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                                 FILE_ATTRIBUTE_NORMAL, nullptr);
                         if (hf != INVALID_HANDLE_VALUE) {
@@ -4665,7 +4668,8 @@ static void p0_on_post(void* ctx, uint32_t displayId, int width, int height,
     if (!pixels || width <= 0 || height <= 0) return;
     if (n > 8 && !getenv("P0_POST_ALL")) return;
     const char* dir = getenv("P0_POST_DIR");
-    if (!dir) dir = "F:/WorkBuddy/WSArebuild/output/p0/log/frames";
+    char dirbuf[1024];
+    if (!dir || !*dir) { snprintf(dirbuf, sizeof(dirbuf), "%s/frames", p0LogDir()); dir = dirbuf; }
     CreateDirectoryA(dir, nullptr);
     char path[600];
     snprintf(path, sizeof(path), "%s/frame-%04d.ppm", dir, n);

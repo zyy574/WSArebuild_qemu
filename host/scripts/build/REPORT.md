@@ -1,7 +1,7 @@
 # T1 报告：clang-cl 构建 QEMU 11 可行性验证
 
-日期：2026-12-03　工单：`MSVC-PATH-TICKETS/T1-clang-cl-qemu-build.md`
-工作目录：`MSVC-PATH-TICKETS/work/T1/`（所有改动/产物均在此，未改动 mingw 树、共享组件源、`J:\TEMP\opencode\*`）
+日期：2026-12-03　工单：`build notes`
+工作目录：`work/T1/`（所有改动/产物均在此，未改动 mingw 树、共享组件源、`<temp-dir>`）
 
 ---
 
@@ -26,10 +26,10 @@
 
 | 项 | 实际状态 | 说明 |
 |---|---|---|
-| clang-cl | ✅ 已装 | `F:\WorkBuddy\WSArebuild\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（LLVM 23.1.6，target `x86_64-pc-windows-msvc`），同目录有 `lld-link.exe`。**与 README.md:63 写的“clang-cl 未装”不符**，本工单按实测路径执行。 |
+| clang-cl | ✅ 已装 | `<workspace>\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（LLVM 23.1.6，target `x86_64-pc-windows-msvc`），同目录有 `lld-link.exe`。**与 README.md:63 写的“clang-cl 未装”不符**，本工单按实测路径执行。 |
 | MSVC / SDK | ✅ | VS 18 Community `14.51.36231` + Windows SDK `10.0.26100.0`；`vcvars64.bat` 可导入 INCLUDE/LIB。 |
 | meson / ninja | ✅ | Windows Python 3.13 用 pip 装 `meson 1.12.1` + `ninja 1.13.2`（脚本里只用 python 模块调用，不改系统 PATH 之外的东西）。 |
-| QEMU 源 | 11.1.90 | 从 `F:\WorkBuddy\WSArebuild\qemu-src` **只读拷贝**到 `qemu-src-msvc\`，并删掉拷贝里的 `build\`（避免 mingw 产物混入）；额外带入 WSL 树独有的 `qdev.h` 补丁。 |
+| QEMU 源 | 11.1.90 | 从 `<workspace>\qemu-src` **只读拷贝**到 `qemu-src-msvc\`，并删掉拷贝里的 `build\`（避免 mingw 产物混入）；额外带入 WSL 树独有的 `qdev.h` 补丁。 |
 | 依赖 glib/pixman/zlib | ❌ | 本机没有任何 MSVC ABI 的 glib；`deps-src\` 只有源码 tar 包，属 T2 范围。 |
 
 ---
@@ -78,7 +78,7 @@
 
 工单背景写“官方靠 patched meson 才让 QEMU 走 clang-cl”。在本工作区**找不到依据**：
 
-- `F:\WorkBuddy\WSArebuild\output\emufork\qemu\android\build\cmake\toolchain-windows_msvc-x86_64.cmake` 明确写：
+- `<workspace>\output\emufork\qemu\android\build\cmake\toolchain-windows_msvc-x86_64.cmake` 明确写：
   - `message(STATUS "Configuring native windows build using clang-cl: ${CLANG_VER}")`
   - `set(CLANG_CL ${CLANG_DIR}/bin/clang-cl.exe)`；`# clang-cl acts as a cl.exe drop replacement.`
   - `set(CMAKE_LINKER "${CLANG_DIR}/bin/lld-link.exe" CACHE STRING "" FORCE)`
@@ -91,7 +91,7 @@
 ## 7. 复跑方法
 
 ```powershell
-cd F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1
+cd work\T1
 powershell -ExecutionPolicy Bypass -File build_msvc.ps1            # 常规复跑
 powershell -ExecutionPolicy Bypass -File build_msvc.ps1 -Fresh     # 从上游源重新拷贝（会清掉本目录 build）
 powershell -ExecutionPolicy Bypass -File build_msvc.ps1 -Arch arm64 # 需另装 arm64 VS/LLVM，会明确报错

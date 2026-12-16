@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """空闲自动关端到端验证（mock）：attach 起 app → CLOSE_REQ 制造无窗口 → idle 超时自动关实例。"""
 import os, sys, json, time, socket, subprocess
-BIN=r'F:\WorkBuddy\WSArebuild\output\p0\p0mgr\bin\x64'
+_WSAR_ROOT = os.environ.get("WSAREBUILD_ROOT") or os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+BIN = os.path.join(_WSAR_ROOT, "output", "p0", "p0mgr", "bin", "x64")
 EXE=BIN+r'\p0mgr.exe'; MOCK=BIN+r'\p0mock.exe'
 MGR=BIN+r'\logs\p0mgr.log'; TRACE=BIN+r'\vm-idle-trace.jsonl'
 AGENT=17110; SERIAL=17111; CTRL=17112; CTL=r'\\.\pipe\p0ctl_vmidle'

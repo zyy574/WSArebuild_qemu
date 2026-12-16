@@ -31,9 +31,18 @@ fs = import('fs')
 host_os = host_machine.system()
 config_host = keyval.load(meson.current_build_dir() / 'config-host.mak')
 
+# Locate the repository root (in-place checkout or copied build tree).
+_srcroot = meson.project_source_root()
+if fs.exists(_srcroot / '../gfxstream')
+  _osroot = _srcroot / '../..'
+else
+  _osroot = _srcroot / '../../..'
+endif
+_work = _osroot / 'work'
+
 # P0 P2: 官方同版本 gfxstream 源码树的头搜索路径（本地 gfxstream-src，其
 # render-utils 头与 official d047a572 逐字节一致，静态库已用 clang-cl 编好）
-_gfx_src = 'F:/WorkBuddy/WSArebuild/gfxstream-src'
+_gfx_src = _osroot / 'host/gfxstream'
 _gfx_incs = [
   _gfx_src + '/host',
   _gfx_src + '/host/include',
@@ -53,15 +62,15 @@ foreach _inc : _gfx_incs
 endforeach
 
 # P0 P2: 官方同版本 gfxstream 静态后端库（绝对路径，直接进链接末尾）
-_gfx_build = 'F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl'
+_gfx_build = _work / 'gfxstream-build-clangcl'
 # 版本统一（路线1）：只链我们自己编译的 libgfxstream_backend.dll 的导入库。
 # 之前同时链静态 lib：静态那份会与 DLL 里的 EglGlobalInfo/EglOnEgl 状态分家
 # （FrameBuffer 在 DLL 里 setEgl2Egl 成功，但 texture_draw 落在 exe 的静态副本里
 # 读到 isEgl2Egl()==0，于是 blit shader 不做 ES3 改写、编译失败）。
 # 现在把所有 gfxstream 实现统一收敛到那一颗 DLL 里。
 _gfx_libs = [
-  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/SPIKE-A/import-libs/libandroid-emu-base-logging.lib',
-  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/SPIKE-A/import-libs/libgfxstream_backend.lib',
+  _work / 'SPIKE-A/import-libs/libandroid-emu-base-logging.lib',
+  _work / 'SPIKE-A/import-libs/libgfxstream_backend.lib',
 ]
 if host_machine.cpu_family() == 'x86_64'
   foreach _lib : _gfx_libs
@@ -73,22 +82,22 @@ elif host_machine.cpu_family() == 'aarch64'
   # actually needed they must come from the arm64 aemu static libs
   # (T3-lite build-arm64) - the link will tell us. There is no
   # official-emulator arm64 DLL set to mirror the x64 SPIKE-A imports from.
-  add_project_link_arguments('F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl-arm64/host/gfxstream_backend.lib', language: ['c', 'cpp'])
+  add_project_link_arguments(_work / 'gfxstream-build-clangcl-arm64/host/gfxstream_backend.lib', language: ['c', 'cpp'])
   # M3: header priority + static backend set, mirroring the x64
   # CFLAGS/LDFLAGS in build_msvc.ps1. Done via project arguments (not
   # cross-file built-in options) so that --reconfigure of an M1-era
   # builddir picks them up; cross built-in options are only read at
   # first setup. aemu36 headers must precede the repo include (see the
   # vm_operations.h field-order note in build_msvc.ps1).
-  foreach _inc : ['F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/msvc-shim',
-                  'D:/aemu36/base/include',
-                  'D:/aemu36/host-common/include',
-                  'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/qemu-src-msvc/include',
-                  'D:/abseil36/install-mingw/include']
+  foreach _inc : [_osroot / 'host/scripts/build/msvc-shim',
+                  _osroot / 'third_party/aemu/base/include',
+                  _osroot / 'third_party/aemu/host-common/include',
+                  _srcroot / 'include',
+                  _osroot / 'third_party/abseil']
     add_project_arguments('-I' + _inc, language: ['c', 'cpp'])
   endforeach
-  _gfx_arm64 = 'F:/WorkBuddy/WSArebuild/gfxstream-build-clangcl-arm64'
-  _aemu_arm64 = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T3-lite/build-arm64'
+  _gfx_arm64 = _work / 'gfxstream-build-clangcl-arm64'
+  _aemu_arm64 = _work / 'T3-lite/build-arm64'
   foreach _lib : [_gfx_arm64 + '/host/gfxstream_backend_static.lib',
                   _gfx_arm64 + '/host/common/gfxstream_host_common.lib',
                   _gfx_arm64 + '/host/address_space/gfxstream_host_address_space.lib',
@@ -123,7 +132,7 @@ elif host_machine.cpu_family() == 'aarch64'
   # referenced via include/aemu/base/logging/Log.h (DmaMap.cpp). x86_64
   # resolves these from libabseil_dll.dll; no arm64 DLL exists. Built by
   # output/p0/arm64-port/build-abseil-arm64.bat (target str_format_internal).
-  _absl_arm64 = 'F:/WorkBuddy/WSArebuild/output/p0/arm64-port/abseil-arm64-build/absl'
+  _absl_arm64 = _work / 'arm64-port/abseil-arm64-build/absl'
   foreach _lib : [_absl_arm64 + '/strings/absl_str_format_internal.lib',
                   _absl_arm64 + '/strings/absl_strings.lib',
                   _absl_arm64 + '/strings/absl_strings_internal.lib',

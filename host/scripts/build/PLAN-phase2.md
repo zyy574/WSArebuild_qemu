@@ -1,9 +1,9 @@
 # T1 Phase 2 计划：解耦 T2，先打穿源码级障碍
 
-> 依据：`REPORT.md`（Phase 1）+ 实测环境。本计划只动 `work\T1\`，不碰 mingw 树/共享源/`J:\TEMP\opencode\*`。
+> 依据：`REPORT.md`（Phase 1）+ 实测环境。本计划只动 `work\T1\`，不碰 mingw 树/共享源/`<temp-dir>`。
 
 ## Phase 1 结论回顾（决定 Phase 2 方向）
-- clang-cl **可用**：`F:\WorkBuddy\WSArebuild\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（+ `lld-link.exe`）。
+- clang-cl **可用**：`<workspace>\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\clang-cl.exe`（+ `lld-link.exe`）。
 - meson 经 **2 处补丁 + 2 项选项**（`-Dcpp_std=c++23 -Dwerror=false`）后能完成编译器/flag/系统库探测。
 - **两个阻塞**：① `glib-2.0` 无 MSVC ABI 版（meson.build:1069，属 **T2**）；② QEMU `include/qemu/osdep.h` 无条件 POSIX 头（MSVC 不提供，现有 C shim 不够）。
 - 官方**不用 meson**（emufork 是 CMake + clang-cl 编 QEMU 2.12），meson 路线成本存疑。
@@ -14,7 +14,7 @@
 ## 任务清单
 
 ### T2.1 修正分发文档事实错误（5 分钟）
-- `README.md:63` 写"clang-cl 未装"是错的。改为：clang-cl 已装于 `F:\WorkBuddy\WSArebuild\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\`，自研 CMake 与 meson 路线均可用。
+- `README.md:63` 写"clang-cl 未装"是错的。改为：clang-cl 已装于 `<workspace>\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\`，自研 CMake 与 meson 路线均可用。
 
 ### T2.2 编译期探测通道（compile-only，核心）
 - 写 `probe_compile.ps1`：导入 vcvars → `clang-cl -c / -fsyntax-only`，include 路径 = `msvc-shim` + `A03\build-x64\include\glib-2.0` + QEMU `include` + `build`（config-host.h）。
@@ -60,5 +60,5 @@ work/T1/
 
 ## 不做什么
 - 不链 `.lib`、不出 `qemu-system-x86_64.exe`（那是 T2 就绪后 Phase 3）。
-- 不改 mingw 树/共享源/`J:\TEMP\opencode\*`。
+- 不改 mingw 树/共享源/`<temp-dir>`。
 - 不在本阶段跑 arm64（arm64 LLVM 未装，脚本会明确报错）。

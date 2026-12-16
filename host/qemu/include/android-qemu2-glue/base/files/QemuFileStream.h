@@ -16,7 +16,7 @@
  * emulator_compatible.pb.h + google/protobuf/any.pb.h (protobuf) only for the
  * snapshot/migration protobuf message. P0 boot never snapshots, so the protobuf
  * member/getProtobuf are dropped. read/write still forward to QEMUFile.
- * Official original restorable: H:\WSA-Rebuild-Backups\QemuFileStream.official\ */
+ */
 
 #pragma once
 

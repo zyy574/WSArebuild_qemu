@@ -42,7 +42,7 @@
 ## 复跑
 
 ```powershell
-cd F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1
+cd work\T1
 powershell -ExecutionPolicy Bypass -File build_msvc.ps1
 # 预期：1319/1319 编译成功；链接报 android-emu/aemu/abseil 未定义符号（T3/T4）
 ```

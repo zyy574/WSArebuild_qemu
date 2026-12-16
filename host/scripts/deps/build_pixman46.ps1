@@ -5,14 +5,16 @@
 #>
 param([switch]$SkipSmoke)
 $ErrorActionPreference = 'Stop'
-$T2     = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T2'
-$Src    = Join-Path $T2 'src\pixman-0.46.4'
+$WorkParent = if ($env:WSAREBUILD_WORK) { $env:WSAREBUILD_WORK } else { Join-Path (Get-Location) 'work' }
+$T2     = if ($env:T2_ROOT) { $env:T2_ROOT } else { Join-Path $WorkParent 'T2' }
+$Src    = if ($env:PIXMAN_SOURCE_DIR) { $env:PIXMAN_SOURCE_DIR } else { Join-Path $T2 'src\pixman-0.46.4' }
 $Stage  = Join-Path $T2 'stage-pixman46'
 $Sysroot= Join-Path $T2 'sysroot'
-$Backup = 'H:\WSA-Rebuild-Backups\MSVC-PATH-T2-pixman-0.34'
-$Vcvars = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
-$Python = 'C:\ProgramData\miniconda3\python.exe'
-$Ninja  = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+$Backup = if ($env:PIXMAN_BACKUP_DIR) { $env:PIXMAN_BACKUP_DIR } else { Join-Path $T2 'backup-pixman-0.34' }
+$Vcvars = if ($env:VS_VCVARS_BAT) { $env:VS_VCVARS_BAT } else { 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat' }
+$Python = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
+if (-not $Python) { $Python = 'python.exe' }
+$Ninja  = if ($env:NINJA_EXE) { $env:NINJA_EXE } else { 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe' }
 
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 # import vcvars
@@ -20,7 +22,16 @@ $setOut = & cmd.exe /c "call `"$Vcvars`" >nul 2>&1 && set" 2>&1
 foreach ($line in $setOut) { if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1],$matches[2],'Process') } }
 $env:PYTHONPATH = (Join-Path $env:APPDATA 'Python\Python313\site-packages')
 
-if (-not (Test-Path (Join-Path $Src 'meson.build'))) { throw "pixman 0.46.4 src missing: $Src" }
+if (-not (Test-Path (Join-Path $Src 'meson.build'))) {
+  $OpenSourceRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+  $DepsSrc = if ($env:DEPS_SOURCE_DIR) { $env:DEPS_SOURCE_DIR } else { Join-Path $OpenSourceRoot 'third_party\deps' }
+  $tarball = Join-Path $DepsSrc 'pixman-0.46.4.tar.gz'
+  if (Test-Path $tarball) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Src) | Out-Null
+    & tar.exe -xf $tarball -C (Split-Path -Parent $Src)
+  }
+}
+if (-not (Test-Path (Join-Path $Src 'meson.build'))) { throw "pixman 0.46.4 src missing: $Src (place pixman-0.46.4.tar.gz in $DepsSrc or set PIXMAN_SOURCE_DIR)" }
 
 # clean stage
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }

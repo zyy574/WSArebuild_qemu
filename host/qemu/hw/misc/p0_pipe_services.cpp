@@ -38,7 +38,11 @@ static void svc_log(const char *fmt, ...)
         return;
     }
     if (!s_log) {
-        s_log = fopen("F:\\WorkBuddy\\WSArebuild\\output\\p0\\log\\p0-pipe-svc.txt", "a");
+        const char *dir = getenv("WSAREBUILD_LOG_DIR");
+        char path[1024];
+        if (!dir || !*dir) dir = "log";
+        snprintf(path, sizeof(path), "%s/p0-pipe-svc.txt", dir);
+        s_log = fopen(path, "a");
         if (!s_log) {
             return;
         }

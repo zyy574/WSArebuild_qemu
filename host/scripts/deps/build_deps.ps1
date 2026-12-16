@@ -14,8 +14,8 @@
 #       meson 装在 python user site；pkgconf 在 tools\pkgconf\...
 # =============================================================================
 param(
-  [string]$T2Root  = "F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T2",
-  [string]$DepsSrc = "F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\deps-src",
+  [string]$T2Root  = "",
+  [string]$DepsSrc = "",
   [switch]$SkipGlib,
   [switch]$SkipTest,
   [switch]$KeepBuild
@@ -24,16 +24,23 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference    = "SilentlyContinue"
 
+$OpenSourceRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+$WorkParent = if ($env:WSAREBUILD_WORK) { $env:WSAREBUILD_WORK } else { Join-Path (Get-Location) "work" }
+if (-not $T2Root)  { $T2Root  = if ($env:T2_ROOT) { $env:T2_ROOT } else { Join-Path $WorkParent "T2" } }
+if (-not $DepsSrc) { $DepsSrc = if ($env:DEPS_SOURCE_DIR) { $env:DEPS_SOURCE_DIR } else { Join-Path $OpenSourceRoot "third_party\deps" } }
+
 # ---------- 固定路径 ----------------------------------------------------------
-$VcVars  = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-$Python  = "C:\ProgramData\miniconda3\python.exe"
+$VcVars  = if ($env:VS_VCVARS_BAT) { $env:VS_VCVARS_BAT } else { "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" }
+$Python  = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
+if (-not $Python) { $Python = "python.exe" }
 $PkgConf = Join-Path $T2Root "tools\pkgconf\PFiles64\pkgconf-3.0.11\pkg-config.exe"
 
 $Src     = Join-Path $T2Root "src"
 $Build   = Join-Path $T2Root "build"
 $Logs    = Join-Path $T2Root "logs"
 $Sysroot = Join-Path $T2Root "sysroot"
-$Ports   = Join-Path $T2Root "ports"
+$Ports   = if ($env:T2_PORTS_DIR) { $env:T2_PORTS_DIR } else { Join-Path $OpenSourceRoot "host\scripts\deps\ports" }
+$TestDir = if ($env:T2_TEST_DIR) { $env:T2_TEST_DIR } else { Join-Path $OpenSourceRoot "host\scripts\deps\test" }
 $SysFwd  = $Sysroot -replace '\\','/'
 
 foreach ($p in @($Src,$Build,$Logs,$Sysroot,(Join-Path $Sysroot "include"),(Join-Path $Sysroot "lib"),(Join-Path $Sysroot "lib\pkgconfig"))) {
@@ -53,7 +60,7 @@ function Import-VcEnv {
       [Environment]::SetEnvironmentVariable($n, $v, 'Process')
     }
   }
-  $env:PYTHONPATH      = "C:\Users\$env:USERNAME\AppData\Roaming\Python\Python313\site-packages"
+  $env:PYTHONPATH      = Join-Path $env:APPDATA "Python\Python313\site-packages"
   $env:PKG_CONFIG      = $PkgConf
   $env:PKG_CONFIG_PATH = Join-Path $Sysroot "lib\pkgconfig"
   Log "cl    = $((Get-Command cl.exe).Source)"
@@ -250,7 +257,7 @@ Get-ChildItem (Join-Path $Sysroot "lib\*.lib") | Sort-Object Name | ForEach-Obje
 if (-not $SkipTest) {
   Log "== 验收测试 =="
   $tb = Reset-BuildDir "test"
-  RunLogged "test configure" @("cmake.exe","-S",(Join-Path $T2Root "test"),"-B",$tb,"-G","Ninja",
+  RunLogged "test configure" @("cmake.exe","-S",$TestDir,"-B",$tb,"-G","Ninja",
     "-DT2_SYSROOT=$SysFwd","-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded") (Join-Path $Logs "test-configure.log") | Out-Null
   RunLogged "test build" @("cmake.exe","--build",$tb) (Join-Path $Logs "test-build.log") | Out-Null
   & (Join-Path $tb "smoke.exe")
@@ -259,7 +266,7 @@ if (-not $SkipTest) {
   # 11b. meson + pkg-config 消费链路（模拟 T1 的 QEMU meson）
   Log "== 验收测试 2：meson + pkg-config =="
   $mb = Reset-BuildDir "meson-consumer"
-  RunLogged "meson-consumer setup" @($Python,"-m","mesonbuild.mesonmain","setup",$mb,(Join-Path $T2Root "test\meson-consumer"),
+  RunLogged "meson-consumer setup" @($Python,"-m","mesonbuild.mesonmain","setup",$mb,(Join-Path $TestDir "meson-consumer"),
     "--backend=ninja","--buildtype=release","-Db_vscrt=mt") (Join-Path $Logs "meson-consumer-setup.log") | Out-Null
   RunLogged "meson-consumer build" @($Python,"-m","mesonbuild.mesonmain","compile","-C",$mb) (Join-Path $Logs "meson-consumer-build.log") | Out-Null
   & (Join-Path $mb "mconsumer.exe")

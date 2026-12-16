@@ -9,7 +9,8 @@ Usage: python install-manager.py [--serial-port 7202]
 import argparse, re, socket, subprocess, sys, time, os
 
 BRANCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APK = r"F:\WorkBuddy\WSArebuild\output\p0\branches\ksu-common\downloads\KernelSU_v3.3.2_32767-release.apk"
+_WSAR = os.environ.get("WSAREBUILD_ROOT") or os.path.abspath(os.path.join(BRANCH, "..", "..", ".."))
+APK = os.environ.get("KERNELSU_APK") or os.path.join(_WSAR, "output", "p0", "branches", "ksu-common", "downloads", "KernelSU_v3.3.2_32767-release.apk")
 
 def main():
     ap = argparse.ArgumentParser()

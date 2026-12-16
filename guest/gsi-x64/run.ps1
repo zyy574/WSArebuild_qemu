@@ -8,13 +8,17 @@
 # 设备：virtio-blk ×4 + goldfish_fb/pipe/sync/events（本阶段必要集）
 # WaitSec: >0 = 存活满此时长后强杀退出（仅调试脚本用）；<=0 = 不限时，等 QEMU 自己退出再收尾
 param([int]$WaitSec = 0, [string]$Gpu = 'none', [switch]$Vnc, [switch]$InputTablet, [switch]$Bluetooth, [switch]$KernelIrqchip, [switch]$AutoNet)
-$img  = 'F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\image'
-$bios = 'F:\WorkBuddy\WSArebuild\deliverables\B10\x64win-r9\share\qemu'
-$run  = 'F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\run\s1'
-$log  = 'F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\log'
-$initrd = if ($env:P0_INITRD) { $env:P0_INITRD } else { 'F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\image\initrd.img' }
-$kernelExe = if ($env:P0_KERNEL) { $env:P0_KERNEL } else { 'F:\WorkBuddy\WSArebuild\output\p0\branches\ksu-common\kernel-ranchu-ksu' }
-$bin  = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1\qemu-src-msvc\build\qemu-system-x86_64.exe'
+$WsarRoot = if ($env:WSAREBUILD_ROOT) { $env:WSAREBUILD_ROOT.TrimEnd('\','/') } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path.TrimEnd('\','/') }
+$WsarFwd  = $WsarRoot -replace '\\','/'
+$WsarWsl  = $env:WSAREBUILD_ROOT_WSL
+if (-not $WsarWsl) { $WsarWsl = ($WsarFwd -replace '^([A-Za-z]):', '/mnt/$1').ToLower() }
+$img  = '$WsarRoot\output\p0\branches\gsi-ksu\image'
+$bios = '$WsarRoot\deliverables\B10\x64win-r9\share\qemu'
+$run  = '$WsarRoot\output\p0\branches\gsi-ksu\run\s1'
+$log  = '$WsarRoot\output\p0\branches\gsi-ksu\log'
+$initrd = if ($env:P0_INITRD) { $env:P0_INITRD } else { '$WsarRoot\output\p0\branches\gsi-ksu\image\initrd.img' }
+$kernelExe = if ($env:P0_KERNEL) { $env:P0_KERNEL } else { '$WsarRoot\output\p0\branches\ksu-common\kernel-ranchu-ksu' }
+$bin  = if ($env:P0_QEMU_EXE) { $env:P0_QEMU_EXE } else { Join-Path $WsarRoot 'work\T1\qemu-src-msvc\build\qemu-system-x86_64.exe' }
 # 官方 emulator 走 -android-hw 生成 bootconfig（emu-verbose.txt 第 701 行起的 "Android bootconfig" 段）。
 # 我们没有 -android-hw，就按官方把同一批 androidboot.* 直接写进内核 cmdline（init 同样映射到 ro.boot.*）。
 # 官方实测也是开着串口的（-serial con: + console=ttyS0,38400 + earlyprintk=ttyS0），
@@ -48,10 +52,10 @@ $app  = "8250.nr_uarts=1 clocksource=$clocksource no_timer_check $consolePart lo
 # 官方用 virtio-serial-pci + virtconsole(forhvc0/forhvc1) 把 hvc1 上的 logcat 送出主机；
 # 本树此前没有 virtio-serial 控制器，guest 里没有 /dev/hvc1 → logcat 服务起 4 次即退，
 # 因此看不到 SurfaceFlinger 的 abort 原因。这里把 hvc1 直接接到文件 chardev。
-$logcatFile = "F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\log\guest-logcat.txt"
+$logcatFile = "$WsarRoot\output\p0\branches\gsi-ksu\log\guest-logcat.txt"
 if(Test-Path $logcatFile){ Remove-Item $logcatFile -Force }
-$serialPart = "-chardev file,id=forhvc0,path=F:/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu/log/guest-hvc0.txt " +
-              "-chardev file,id=forhvc1,path=F:/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu/log/guest-logcat.txt " +
+$serialPart = "-chardev file,id=forhvc0,path=$WsarFwd/output/p0/branches/gsi-ksu/log/guest-hvc0.txt " +
+              "-chardev file,id=forhvc1,path=$WsarFwd/output/p0/branches/gsi-ksu/log/guest-logcat.txt " +
               # P0_VSOCK_LEGACY=1：允许 legacy PCI（走 INTx 而不是 MSI-X）。
               # 用于对照实验：若 MSI-X 中断没真正打到 guest，guest 只能自己轮询，
               # gfx 每命令往返就会出现 ~20ms 的固定延迟。
@@ -104,7 +108,7 @@ $officialPart = if ($env:P0_NO_OFFICIAL_DEV) { "" } else {
 "$(if ($env:P0_NO_WIFI) { '' } else { '-device virtio-wifi-pci,bus=pcie.0,addr=0xd,disable-legacy=on ' })" +
 # 官方：-device goldfish_pstore,addr=0xff018000,size=0x10000,file=<avd>\data\misc\pstore\pstore.bin
 # 配合 -append 里的 ramoops.mem_address/memmap，让 guest 的 ramoops 落盘到宿主机
-  "-device goldfish_pstore,addr=0xff018000,size=0x10000,file=F:/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu/run/s1/pstore.bin "
+  "-device goldfish_pstore,addr=0xff018000,size=0x10000,file=$WsarFwd/output/p0/branches/gsi-ksu/run/s1/pstore.bin "
 }
 # 官方 -netdev user + virtio-net-pci：已补 libslirp（clang-cl 构建 subprojects/slirp），A5 关闭。
 # M4 路线B S0/S1：P0_MAX_OUTPUTS=2 时多 scanout（默认空=单显示基线不变）
@@ -119,23 +123,24 @@ $accelPart = if ($KernelIrqchip -or $env:P0_IRQCHIP) { "-accel whpx,kernel-irqch
 $memPart = if ($env:P0_MEMPATH) { "-mem-path $run/ram.img " } else { "" }
 if ($env:P0_MEMPATH) { Remove-Item "$run/ram.img" -Force -ErrorAction SilentlyContinue }
 $a = "-L $bios -M q35 " + $accelPart + "-cpu android64 -smp cores=$smpCores -m 3072 " + $memPart + "-nodefaults -vga none " + $(if ($Vnc) { "-vnc 127.0.0.1:1 " } else { "-display none " }) + $gpuPart + $inputPart + $officialPart +     "-kernel $kernelExe -initrd $initrd -append `"$app`" " +
-     "$(if ($env:P0_SERIAL_SOCKET) { '-chardev socket,id=ser0,host=127.0.0.1,port=7202,server=on,wait=off -device isa-serial,chardev=ser0 ' } else { '-chardev file,id=ser0,path=F:/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu/log/console-stream.txt -device isa-serial,chardev=ser0 ' })" + $serialPart + $btPart +
+     "$(if ($env:P0_SERIAL_SOCKET) { '-chardev socket,id=ser0,host=127.0.0.1,port=7202,server=on,wait=off -device isa-serial,chardev=ser0 ' } else { '-chardev file,id=ser0,path=$WsarFwd/output/p0/branches/gsi-ksu/log/console-stream.txt -device isa-serial,chardev=ser0 ' })" + $serialPart + $btPart +
      "-drive if=none,id=system,file=$img/system.img,read-only=on,format=raw -device virtio-blk-pci,drive=system,modern-pio-notify=on,bus=pcie.0,addr=0x3 " +
      "-drive if=none,id=cache,file=$run/cache.img.qcow2,format=qcow2,cache=unsafe,overlap-check=none,l2-cache-size=1048576 -device virtio-blk-pci,drive=cache,modern-pio-notify=on,bus=pcie.0,addr=0x4 " +
      "-drive if=none,id=userdata,file=$run/ud-gsi.raw,format=raw,cache=unsafe -device virtio-blk-pci,drive=userdata,modern-pio-notify=on,bus=pcie.0,addr=0x5 " +
      "-drive if=none,id=encrypt,file=$run/encryptionkey.img,format=raw -device virtio-blk-pci,drive=encrypt,modern-pio-notify=on,bus=pcie.0,addr=0x6 " +
-     "-drive if=none,id=vendor,file=F:/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu/image/vendor.img,read-only=on,format=raw -device virtio-blk-pci,drive=vendor,modern-pio-notify=on,bus=pcie.0,addr=0x7 " +
+     "-drive if=none,id=vendor,file=$WsarFwd/output/p0/branches/gsi-ksu/image/vendor.img,read-only=on,format=raw -device virtio-blk-pci,drive=vendor,modern-pio-notify=on,bus=pcie.0,addr=0x7 " +
      "-monitor tcp:127.0.0.1:15465,server,nowait -qmp tcp:127.0.0.1:15476,server,nowait " + $extraInputPart + "-device virtio-keyboard-pci "
 Set-Content "$log\p0-s1-cmdline.txt" $a -Encoding UTF8
 # 运行时 DLL：官方 emulator lib64 / T3-lite 静态层
 # 宿主 GL 驱动避坑：NVIDIA 的"线程化优化"在多线程 GL（gfxstream PostWorker + UI 线程）下
 # 会随机在 nvoglv64.dll+0xb97523 / +0xb9a515 处 AV。实测关掉后连续 3 次启动+150s 无崩溃。
 $env:__GL_THREADED_OPTIMIZATIONS = '0'
-$env:PATH = 'F:\WorkBuddy\WSArebuild\output\p0\emu\emulator\lib64;F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T3-lite\build\host-common;F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T3-lite\build\base;' + $env:PATH
+$emuLib = if ($env:P0_EMULATOR_LIB64) { $env:P0_EMULATOR_LIB64 } else { Join-Path $WsarRoot 'work\emulator\lib64' }
+$env:PATH = "$emuLib;$WsarRoot\work\T3-lite\build\host-common;$WsarRoot\work\T3-lite\build\base;" + $env:PATH
 # 版本统一（路线1）：优先加载我们自己从 gfxstream-src 编译的 libgfxstream_backend.dll
 # （与 qemu 编译用的头文件同版本；官方 emulator 那颗是 aemu 5 参 initRenderer，ABI 对不上，
 # 而且它的 EglGlobalInfo 在别的模块里，EGL-on-EGL 打不开）。P0_GFX_DLL=official 可回退。
-$ownGfx = 'F:\WorkBuddy\WSArebuild\output\p0\gfxstream-own'
+$ownGfx = '$WsarRoot\output\p0\gfxstream-own'
 if ((Test-Path "$ownGfx\libgfxstream_backend.dll") -and ($env:P0_GFX_DLL -ne 'official')) {
   $env:PATH = "$ownGfx;" + $env:PATH
 }
@@ -149,7 +154,7 @@ $glesDir = switch ($env:P0_GLES) {
   'native'      { '' }
   default       { 'gles_angle' }
 }
-if ($glesDir) { $env:PATH = "F:\WorkBuddy\WSArebuild\output\p0\emu\emulator\lib64\$glesDir;" + $env:PATH }
+if ($glesDir) { $env:PATH = "$WsarRoot\output\p0\emu\emulator\lib64\$glesDir;" + $env:PATH }
 # 路线1（照官方）：官方 emugl_config 对 hw.gpu.mode=*_indirect 设 ANDROID_EGL_ON_EGL=1，
 # gfxstream 的 virtio-gpu frontend（stream_renderer_init）就是靠这个环境变量
 # 把 EglOnEgl 打开（日志里 "EglOnEgl: disabled/enabled (… || ANDROID_EGL_ON_EGL)==1"）。

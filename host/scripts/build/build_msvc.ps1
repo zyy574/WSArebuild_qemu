@@ -20,16 +20,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Root      = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1'
+$OpenSourceRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+$WorkParent = if ($env:WSAREBUILD_WORK) { $env:WSAREBUILD_WORK } else { Join-Path (Get-Location) 'work' }
+$Root      = if ($env:T1_ROOT) { $env:T1_ROOT } else { Join-Path $WorkParent 'T1' }
 $Src       = Join-Path $Root 'qemu-src-msvc'
-$Upstream  = 'F:\WorkBuddy\WSArebuild\qemu-src'
+$Upstream  = if ($env:QEMU_SOURCE_DIR) { $env:QEMU_SOURCE_DIR } else { Join-Path $OpenSourceRoot 'host\qemu' }
 $LogDir    = Join-Path $Root 'logs'
-$PythonExe = 'C:\ProgramData\miniconda3\python.exe'
-$Bash      = 'C:\Program Files\Git\bin\bash.exe'
-$GitUsrBin = 'C:\Program Files\Git\usr\bin'
-$PyScripts = 'C:\Users\zyy08\AppData\Roaming\Python\Python313\Scripts'
-$LlvmBase  = 'F:\WorkBuddy\WSArebuild\llvm-msvc'
-$VSBase    = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build'
+$PythonExe = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
+if (-not $PythonExe) { $PythonExe = 'python.exe' }
+$Bash      = if ($env:GIT_BASH) { $env:GIT_BASH } else { 'C:\Program Files\Git\bin\bash.exe' }
+$GitUsrBin = if ($env:GIT_USR_BIN) { $env:GIT_USR_BIN } else { 'C:\Program Files\Git\usr\bin' }
+$PyScripts = if ($env:PY_SCRIPTS) { $env:PY_SCRIPTS } else { Join-Path $env:APPDATA 'Python\Python313\Scripts' }
+$LlvmBase  = if ($env:LLVM_HOME) { $env:LLVM_HOME } else { 'C:\Program Files\LLVM' }
+$VSBase    = if ($env:VS_VCVARS_DIR) { $env:VS_VCVARS_DIR } else { 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build' }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
@@ -48,17 +51,17 @@ function Invoke-NativeLogged {
 
 # --- toolchain selection (x64 / arm64) -------------------------------------
 if ($Arch -eq 'x64') {
-    $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin'
+    $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
     $Vcvars  = Join-Path $VSBase 'vcvars64.bat'
     $CC      = 'clang-cl.exe'
 } elseif ($Arch -eq 'arm64') {
-    $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-aarch64-pc-windows-msvc\bin'
+    $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
     if (-not (Test-Path -LiteralPath $LlvmBin)) {
         # x86_64 clang-cl cross-compiles with --target=aarch64-pc-windows-msvc
         # (proven P1 + slirp cross build); the aarch64 LLVM binaries would not
         # even run on this x64 host. Only its builtins lib would be missing,
         # and the cross link test showed QEMU does not need it explicitly.
-        $LlvmBin = Join-Path $LlvmBase 'clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin'
+        $LlvmBin = if ($env:LLVM_BIN) { $env:LLVM_BIN } else { Join-Path $LlvmBase 'bin' }
         Write-Host 'T1: arm64 LLVM not installed; using x64 clang-cl --target=aarch64 cross' -ForegroundColor Yellow
     }
     $Vcvars  = Join-Path $VSBase 'vcvarsx86_arm64.bat'
@@ -109,8 +112,9 @@ $env:CC   = $CC
 $env:CXX  = $CC
 
 # --- Phase 3: point meson/pkg-config at the T2 sysroot (MSVC ABI deps) -------
-$T2Sysroot = if ($Arch -eq 'arm64') { 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T2\sysroot-arm64' } else { 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T2\sysroot' }
-$PkgConf   = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T2\tools\pkgconf\PFiles64\pkgconf-3.0.11\pkg-config.exe'
+$T2Root = if ($env:T2_ROOT) { $env:T2_ROOT } else { Join-Path $WorkParent 'T2' }
+$T2Sysroot = Join-Path $T2Root ($(if ($Arch -eq 'arm64') { 'sysroot-arm64' } else { 'sysroot' }))
+$PkgConf   = Join-Path $T2Root 'tools\pkgconf\PFiles64\pkgconf-3.0.11\pkg-config.exe'
 if (Test-Path -LiteralPath $T2Sysroot) {
     $env:PKG_CONFIG_PATH = (Join-Path $T2Sysroot 'lib\pkgconfig')
     if (Test-Path -LiteralPath $PkgConf) { $env:PKG_CONFIG = $PkgConf }
@@ -120,8 +124,9 @@ if (Test-Path -LiteralPath $T2Sysroot) {
 }
 
 # --- Phase 3: force-include the clang-cl shim (POSIX decls + GCC keywords) ----
-$ShimFwd = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/msvc-shim'
-$DstFwd  = 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T1/qemu-src-msvc'
+$ShimSrc = if ($env:MSVC_SHIM_DIR) { $env:MSVC_SHIM_DIR } else { Join-Path $OpenSourceRoot 'host\scripts\build\msvc-shim' }
+$ShimFwd = ($ShimSrc -replace '\\','/')
+$DstFwd  = ($Src -replace '\\','/')
 if ($Arch -eq 'arm64') {
     # M1 minimal arm64: NO env CFLAGS/LDFLAGS here -- env flags would also hit
     # the native (build-machine) compiler and break its sanity check.
@@ -133,8 +138,10 @@ if ($Arch -eq 'arm64') {
     Write-Host 'T1: arm64 minimal (cross file carries target+shim; env flags cleared)' -ForegroundColor Cyan
 } elseif (Test-Path -LiteralPath $ShimFwd) {
     # 官方同版本 gfxstream 源码树（头与 official d047a572 逐字节一致，已静态编译）
-    $GS      = 'F:/WorkBuddy/WSArebuild/gfxstream-src'
-    $GSB     = 'F:\WorkBuddy\WSArebuild\gfxstream-build-clangcl'
+    $GS      = if ($env:GFXSTREAM_SOURCE_DIR) { ($env:GFXSTREAM_SOURCE_DIR -replace '\\','/') } else { ((Join-Path $OpenSourceRoot 'host\gfxstream') -replace '\\','/') }
+    $AemuSrc = Join-Path $OpenSourceRoot 'third_party\aemu'
+    $AbslInc = if ($env:ABSEIL_INCLUDE) { $env:ABSEIL_INCLUDE } else { Join-Path $OpenSourceRoot 'third_party\abseil' }
+    $GSB     = if ($env:GFXSTREAM_BUILD_DIR) { $env:GFXSTREAM_BUILD_DIR } else { Join-Path $WorkParent 'gfxstream-build-clangcl' }
     $inc = @(
         "-I$ShimFwd",
         "-I$GS/host",
@@ -150,10 +157,10 @@ if ($Arch -eq 'arm64') {
         # aemu 预编译库（T3-lite/aemu36）的头必须排在仓库 include 之前：
         # 仓库 include/host-common/vm_operations.h 与 aemu36 的字段顺序不同，
         # 混用会让 sVmOps->physicalMemoryGetAddr 偏移错位（已实测跳 0 崩溃）。
-        '-ID:/aemu36/base/include',
-        '-ID:/aemu36/host-common/include',
+        ("-I" + (Join-Path $AemuSrc 'base\include')),
+        ("-I" + (Join-Path $AemuSrc 'host-common\include')),
+        ("-I" + $AbslInc),
         "-I$DstFwd/include",
-        '-ID:/abseil36/install-mingw/include',
         '-DNOMINMAX'
     ) -join ' '
     $env:CFLAGS   = $inc
@@ -161,11 +168,11 @@ if ($Arch -eq 'arm64') {
     # Link inputs: clang-cl builtins + T3-lite aemu pipe layer + official emulator DLL import libs.
     # Official DLLs supply the renderer/gfxstream/abseil/emugl/android-emu symbols (T4 side);
     # T3-lite supplies the aemu host-common pipe layer that official qemu also links statically.
-    $T3       = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T3-lite\build'
-    $ImpLibs  = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\SPIKE-A\import-libs'
-    $DllDir   = 'F:\WorkBuddy\WSArebuild\output\p0\emu\emulator\lib64'
+    $T3       = if ($env:T3_BUILD) { $env:T3_BUILD } else { Join-Path $WorkParent 'T3-lite\build' }
+    $ImpLibs  = if ($env:IMPORT_LIBS) { $env:IMPORT_LIBS } else { Join-Path $WorkParent 'SPIKE-A\import-libs' }
+    $DllDir   = if ($env:EMULATOR_LIB64) { $env:EMULATOR_LIB64 } else { Join-Path $WorkParent 'emulator\lib64' }
     $ldparts  = @(
-        '/LIBPATH:F:\WorkBuddy\WSArebuild\llvm-msvc\clang+llvm-23.1.6-x86_64-pc-windows-msvc\lib\clang\23\lib\windows',
+        ('/LIBPATH:' + (Join-Path (Split-Path -Parent $LlvmBin) 'lib\clang\23\lib\windows')),
         'clang_rt.builtins-x86_64.lib',
         # P0 P2: 官方同版本 gfxstream 静态后端（替代官方 DLL，消除头/二进制错位）
         "/LIBPATH:$GSB\host", 'gfxstream_backend_static.lib',
@@ -214,9 +221,9 @@ if ($Fresh) {
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
     # mingw build dir must never leak into the MSVC tree
     Remove-Item -LiteralPath (Join-Path $Src 'build') -Recurse -Force -ErrorAction SilentlyContinue
-    # carry over the only port patch that exists solely in the WSL tree
-    $wslQdev = '\\wsl$\Ubuntu\home\zyy\ex5\qemu-src-x64\include\hw\core\qdev.h'
-    if (Test-Path -LiteralPath $wslQdev) {
+    # carry over an optional QEMU qdev.h patch if the caller provides one
+    $wslQdev = $env:WSL_QDEV_H
+    if ($wslQdev -and (Test-Path -LiteralPath $wslQdev)) {
         Copy-Item -LiteralPath $wslQdev -Destination (Join-Path $Src 'include\hw\core\qdev.h') -Force
     }
     Write-Host 'T1: source re-copied' -ForegroundColor Green
@@ -252,14 +259,16 @@ if (-not $SkipConfigure) {
     $cfgArgs = @('--cc=clang-cl', '--cxx=clang-cl', '--disable-rust',
                  '--disable-docs', '--enable-slirp', "--target-list=$TargetList",
                  '--disable-tools', '--disable-guest-agent',
-                 '--python=C:/ProgramData/miniconda3/python.exe',
+                 ('--python=' + ($PythonExe -replace '\\','/')),
                  '--enable-trace-backends=nop',
                  '--skip-meson')
     if ($Arch -eq 'arm64') {
         $cfgArgs += @('--extra-cflags=--target=aarch64-pc-windows-msvc',
                       '--extra-cxxflags=--target=aarch64-pc-windows-msvc')
     }
-    $cfgCmd  = 'PATH=/c/ProgramData/miniconda3:$PATH ../configure ' + ($cfgArgs -join ' ')
+    $pyDir = (Split-Path -Parent $PythonExe) -replace '\\','/'
+    if ($pyDir -match '^([A-Za-z]):/(.*)$') { $pyDir = '/' + $matches[1].ToLower() + '/' + $matches[2] }
+    $cfgCmd  = "PATH='$pyDir':`$PATH ../configure " + ($cfgArgs -join ' ')
     Push-Location $buildDir
     try {
         $code = Invoke-NativeLogged -Exe $Bash -Arguments @('-c', $cfgCmd) -LogFile (Join-Path $LogDir 'configure.log')
@@ -279,8 +288,9 @@ try {
     if ($Arch -eq 'arm64') {
         # Cross file required: without it meson runs the arm64 sanity-check
         # exe on this x64 host (WinError 216).
-        $mesonArgs += @('--cross-file', 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/cross-qemu-aarch64-windows-msvc.txt',
-                        '--native-file', 'F:/WorkBuddy/WSArebuild/MSVC-PATH-TICKETS/work/T2/native-x86_64-windows-msvc.txt',
+        $T2Fwd = $T2Root -replace '\\','/'
+        $mesonArgs += @('--cross-file', "$T2Fwd/cross-qemu-aarch64-windows-msvc.txt",
+                        '--native-file', "$T2Fwd/native-x86_64-windows-msvc.txt",
                         '-Dgtk=disabled', '-Dsdl=disabled', '-Ddefault_library=shared')
     }
     $code = Invoke-NativeLogged -Exe $PythonExe -Arguments $mesonArgs -LogFile (Join-Path $LogDir 'meson-setup.log')
@@ -294,8 +304,9 @@ $ninjaPath = Join-Path $buildDir 'build.ninja'
 if (Test-Path -LiteralPath $ninjaPath) {
     $ninjaTxt = Get-Content -LiteralPath $ninjaPath -Raw
     $repoArg  = '"-I' + ($Src -replace '\\','/') + '/include"'
-    $before = $repoArg + ' "-ID:/aemu36/base/include" "-ID:/aemu36/host-common/include"'
-    $after  = '"-ID:/aemu36/base/include" "-ID:/aemu36/host-common/include" ' + $repoArg
+    $aemuBefore = '"-I' + ($AemuSrc -replace '\\','/') + '/base/include" "-I' + ($AemuSrc -replace '\\','/') + '/host-common/include"'
+    $before = $repoArg + ' ' + $aemuBefore
+    $after  = $aemuBefore + ' ' + $repoArg
     if ($ninjaTxt.Contains($before)) {
         Set-Content -LiteralPath $ninjaPath -Value $ninjaTxt.Replace($before, $after) -NoNewline
         Write-Host 'T1: build.ninja include order patched (aemu36 first)' -ForegroundColor Green
@@ -306,7 +317,7 @@ if (Test-Path -LiteralPath $ninjaPath) {
 # 3.14 (WSL mingw build) -> SocketAddressList dropped from sockets module.
 # Copy the known-good generated qapi sources from the mingw build, then touch
 # them so ninja does not regenerate the broken variant.
-$mingwQapi = 'F:\WorkBuddy\WSArebuild\MSVC-PATH-TICKETS\work\T1\mingw-qapi'
+$mingwQapi = if ($env:MINGW_QAPI_DIR) { $env:MINGW_QAPI_DIR } else { Join-Path $Root 'mingw-qapi' }
 $msvcQapi  = Join-Path $buildDir 'qapi'
 if (Test-Path -LiteralPath $mingwQapi) {
     # Fresh builddirs have no qapi/ until ninja generates into it; cp would
@@ -356,5 +367,5 @@ Write-Host 'T1: done. Deliverables in work\T1 (REPORT.md, patches\, logs\).' -Fo
 
 # 构建完自动重嵌 DPI 清单（mt.exe 会重写资源、清单会丢；丢了窗口客户区就不是 1280x720，
 # 表现为"只有左上角一块画面"）。这条以前靠人记，漏过两次，所以挂在这里强制跑。
-$setdpi = 'F:\WorkBuddy\WSArebuild\output\p0\setdpi.ps1'
-if ($Arch -eq 'x64' -and (Test-Path $setdpi)) { & $setdpi }
+$setdpi = Join-Path (Split-Path -Parent $PSScriptRoot) 'mainline\setdpi.ps1'
+if ($Arch -eq 'x64' -and (Test-Path $setdpi)) { & $setdpi -Exe (Join-Path $buildDir $ExeName) }

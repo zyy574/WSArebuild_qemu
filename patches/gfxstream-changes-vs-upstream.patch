@@ -1117,7 +1117,7 @@ index fe04628..b7bba89 100644
 + * written to m1-full-%03d.bmp, up to kP0SeriesFrames, then the request is
 + * removed.  A single-frame trigger can never land on a transient animation
 + * frame (shade drag, Recents), which is exactly where the app used to flash. */
-+const char* kP0DumpRequestPath = "F:/WorkBuddy/WSArebuild/output/p0/log/m1-dump.req";
++const char* kP0DumpRequestPath = "<workspace>/output/p0/log/m1-dump.req";
 +constexpr int kP0SeriesFrames = 90;
 +
 +int p0DumpSeries() {
@@ -1323,7 +1323,7 @@ index fe04628..b7bba89 100644
 +    p0tDraw = std::chrono::steady_clock::now();
 +
 +    if (p0M1LogEnabled() && t->presented == 30 && getenv("P0_MULTI_DUMP")) {
-+        p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/multi-disp.bmp",
++        p0DumpWindowBmp("<workspace>/output/p0/log/multi-disp.bmp",
 +                        (int)t->width, (int)t->height);
 +    }
 +    s_egl.eglSwapBuffers(sg->mDisplay, sg->mSurface);
@@ -1720,10 +1720,10 @@ index fe04628..b7bba89 100644
 +        if (p0Series >= 0) {
 +            char path[512];
 +            snprintf(path, sizeof(path),
-+                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-full-%03d.bmp", p0Series);
++                     "<workspace>/output/p0/log/m1-full-%03d.bmp", p0Series);
 +            p0DumpWindowBmp(path, frameW, frameH);
 +        } else {
-+            p0DumpWindowBmp("F:/WorkBuddy/WSArebuild/output/p0/log/m1-full.bmp", frameW, frameH);
++            p0DumpWindowBmp("<workspace>/output/p0/log/m1-full.bmp", frameW, frameH);
 +        }
 +        s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
 +    }
@@ -1830,7 +1830,7 @@ index fe04628..b7bba89 100644
 +        if (p0M1PngEnabled() && t.presented == kP0DumpFrame) {
 +            char path[512];
 +            snprintf(path, sizeof(path),
-+                     "F:/WorkBuddy/WSArebuild/output/p0/log/m1-win-%llx.bmp",
++                     "<workspace>/output/p0/log/m1-win-%llx.bmp",
 +                     (unsigned long long)t.hwnd);
 +            p0WantFullDump.store(true);
 +            p0DumpWindowBmp(path, (int)t.width, (int)t.height);

@@ -162,7 +162,7 @@ arm64 guest 的支持需先行探查），ksud 用 ksud-aarch64，
 
 ## 2026-12-16 00:52 主线转正记录
 
-- 改前备份：`H://WSA-Rebuild-Backups//2026-12-16-mainline-api36-before-gsi-promote//`
+- 改前备份：`<backup-dir>`
   （`output\p0\api36` 全量 9.237GB/554 文件 + `output\p0\p0mgr\bin\x64`，含 `BACKUP-MANIFEST.txt` 与关键文件 SHA256）。
 - 转正内容：`api36` 规范路径替换为 GSI/KSU 产物——`sdk\system-images\android-36\default\x86_64\system.img`
   ← 分支 GSI system.img；`vendor-patched120.img` ← 分支 vendor.img；`initrd-36s3` ← 分支 initrd.img；

@@ -1,50 +1,26 @@
-# deps-src — 依赖源码清单（MSVC 路线统一预下载）
+# third_party/deps — dependency source archives
 
-> 本目录为 MSVC(clang-cl) 路线各工单（T1–T4）**统一预下载**的第三方依赖源码。
-> 工单执行时：把需要的 tar 包**拷贝到自己的 `work\<工单>\` 目录再解压/编译**，不要原地改这里。
-> 版本策略：**能用官方 emu-36-1 pin 就用官方 pin**；官方无显式 pin 的用 A03（mingw 路线已验证）版本。
+Pre-downloaded source archives used by the MSVC/clang-cl build (`host/scripts/deps/`).
+The archives are unmodified upstream release tarballs. The full license texts are also collected under
+`LICENSES/third-party/` for convenience.
 
-## 已下载（8 个，均为真实源码包）
+| Archive | Version | Upstream | SHA-256 | License | License text |
+| --- | --- | --- | --- | --- | --- |
+| `glib-2.88.0.tar.xz` | 2.88.0 | https://download.gnome.org/sources/glib/2.88/glib-2.88.0.tar.xz | `3546251ccbb3744d4bc4eb48354540e1f6200846572bab68e3a2b7b2b64dfd07` | LGPL-2.1-or-later (plus other licenses for some files) | `LICENSES/third-party/glib-2.88.0/` |
+| `pixman-0.46.4.tar.gz` | 0.46.4 | https://www.cairographics.org/releases/pixman-0.46.4.tar.gz | `d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c` | MIT | `LICENSES/third-party/pixman-0.46.4/` |
+| `pixman-0.34.0.tar.gz` | 0.34.0 | https://www.cairographics.org/releases/pixman-0.34.0.tar.gz | `21b6b249b51c6800dc9553b65106e1e37d0e25df942c90531d4c3997aa20a88e` | MIT | `LICENSES/third-party/pixman-0.34.0/` |
+| `libffi-3.5.2.tar.gz` | 3.5.2 | https://github.com/libffi/libffi/releases/download/v3.5.2/libffi-3.5.2.tar.gz | `f3a3082a23b37c293a4fcd1053147b371f2ff91fa7ea1b2a52e335676bac82dc` | MIT | `LICENSES/third-party/libffi-3.5.2/` |
+| `pcre2-10.46.tar.gz` | 10.46 | https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.46/pcre2-10.46.tar.gz | `8d28d7f2c3b970c3a4bf3776bcbb5adfc923183ce74bc8df1ebaad8c1985bd07` | BSD-3-Clause | `LICENSES/third-party/pcre2-10.46/` |
+| `zlib-1.3.1.tar.gz` | 1.3.1 | https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz | `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23` | zlib | `LICENSES/third-party/zlib-1.3.1/` |
+| `libpng-1.6.44.tar.gz` | 1.6.44 | https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.44.tar.gz | `0ef5b633d0c65f780c4fced27ff832998e71478c13b45dfb6e94f23a82f64f7c` | libpng | `LICENSES/third-party/libpng-1.6.44/` |
+| `lz4-1.10.0.tar.gz` | 1.10.0 | https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz | `537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b` | BSD-2-Clause | `LICENSES/third-party/lz4-1.10.0/` |
+| `libxml2-2.9.2.tar.gz` | 2.9.2 | https://github.com/GNOME/libxml2/archive/refs/tags/v2.9.2.tar.gz | `ba970d5e1bdd3b9da8971aec2dec4a1b79688b11d4a13699f26c445c647e1583` | MIT | `LICENSES/third-party/libxml2-2.9.2/` |
 
-| 文件 | 版本 | 用途 | 用于工单 | 版本来源 |
-|---|---|---|---|---|
-| `glib-2.88.0.tar.xz` | 2.88.0 | QEMU 依赖（GObject/GIO） | T1,T2 | A03 已验证（官方无显式 pin） |
-| `pixman-0.46.4.tar.gz` | 0.46.4 | QEMU 依赖（像素） | T1,T2 | **改为与已验证 mingw 一致**（原 0.34.0 官方 pin 已备份到 `H:\WSA-Rebuild-Backups\MSVC-PATH-T2-pixman-0.34`；0.46.4 源码在 `work\T2\src\pixman-0.46.4.tar.gz`，用 meson 编） |
-| `libffi-3.5.2.tar.gz` | 3.5.2 | glib 依赖（FFI） | T2 | A03 已验证 |
-| `pcre2-10.46.tar.gz` | 10.46 | glib 依赖（正则） | T2 | A03 已验证 |
-| `zlib-1.3.1.tar.gz` | 1.3.1 | QEMU/gfxstream 压缩 | T1,T2,T3 | 稳定版 |
-| `libpng-1.6.44.tar.gz` | 1.6.44 | gfxstream 图像 | T2,T3 | 稳定版 |
-| `lz4-1.10.0.tar.gz` | 1.10.0 | gfxstream/android-emu 压缩 | T2,T3 | 稳定版 |
-| `libxml2-2.9.2.tar.gz` | 2.9.2 | gfxstream/android-emu 配置解析 | T2,T3,T4 | **官方 emu-36-1 pin**（emu-libxml2-config.cmake） |
+Notes:
 
-下载来源：glib→download.gnome.org；pixman→cairographics.org；libffi/pcre2/zlib/libpng/lz4→github releases；libxml2→github GNOME/libxml2 tag v2.9.2。
-
-## 明确**不需要**下载的
-
-| 依赖 | 原因 |
-|---|---|
-| **libuuid / util-linux** | 官方 `emu-uuid-config.cmake`：Windows 用系统 `rpcrt4`（UuidCreate），无需第三方库 |
-| **protobuf** | T4 用官方 `stubs/gfxstream-stubs.cpp` 桩掉 crashpad/protobuf 长尾；如确需再单独下 |
-| **SDL2** | headless 运行不需要 UI；如做有界面再下 |
-| **swiftshader / ANGLE / vulkan** | 运行时渲染库；运行 bin 已有 libEGL/libGLESv2/libgallium_wgl/opengl32，构建期 `AEMU_LIBS_ONLY` 不需要 |
-
-## 已在本地、无需下载的源码/资源（工单直接引用，只读拷贝）
-
-| 资源 | 路径 |
-|---|---|
-| QEMU 11 源（mingw 构建树） | WSL `/home/zyy/ex5/qemu-src-x64`；或 `F:\WorkBuddy\WSArebuild\qemu-src` |
-| gfxstream gs36 | `D:\gs36` |
-| aemu36 | `D:\aemu36` |
-| abseil36 | `D:\abseil36` |
-| emufork（emu-36-1） | `F:\WorkBuddy\WSArebuild\output\emufork` |
-| flatbuffers 头 | WSL `/mnt/d/flatbuffers/include` |
-| host-common 头（opengles.h 等） | `D:\gs36\host\gl\gl-host-common\include\host-common\opengles.h`、`D:\aemu36\host-common\include\host-common\vm_operations.h` |
-| clang-cl + Windows SDK | 已装 VS 2022/18 + Win SDK 26100 |
-| cmake / ninja / python | 已装 |
-
-## 校验
-
-```bash
-# 在 WSL 里可这样复核（应全部为 gzip/xz 压缩数据，非 HTML）
-file *.tar.gz *.tar.xz
-```
+- `pixman-0.34.0` is the official Android Emulator 36.1 pin used by `build_deps.ps1`; `build_pixman46.ps1`
+  upgrades the sysroot to `pixman-0.46.4` (the final version linked by the mainline build).
+- Not required for the headless x64 build: SDL2, protobuf, libuuid (Windows `rpcrt4` is used instead),
+  SwiftShader/ANGLE/Vulkan (runtime renderer libraries come from the official emulator package or are built separately).
+- Build scripts expect this directory as `DEPS_SOURCE_DIR` (the default when run from the repository).
+- To verify the archives, compare `Get-FileHash -Algorithm SHA256` (PowerShell) or `sha256sum` against the table above.

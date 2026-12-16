@@ -15,7 +15,8 @@
 
 param([int]$Port = 7002, [int]$ConnectTimeoutSec = 70)
 
-$logDir = 'F:\WorkBuddy\WSArebuild\output\p0\log'
+$logDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'log'
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
 $report = Join-Path $logDir 'wifi-prep-report.txt'
 function Log($s) { Add-Content -Path $report -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $s) }
 Set-Content -Path $report -Value 'wifi-prep start'

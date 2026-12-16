@@ -18,7 +18,7 @@
 # Companion to make-gsi-branch.ps1. Idempotent.
 # Prereqs: WSL with debugfs/e2fsck (e2fsprogs).
 set -eu
-REPO=/mnt/f/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu
+REPO=${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/branches/gsi-ksu
 V=$REPO/image/vendor.img
 VPART_SIZE=101711872
 STAGE=$(mktemp -d)

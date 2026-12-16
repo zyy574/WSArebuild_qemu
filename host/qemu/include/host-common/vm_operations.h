@@ -5,4 +5,4 @@
  * 并跳到 0 执行（0xC0000005 / ExceptionInformation=[8,0]）。
  * 版本统一：一律用官方这份。改动见交付-P0-阶段3-P3.4。
  */
-#include "D:/aemu36/host-common/include/host-common/vm_operations.h"
+#include <host-common/vm_operations.h>

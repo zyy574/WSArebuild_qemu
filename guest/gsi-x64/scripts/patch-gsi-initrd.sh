@@ -11,7 +11,7 @@
 # Modules, bootconfig trailer ([blob][size][csum]["#BOOTCONFIG\n"]) preserved.
 # Idempotent. Prereqs: WSL with lz4, python3.
 set -eu
-REPO=/mnt/f/WorkBuddy/WSArebuild/output/p0/branches/gsi-ksu
+REPO=${WSAREBUILD_ROOT:?set WSAREBUILD_ROOT}/output/p0/branches/gsi-ksu
 python3 - "$REPO" <<'PYEOF'
 import os, struct, subprocess, sys
 repo = sys.argv[1]

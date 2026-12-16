@@ -9,13 +9,17 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 
-#define P0_GFX_LOG "F:/WorkBuddy/WSArebuild/output/p0/log/p0-gfxstream.txt"
+#define P0_GFX_LOG "p0-gfxstream.txt"
 
 static FILE *p0_gfx_log(void)
 {
     static FILE *f;
     if (!f) {
-        f = fopen(P0_GFX_LOG, "w");
+        const char *dir = getenv("WSAREBUILD_LOG_DIR");
+        char path[1024];
+        if (!dir || !*dir) dir = "log";
+        snprintf(path, sizeof(path), "%s/%s", dir, P0_GFX_LOG);
+        f = fopen(path, "w");
     }
     return f;
 }

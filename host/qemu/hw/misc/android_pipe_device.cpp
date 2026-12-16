@@ -233,7 +233,14 @@ static void* goldfish_pipe_lookup_by_id_wrapper(int id) {
  * 不做任何渲染，只把 open/recv/send 记到文件。 */
 namespace {
 static FILE* p0_probe_log() {
-    static FILE* f = fopen("F:\\WorkBuddy\\WSArebuild\\output\\p0\\log\\p0-pipe-probe.txt", "a");
+    static FILE* f = NULL;
+    if (!f) {
+        const char* dir = getenv("WSAREBUILD_LOG_DIR");
+        char path[1024];
+        if (!dir || !*dir) dir = "log";
+        snprintf(path, sizeof(path), "%s/p0-pipe-probe.txt", dir);
+        f = fopen(path, "a");
+    }
     return f;
 }
 static void p0_probe(const char* fmt, ...) {

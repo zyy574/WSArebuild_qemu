@@ -179,6 +179,6 @@ t2-meson 0.34.0 1.3.1        ← g_strconcat + pixman + zlib 全部真实调用
 
 - **pixman 0.34.0 → 0.46.4**：应用户要求"与已验证的 mingw 一致"（mingw 路线实测用 0.46.4 + QEMU 11 无问题；QEMU 11 meson 仅要求 `pixman-1 >= 0.21.8`，0.46.4 满足）。
   - 用 meson（`-Ddefault-library=static -Db_vscrt=mt -Dmmx=disabled -Dsse2/SSSE3=enabled`）编 0.46.4，产物 `pixman-1.lib`（COFF）替换 sysroot。
-  - 0.34 已备份到 `H:\WSA-Rebuild-Backups\MSVC-PATH-T2-pixman-0.34`。
+  - 0.34 已备份到 `<backup-dir>`。
   - 复跑 smoke：`pixman=0.46.4 ... SMOKE OK`。
   - 脚本：`work\T2\build_pixman46.ps1`（可复跑）。

@@ -14,8 +14,12 @@
 # 所以它自己把自检结果写进 log\wifi-prep-report.txt。
 
 param([int]$Port = 7202, [int]$ConnectTimeoutSec = 70)
+$WsarRoot = if ($env:WSAREBUILD_ROOT) { $env:WSAREBUILD_ROOT.TrimEnd('\','/') } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path.TrimEnd('\','/') }
+$WsarFwd  = $WsarRoot -replace '\\','/'
+$WsarWsl  = $env:WSAREBUILD_ROOT_WSL
+if (-not $WsarWsl) { $WsarWsl = ($WsarFwd -replace '^([A-Za-z]):', '/mnt/$1').ToLower() }
 
-$logDir = 'F:\WorkBuddy\WSArebuild\output\p0\branches\gsi-ksu\log'
+$logDir = '$WsarRoot\output\p0\branches\gsi-ksu\log'
 $report = Join-Path $logDir 'wifi-prep-report.txt'
 function Log($s) { Add-Content -Path $report -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $s) }
 Set-Content -Path $report -Value 'wifi-prep start'

@@ -10,7 +10,8 @@ Usage: python deploy-hostime.py [--serial-port 7202] [--apk path]
 import argparse, os, re, socket, subprocess, sys, time
 
 BRANCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEF_APK = r"F:\WorkBuddy\WSArebuild\output\p0\hostime\hostime.apk"
+_WSAR = os.environ.get("WSAREBUILD_ROOT") or os.path.abspath(os.path.join(BRANCH, "..", "..", ".."))
+DEF_APK = os.path.join(_WSAR, "output", "p0", "hostime", "hostime.apk")
 
 def main():
     ap = argparse.ArgumentParser()

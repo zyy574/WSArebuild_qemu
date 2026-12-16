@@ -18,7 +18,7 @@ extern "C" {
 #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
 }
 
-#define P0_GFX_LOG2 "F:/WorkBuddy/WSArebuild/output/p0/log/p0-renderer-bind.txt"
+#define P0_GFX_LOG2 "p0-renderer-bind.txt"
 
 #define LIST_STREAM_RENDERER_API(f) \
     f(stream_renderer_init) \
@@ -54,7 +54,13 @@ static struct stream_renderer_funcs s_render;
 static FILE *p0_log(void)
 {
     static FILE *f;
-    if (!f) f = fopen(P0_GFX_LOG2, "w");
+    if (!f) {
+        const char *dir = getenv("WSAREBUILD_LOG_DIR");
+        char path[1024];
+        if (!dir || !*dir) dir = "log";
+        snprintf(path, sizeof(path), "%s/%s", dir, P0_GFX_LOG2);
+        f = fopen(path, "w");
+    }
     return f;
 }
 #define P0F(...) do { FILE *f_ = p0_log(); if (f_) { fprintf(f_, __VA_ARGS__); fflush(f_); } } while (0)
