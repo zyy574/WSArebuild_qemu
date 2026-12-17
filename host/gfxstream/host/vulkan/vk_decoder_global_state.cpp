@@ -1852,8 +1852,13 @@ class VkDecoderGlobalState::Impl {
 
     void FilterPhysicalDevicesLocked(VkInstance instance, VulkanDispatch* vk,
                                      std::vector<VkPhysicalDevice>& toFilterPhysicalDevices) {
-        if (m_vkEmulation->supportsGetPhysicalDeviceProperties2()) {
-            const auto emulationPhysicalDeviceUuid = *m_vkEmulation->getDeviceUuid();
+        const auto emulationPhysicalDeviceUuidOpt =
+            (m_vkEmulation->supportsGetPhysicalDeviceProperties2() &&
+             m_vkEmulation->supportsPhysicalDeviceIDProperties())
+                ? m_vkEmulation->getDeviceUuid()
+                : std::nullopt;
+        if (emulationPhysicalDeviceUuidOpt) {
+            const auto emulationPhysicalDeviceUuid = *emulationPhysicalDeviceUuidOpt;
 
             PFN_vkGetPhysicalDeviceProperties2KHR getPhysdevProps2Func =
                 vk_util::getVkInstanceProcAddrWithFallback<

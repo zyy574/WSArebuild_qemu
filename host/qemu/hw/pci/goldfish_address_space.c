@@ -1263,5 +1263,12 @@ uint64_t goldfish_address_space_get_phys_addr_start_locked(void)
 
 uint32_t goldfish_address_space_get_guest_page_size(void)
 {
+    /* During machine init (e.g. ARM64 virt gfxstream Vulkan setup), the
+     * goldfish_address_space PCI device is not realized yet and
+     * s_current_state is NULL. Use the default guest page size until the
+     * device realizes and exposes its real register value. */
+    if (!s_current_state) {
+        return DEFAULT_GUEST_PAGE_SIZE;
+    }
     return s_current_state->registers.guest_page_size;
 }

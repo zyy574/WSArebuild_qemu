@@ -42,9 +42,28 @@
 #define P0_GFX_HOST_LOG "p0-gfx-host.txt"
 #endif
 
+/* Crash/log directory: prefer P0_GFX_HOST_LOG's parent directory (so packaged
+ * runs outside the build tree still write p0-crash.txt next to the host log),
+ * falling back to WSAREBUILD_LOG_DIR or relative "log". */
 static const char* p0LogDir() {
-    const char* d = getenv("WSAREBUILD_LOG_DIR");
-    return (d && *d) ? d : "log";
+    static char dir[1024] = {0};
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        const char* lp = getenv("P0_GFX_HOST_LOG");
+        if (lp && *lp) {
+            snprintf(dir, sizeof(dir), "%s", lp);
+            char* s1 = strrchr(dir, '\\');
+            char* s2 = strrchr(dir, '/');
+            char* s = (s1 > s2) ? s1 : s2;
+            if (s) *s = '\0';
+        }
+        if (!dir[0]) {
+            const char* d = getenv("WSAREBUILD_LOG_DIR");
+            snprintf(dir, sizeof(dir), "%s", (d && *d) ? d : "log");
+        }
+    }
+    return dir;
 }
 static FILE *s_p0log;
 /* P0_GFX_HOST_LOG overrides the default log file; WSAREBUILD_LOG_DIR selects its directory. */
