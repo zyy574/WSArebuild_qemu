@@ -168,6 +168,7 @@ class VkEmulation {
     bool createResourcesWithRequirementsEnabled() const;
 
     bool supportsExternalMemoryCapabilities() const;
+    bool hasInstanceExtension(const char* name) const;
     bool supportsExternalSemaphoreCapabilities() const;
     bool supportsExternalFenceCapabilities() const;
     bool supportsSurfaces() const;
@@ -428,6 +429,7 @@ class VkEmulation {
     };
 
     std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
+    VkImage getColorBufferImage(uint32_t colorBufferHandle);
     void* getColorBufferHostPointer(uint32_t colorBuffer);
 #ifdef __APPLE__
     MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBufferHandle);

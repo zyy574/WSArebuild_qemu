@@ -401,7 +401,7 @@ VkResult executeResourceImport(uint32_t handle,
             .pNext = nullptr,
             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
             .handle = rawHandle,
-            .name = L"",
+            .name = nullptr,
         };
 #elif defined(__ANDROID__)
         auto* ahb =

@@ -77,6 +77,40 @@ using gfxstream::base::UdmabufCreator;
 using gfxstream::host::GfxstreamFormat;
 using gfxstream::host::RepresentativeColorBufferMemoryTypeInfo;
 
+// Extensions that were promoted to Vulkan 1.1 core. Drivers often stop
+// advertising the extension names on 1.1+ while still supporting the
+// functionality; capability checks must accept the core version instead.
+static bool isVulkan11PromotedExtension(const char* name) {
+    return strcmp(name, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME) == 0;
+}
+
+static bool extensionAdvertised(const std::vector<VkExtensionProperties>& available, const char* name) {
+    for (const auto& ext : available) {
+        if (strcmp(ext.extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+static bool extensionsSupportedOrCore11(const std::vector<VkExtensionProperties>& available,
+                                        const std::vector<const char*>& required,
+                                        uint32_t apiVersion) {
+    const bool core11 = apiVersion >= VK_API_VERSION_1_1;
+    for (const char* name : required) {
+        if (extensionAdvertised(available, name)) continue;
+        if (core11 && isVulkan11PromotedExtension(name)) continue;
+        return false;
+    }
+    return true;
+}
+
 constexpr size_t kPageBits = 12;
 constexpr size_t kPageSize = 1u << kPageBits;
 
@@ -210,13 +244,18 @@ static std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<Externa
     }
 #if defined(_WIN32)
     auto myProcessHandle = GetCurrentProcess();
-    HANDLE res;
-    DuplicateHandle(myProcessHandle,
-                    static_cast<HANDLE>(
-                        reinterpret_cast<void*>(handleInfo->handle)),  // source process and handle
-                    myProcessHandle, &res,  // target process and pointer to handle
-                    0 /* desired access (ignored) */, true /* inherit */,
-                    DUPLICATE_SAME_ACCESS /* same access option */);
+    HANDLE res = nullptr;
+    BOOL dupOk = DuplicateHandle(
+        myProcessHandle,
+        static_cast<HANDLE>(
+            reinterpret_cast<void*>(handleInfo->handle)),  // source process and handle
+        myProcessHandle, &res,  // target process and pointer to handle
+        0 /* desired access (ignored) */, true /* inherit */,
+        DUPLICATE_SAME_ACCESS /* same access option */);
+    if (!dupOk) {
+        GFXSTREAM_ERROR("DuplicateHandle failed for external memory handle src=%p err=%lu",
+                        reinterpret_cast<void*>(handleInfo->handle), (unsigned long)GetLastError());
+    }
     return ExternalHandleInfo{
         .handle = reinterpret_cast<ExternalHandleType>(res),
         .streamHandleType = handleInfo->streamHandleType,
@@ -804,14 +843,29 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
     instanceExts.resize(instanceExtCount);
     gvk->vkEnumerateInstanceExtensionProperties(nullptr, &instanceExtCount, instanceExts.data());
 
+    uint32_t maxInstanceVersion = VK_VERSION_1_0;
+    if (gvk->vkEnumerateInstanceVersion) {
+        VkResult enumVersionRes = gvk->vkEnumerateInstanceVersion(&maxInstanceVersion);
+        if (enumVersionRes != VK_SUCCESS) {
+            maxInstanceVersion = VK_VERSION_1_0;
+        }
+    }
+    const uint32_t desiredInstanceApiVersion =
+        maxInstanceVersion >= VK_MAKE_VERSION(1, 1, 0) ? VK_MAKE_VERSION(1, 1, 0)
+                                                       : VK_VERSION_1_0;
+
     bool getPhysicalDeviceProperties2Supported =
-        vk_util::extensionsSupported(instanceExts, getPhysicalDeviceProperties2InstanceExtNames);
+        extensionsSupportedOrCore11(instanceExts, getPhysicalDeviceProperties2InstanceExtNames,
+                                    desiredInstanceApiVersion);
     bool externalMemoryCapabilitiesSupported = getPhysicalDeviceProperties2Supported &&
-        vk_util::extensionsSupported(instanceExts, externalMemoryInstanceExtNames);
+        extensionsSupportedOrCore11(instanceExts, externalMemoryInstanceExtNames,
+                                    desiredInstanceApiVersion);
     bool externalSemaphoreCapabilitiesSupported = getPhysicalDeviceProperties2Supported &&
-        vk_util::extensionsSupported(instanceExts, externalSemaphoreInstanceExtNames);
+        extensionsSupportedOrCore11(instanceExts, externalSemaphoreInstanceExtNames,
+                                    desiredInstanceApiVersion);
     bool externalFenceCapabilitiesSupported = getPhysicalDeviceProperties2Supported &&
-        vk_util::extensionsSupported(instanceExts, externalFenceInstanceExtNames);
+        extensionsSupportedOrCore11(instanceExts, externalFenceInstanceExtNames,
+                                    desiredInstanceApiVersion);
     bool surfaceSupported = vk_util::extensionsSupported(instanceExts, surfaceInstanceExtNames);
 #if defined(__APPLE__)
     const std::string vulkanIcd = gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD");
@@ -854,28 +908,25 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
                           VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
 
+    // Only request extension names the driver actually advertises. When the
+    // extension is promoted to Vulkan 1.1 core, the loader/driver may omit its
+    // name from the advertised list; the core functionality is still available.
+    auto addInstanceExtIfAdvertised = [&](const char* name) {
+        if (extensionAdvertised(instanceExts, name)) {
+            selectedInstanceExtensionNames.emplace(name);
+        }
+    };
     if (getPhysicalDeviceProperties2Supported) {
-        for (auto extension : getPhysicalDeviceProperties2InstanceExtNames) {
-            selectedInstanceExtensionNames.emplace(extension);
-        }
+        addInstanceExtIfAdvertised(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     }
-
-    if (externalSemaphoreCapabilitiesSupported) {
-        for (auto extension : externalMemoryInstanceExtNames) {
-            selectedInstanceExtensionNames.emplace(extension);
-        }
-    }
-
-    if (externalFenceCapabilitiesSupported) {
-        for (auto extension : externalSemaphoreInstanceExtNames) {
-            selectedInstanceExtensionNames.emplace(extension);
-        }
-    }
-
     if (externalMemoryCapabilitiesSupported) {
-        for (auto extension : externalFenceInstanceExtNames) {
-            selectedInstanceExtensionNames.emplace(extension);
-        }
+        addInstanceExtIfAdvertised(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+    }
+    if (externalSemaphoreCapabilitiesSupported) {
+        addInstanceExtIfAdvertised(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
+    }
+    if (externalFenceCapabilitiesSupported) {
+        addInstanceExtIfAdvertised(VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME);
     }
 
     if (surfaceSupported) {
@@ -909,21 +960,12 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
     instCi.enabledExtensionCount = static_cast<uint32_t>(selectedInstanceExtensionNamesC.size());
     instCi.ppEnabledExtensionNames = selectedInstanceExtensionNamesC.data();
 
-    // Can we know instance version early?
-    uint32_t maxInstanceVersion = VK_VERSION_1_0;
-    if (gvk->vkEnumerateInstanceVersion) {
-        VkResult res = gvk->vkEnumerateInstanceVersion(&maxInstanceVersion);
-        GFXSTREAM_DEBUG("Global loader has instance version = %d.%d.%d",
+    // Instance version was queried above, before instance extension gating.
+    GFXSTREAM_DEBUG("Global loader has instance version = %d.%d.%d",
                     VK_API_VERSION_MAJOR(maxInstanceVersion),
                     VK_API_VERSION_MINOR(maxInstanceVersion),
                     VK_API_VERSION_PATCH(maxInstanceVersion));
-        if (VK_SUCCESS == res) {
-            if (maxInstanceVersion >= VK_MAKE_VERSION(1, 1, 0)) {
-                GFXSTREAM_DEBUG("global loader has vkEnumerateInstanceVersion returning >= 1.1.");
-                appInfo.apiVersion = VK_MAKE_VERSION(1, 1, 0);
-            }
-        }
-    }
+    appInfo.apiVersion = desiredInstanceApiVersion;
 #ifdef CONFIG_AEMU
     // This probably won't work for any vulkan apps, and should not be chosen with the auto gpu
     // selection system, but provide a warning in case the user enforces an old vulkan driver.
@@ -1089,9 +1131,11 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
             ExternalMemory::getDeviceExtensionsForMode(
                 deviceInfos[i].externalMemoryMode, externalMemoryDeviceExtNames);
 
+            const uint32_t devApiVersion = deviceInfos[i].physdevProps.apiVersion;
             deviceInfos[i].supportsExternalMemoryExport =
                 deviceInfos[i].supportsExternalMemoryImport =
-                    vk_util::extensionsSupported(deviceExts, externalMemoryDeviceExtNames);
+                    extensionsSupportedOrCore11(deviceExts, externalMemoryDeviceExtNames,
+                                                devApiVersion);
 
             // External memory export not supported by VK_QNX_external_memory_screen_buffer
             if (deviceInfos[i].externalMemoryMode == ExternalMemory::Mode::QnxScreenBuffer) {
@@ -1407,7 +1451,11 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         emulation->appendExternalMemoryModeDeviceExtensions(externalMemoryDeviceExtNames);
 
         for (auto extension : externalMemoryDeviceExtNames) {
-            selectedDeviceExtensionNames.emplace(extension);
+            // Extensions promoted to Vulkan 1.1 core may be omitted by drivers.
+            // Do not request unadvertised names or device creation will fail.
+            if (extensionAdvertised(emulation->mDeviceInfo.extensions, extension)) {
+                selectedDeviceExtensionNames.emplace(extension);
+            }
         }
     }
 
@@ -1846,6 +1894,13 @@ bool VkEmulation::supportsGetPhysicalDeviceProperties2() const {
 
 bool VkEmulation::supportsExternalMemoryCapabilities() const {
     return mInstanceSupportsExternalMemoryCapabilities;
+}
+
+bool VkEmulation::hasInstanceExtension(const char* name) const {
+    for (const auto& ext : mInstanceExtensions) {
+        if (strcmp(ext.extensionName, name) == 0) return true;
+    }
+    return false;
 }
 
 bool VkEmulation::supportsExternalSemaphoreCapabilities() const {
@@ -4733,6 +4788,13 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
     VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
 
     return true;
+}
+
+VkImage VkEmulation::getColorBufferImage(uint32_t colorBufferHandle) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!infoPtr) return VK_NULL_HANDLE;
+    return infoPtr->image;
 }
 
 std::optional<ExternalHandleInfo> VkEmulation::dupColorBufferExtMemoryHandle(

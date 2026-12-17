@@ -8984,6 +8984,26 @@ class VkDecoderGlobalState::Impl {
             return planResult;
         }
 
+        // Mesa Dozen requires VkMemoryDedicatedAllocateInfo when importing an
+        // external handle that was exported from a dedicated allocation (e.g.
+        // a ColorBuffer's Vulkan backing). The gfxstream guest driver does not
+        // send dedicated info for ColorBuffer imports, so supply it here using
+        // the exporting ColorBuffer's image.
+        if (const auto* icb = vk_find_struct<VkImportColorBufferGOOGLE>(pAllocateInfo);
+            icb && allocInputs.importedColorBufferInfo &&
+            allocInputs.importedColorBufferInfo->dedicatedAllocation &&
+            !plan.dedicatedAllocInfo) {
+            VkImage cbImage = m_vkEmulation->getColorBufferImage(icb->colorBuffer);
+            if (cbImage != VK_NULL_HANDLE) {
+                plan.dedicatedAllocInfo = VkMemoryDedicatedAllocateInfo{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                    .pNext = nullptr,
+                    .image = cbImage,
+                    .buffer = VK_NULL_HANDLE,
+                };
+            }
+        }
+
         // Stage 3: Execute the chosen strategy (materialize OS backing/handles) and allocate.
         EmulationExternalMemoryProvider provider(m_vkEmulation, device, vk);
         VkResult execResult =
@@ -12954,15 +12974,19 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        if (m_vkEmulation->supportsExternalMemoryCapabilities()) {
+        if (m_vkEmulation->supportsExternalMemoryCapabilities() &&
+            m_vkEmulation->hasInstanceExtension(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME)) {
             res.push_back(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->supportsExternalSemaphoreCapabilities()) {
+        if (m_vkEmulation->supportsExternalSemaphoreCapabilities() &&
+            m_vkEmulation->hasInstanceExtension(
+                VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME)) {
             res.push_back(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->supportsExternalFenceCapabilities()) {
+        if (m_vkEmulation->supportsExternalFenceCapabilities() &&
+            m_vkEmulation->hasInstanceExtension(VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME)) {
             res.push_back(VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME);
         }
 
