@@ -65,9 +65,10 @@ bool AgentClient::EnsureConnected(int timeoutMs) {
     return true;
 }
 
-bool AgentClient::List(std::vector<CatalogApp>& apps, std::string& err, int timeoutMs) {
+bool AgentClient::List(std::vector<CatalogApp>& apps, std::string& err, int timeoutMs, bool force) {
     apps.clear();
     err.clear();
+    bool sendForce = force;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (closing_.load()) {
             err = "agent stopping";
@@ -79,7 +80,7 @@ bool AgentClient::List(std::vector<CatalogApp>& apps, std::string& err, int time
             for (int i = 0; i < 10 && !closing_.load(); ++i) Sleep(500);  // 断线后 5s 重连，可中断
             continue;
         }
-        if (!conn_.SendFrame("LIST")) {
+        if (!conn_.SendFrame(sendForce ? "LIST_FORCE" : "LIST")) {
             conn_.Close();
             err = "agent send failed";
             continue;
@@ -97,6 +98,12 @@ bool AgentClient::List(std::vector<CatalogApp>& apps, std::string& err, int time
         }
         if (j["error"].asStr() != "") {
             err = j["error"].asStr();
+            /* Older guest APK only knows LIST: transparently fall back so
+             * a mixed manager/agent pair still works. */
+            if (sendForce && err == "unknown request") {
+                sendForce = false;
+                continue;
+            }
             return false;
         }
         for (const auto& a : j["apps"].arr()) {
@@ -108,7 +115,8 @@ bool AgentClient::List(std::vector<CatalogApp>& apps, std::string& err, int time
             if (!b64.empty() && !Base64Decode(b64, ca.iconPng)) ca.iconPng.clear();
             if (!ca.pkg.empty()) apps.push_back(std::move(ca));
         }
-        Logf("AGENT LIST ok apps=%zu count=%d", apps.size(), j["count"].asInt((int)apps.size()));
+        Logf("AGENT %s ok apps=%zu count=%d", sendForce ? "LIST_FORCE" : "LIST", apps.size(),
+             j["count"].asInt((int)apps.size()));
         return true;
     }
     return false;

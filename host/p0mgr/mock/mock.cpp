@@ -113,7 +113,8 @@ void AgentConnThread(SOCKET c) {
     while (SockReadFrame(c, frame)) {
         Json j;
         std::string resp;
-        if (frame == "LIST") {
+        if (frame == "LIST" || frame == "LIST_FORCE") {
+            const bool force = frame == "LIST_FORCE";
             Json o = Json::Obj();
             Json arr = Json::Arr();
             for (int i = 0; i < p0mock::kMockAppCount; ++i) {
@@ -128,7 +129,7 @@ void AgentConnThread(SOCKET c) {
             o.set("apps", std::move(arr));
             o.set("count", Json::Num(p0mock::kMockAppCount));
             resp = o.dump();
-            Trace("agent", "LIST", Json::Obj(), "ok");
+            Trace("agent", force ? "LIST_FORCE" : "LIST", Json::Obj(), "ok");
         } else if (frame == "PING") {
             resp = "PONG";
             Trace("agent", "PING", Json::Obj(), "ok");

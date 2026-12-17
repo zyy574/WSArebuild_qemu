@@ -92,7 +92,7 @@ public:
 
     void PostLaunch(const std::string& pkg);
     void PostClose(const std::string& pkg);
-    void PostRefreshCatalog();
+    void PostRefreshCatalog(bool force = false);
     void PostStartInstance();
     void PostStopInstance();
     void PostRestartInstance();

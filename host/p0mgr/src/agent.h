@@ -25,8 +25,9 @@ public:
         port_ = port;
     }
     /* 90s: the agent's first (cold) catalog build renders every icon and
-     * can take tens of seconds; later calls hit its 120s cache. */
-    bool List(std::vector<CatalogApp>& apps, std::string& err, int timeoutMs = 90000);
+     * can take tens of seconds. force=true sends LIST_FORCE to bypass the
+     * guest cache (falls back to LIST for older guests). */
+    bool List(std::vector<CatalogApp>& apps, std::string& err, int timeoutMs = 90000, bool force = false);
 
     void Close() { conn_.Close(); }
     /* Interrupt an in-flight accept()/LIST from another thread so GUI close

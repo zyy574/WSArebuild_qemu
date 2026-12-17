@@ -137,6 +137,16 @@ void Engine::Stop() {
     ctl_.Close();
 }
 
+static bool SameCatalog(const std::vector<CatalogApp>& a, const std::vector<CatalogApp>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].pkg != b[i].pkg || a[i].label != b[i].label ||
+            a[i].component != b[i].component || a[i].iconPng != b[i].iconPng)
+            return false;
+    }
+    return true;
+}
+
 void Engine::Enqueue(TaskKind k, const std::string& arg) {
     {
         std::lock_guard<std::mutex> g(qmu_);
@@ -149,6 +159,17 @@ void Engine::Enqueue(TaskKind k, const std::string& arg) {
         if (k == TaskKind::Launch) {
             for (const auto& t : q_)
                 if (t.kind == TaskKind::Launch && t.arg == arg) return;
+        }
+        /* Coalesce catalog refreshes: rapid clicks while one is in flight
+         * leave at most one pending trailing refresh; a forced request
+         * upgrades an already-queued normal refresh. */
+        if (k == TaskKind::Refresh) {
+            for (auto& t : q_) {
+                if (t.kind == TaskKind::Refresh) {
+                    if (arg == "1") t.arg = "1";
+                    return;
+                }
+            }
         }
         q_.push_back(Task{k, arg});
     }
@@ -167,7 +188,7 @@ void Engine::PostLaunch(const std::string& pkg) {
     Enqueue(TaskKind::Launch, pkg);
 }
 void Engine::PostClose(const std::string& pkg) { Enqueue(TaskKind::Close, pkg); }
-void Engine::PostRefreshCatalog() { Enqueue(TaskKind::Refresh); }
+void Engine::PostRefreshCatalog(bool force) { Enqueue(TaskKind::Refresh, force ? "1" : ""); }
 void Engine::PostInstallApk(const std::wstring& apkPath) {
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -560,19 +581,23 @@ void Engine::Handle(const Task& t) {
                 if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
                 break;
             }
+            const bool force = (t.arg == "1");
             std::vector<CatalogApp> apps;
             std::string err;
-            if (agent_.List(apps, err)) {
+            if (agent_.List(apps, err, 90000, force)) {
+                bool changed = false;
                 {
                     std::lock_guard<std::mutex> g(mu_);
-                    for (auto& a : apps) {
-                        CatalogStore::WriteIcons(a.pkg, a.iconPng);
-                        state_.emplace(a.pkg, AppRuntime{});
-                    }
-                    apps_ = apps;
+                    changed = !SameCatalog(apps_, apps);
+                    for (auto& a : apps) state_.emplace(a.pkg, AppRuntime{});
+                    if (changed) apps_ = apps;
                 }
-                CatalogStore::Save(apps);
-                Logf("REFRESH ok apps=%zu", apps.size());
+                if (changed) {
+                    for (auto& a : apps) CatalogStore::WriteIcons(a.pkg, a.iconPng);
+                    CatalogStore::Save(apps);
+                }
+                Logf("REFRESH ok apps=%zu changed=%d force=%d", apps.size(), changed ? 1 : 0,
+                     force ? 1 : 0);
             } else {
                 Logf("REFRESH failed err=%s", err.c_str());
             }
@@ -1059,7 +1084,7 @@ void Engine::InstallApk(const std::string& pathUtf8) {
     }
     Logf("INSTALL success");
     notify();
-    PostRefreshCatalog();
+    PostRefreshCatalog(true);
 }
 
 // QMP 优雅关机（qemu 命令行 -qmp tcp:127.0.0.1:14466）；失败返回 false 供上层回退强杀
@@ -1328,15 +1353,18 @@ bool Engine::AttachAll() {
     std::vector<CatalogApp> apps;
     std::string err;
     if (agent_.List(apps, err)) {
+        bool changed = false;
         {
             std::lock_guard<std::mutex> g(mu_);
-            for (auto& a : apps) {
-                CatalogStore::WriteIcons(a.pkg, a.iconPng);
-                state_.emplace(a.pkg, AppRuntime{});
-            }
-            apps_ = apps;
+            changed = !SameCatalog(apps_, apps);
+            for (auto& a : apps) state_.emplace(a.pkg, AppRuntime{});
+            if (changed) apps_ = apps;
         }
-        CatalogStore::Save(apps);
+        if (changed) {
+            for (auto& a : apps) CatalogStore::WriteIcons(a.pkg, a.iconPng);
+            CatalogStore::Save(apps);
+        }
+        Logf("ATTACH catalog apps=%zu changed=%d", apps.size(), changed ? 1 : 0);
     } else {
         Logf("ATTACH agent LIST failed err=%s（先用缓存）", err.c_str());
         std::lock_guard<std::mutex> g(mu_);

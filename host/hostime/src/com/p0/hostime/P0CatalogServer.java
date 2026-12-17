@@ -4,6 +4,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -24,8 +25,10 @@ import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -177,7 +180,16 @@ public class P0CatalogServer {
             if ("PING".equals(req)) {
                 resp = "PONG";
             } else if ("LIST".equals(req)) {
-                resp = catalogJsonCached();
+                resp = catalogJsonCached(false);
+            } else if ("LIST_FORCE".equals(req)) {
+                resp = catalogJsonCached(true);
+            } else if ("INVALIDATE".equals(req)) {
+                synchronized (mBuildLock) {
+                    mCachedCatalogJson = null;
+                    mCachedSignature = null;
+                    mCachedAtMs = 0;
+                }
+                resp = "OK";
             } else {
                 resp = "{\"error\":\"unknown request\"}";
             }
@@ -209,44 +221,35 @@ public class P0CatalogServer {
         }
     }
 
-    /* Assembly fix: catalog cache (TTL 120s). A cold build renders every
-     * icon and can take tens of seconds on this guest; without caching
-     * every LIST paid it and the host manager timed out at 15s. */
+    /* Catalog cache: package-signature checked on every LIST, with a per-pkg
+     * row cache so an install/update only re-renders the new/changed app's
+     * icon instead of all 256x256 PNG icons (which took ~24s on this guest).
+     * LIST_FORCE bypasses the cache; INVALIDATE drops the assembled JSON but
+     * keeps the per-pkg row cache. */
     private volatile String mCachedCatalogJson;
     private volatile long mCachedAtMs;
+    private String mCachedSignature;
+    private final Map<String, Row> mRowCache = new HashMap<String, Row>();
     private final Object mBuildLock = new Object();
     private static final long CATALOG_CACHE_TTL_MS = 120000;
 
-    private String catalogJsonCached() {
-        String cached = mCachedCatalogJson;
-        if (cached != null
-                && android.os.SystemClock.uptimeMillis() - mCachedAtMs < CATALOG_CACHE_TTL_MS) {
-            return cached;
-        }
-        synchronized (mBuildLock) {
-            cached = mCachedCatalogJson;
-            if (cached != null
-                    && android.os.SystemClock.uptimeMillis() - mCachedAtMs < CATALOG_CACHE_TTL_MS) {
-                return cached;
-            }
-            String built = buildCatalogJson();
-            mCachedCatalogJson = built;
-            mCachedAtMs = android.os.SystemClock.uptimeMillis();
-            return built;
+    private static final class Candidate {
+        final ActivityInfo ai;
+        final String pkg;
+        final String versionKey;
+
+        Candidate(ActivityInfo ai, String pkg, String versionKey) {
+            this.ai = ai;
+            this.pkg = pkg;
+            this.versionKey = versionKey;
         }
     }
 
-    private String buildCatalogJson() {
-        long t0 = android.os.SystemClock.uptimeMillis();
-        PackageManager pm = mCtx.getPackageManager();
+    private List<Candidate> collectCandidates(PackageManager pm, String homePkg) {
         Intent launcher = new Intent(Intent.ACTION_MAIN);
         launcher.addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> found = pm.queryIntentActivities(launcher, 0);
-
-        String homePkg = resolveHomePackage(pm);
-        Log.i(TAG, "home package = " + homePkg);
-
-        List<Row> rows = new ArrayList<Row>();
+        List<Candidate> candidates = new ArrayList<Candidate>();
         Set<String> seen = new LinkedHashSet<String>();
         for (int i = 0; i < found.size(); i++) {
             ResolveInfo ri = found.get(i);
@@ -264,6 +267,65 @@ public class P0CatalogServer {
             if (!seen.add(pkg)) {
                 continue; // one entry per package: first launcher activity wins
             }
+            long vc = 0;
+            long updated = 0;
+            try {
+                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                vc = pi.getLongVersionCode();
+                updated = pi.lastUpdateTime;
+            } catch (Throwable ignored) {
+            }
+            candidates.add(new Candidate(ai, pkg, vc + ":" + updated + ":" + ai.name));
+        }
+        Collections.sort(candidates, new Comparator<Candidate>() {
+            @Override
+            public int compare(Candidate a, Candidate b) {
+                return a.pkg.compareTo(b.pkg);
+            }
+        });
+        return candidates;
+    }
+
+    private static String signatureOf(List<Candidate> candidates) {
+        StringBuilder sig = new StringBuilder(candidates.size() * 48);
+        for (int i = 0; i < candidates.size(); i++) {
+            Candidate c = candidates.get(i);
+            sig.append(c.pkg).append('|').append(c.versionKey).append('\n');
+        }
+        return sig.toString();
+    }
+
+    private String catalogJsonCached(boolean force) {
+        synchronized (mBuildLock) {
+            PackageManager pm = mCtx.getPackageManager();
+            String homePkg = resolveHomePackage(pm);
+            List<Candidate> candidates = collectCandidates(pm, homePkg);
+            String sig = signatureOf(candidates);
+            long now = android.os.SystemClock.uptimeMillis();
+            String cached = mCachedCatalogJson;
+            if (!force && cached != null && sig.equals(mCachedSignature)
+                    && now - mCachedAtMs < CATALOG_CACHE_TTL_MS) {
+                return cached;
+            }
+            String built = buildCatalogJson(pm, candidates);
+            mCachedCatalogJson = built;
+            mCachedSignature = sig;
+            mCachedAtMs = android.os.SystemClock.uptimeMillis();
+            return built;
+        }
+    }
+
+    private String buildCatalogJson(PackageManager pm, List<Candidate> candidates) {
+        long t0 = android.os.SystemClock.uptimeMillis();
+        Map<String, Row> oldCache = new HashMap<String, Row>(mRowCache);
+        Map<String, Row> newCache = new HashMap<String, Row>();
+        List<Row> rows = new ArrayList<Row>(candidates.size());
+        int rendered = 0;
+        int reused = 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            Candidate c = candidates.get(i);
+            ActivityInfo ai = c.ai;
+            String pkg = c.pkg;
             String label = null;
             try {
                 CharSequence cs = ai.loadLabel(pm);
@@ -291,15 +353,28 @@ public class P0CatalogServer {
             // class name, so the host always gets "pkg/full.Class".
             ComponentName cn = new ComponentName(pkg, ai.name);
             String component = cn.flattenToString();
-            String icon = "";
-            try {
-                icon = iconBase64(ai, pm);
-            } catch (Throwable t) {
-                Log.w(TAG, "icon failed for " + pkg + ": " + t);
-                icon = "";
+            Row old = oldCache.get(pkg);
+            String icon;
+            if (old != null && c.versionKey.equals(old.versionKey)
+                    && component.equals(old.component) && label.equals(old.label)
+                    && old.icon != null && old.icon.length() > 0) {
+                icon = old.icon;
+                reused++;
+            } else {
+                try {
+                    icon = iconBase64(ai, pm);
+                } catch (Throwable t) {
+                    Log.w(TAG, "icon failed for " + pkg + ": " + t);
+                    icon = "";
+                }
+                rendered++;
             }
-            rows.add(new Row(pkg, label, component, icon));
+            Row row = new Row(pkg, label, component, c.versionKey, icon);
+            newCache.put(pkg, row);
+            rows.add(row);
         }
+        mRowCache.clear();
+        mRowCache.putAll(newCache);
         Collections.sort(rows, new Comparator<Row>() {
             @Override
             public int compare(Row a, Row b) {
@@ -322,7 +397,8 @@ public class P0CatalogServer {
         }
         sb.append("],\"count\":").append(rows.size()).append('}');
         Log.i(TAG, "LIST: " + rows.size() + " apps in "
-                + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+                + (android.os.SystemClock.uptimeMillis() - t0) + "ms (rendered="
+                + rendered + " reused=" + reused + ")");
         return sb.toString();
     }
 
@@ -412,12 +488,14 @@ public class P0CatalogServer {
         final String pkg;
         final String label;
         final String component;
+        final String versionKey;
         final String icon;
 
-        Row(String pkg, String label, String component, String icon) {
+        Row(String pkg, String label, String component, String versionKey, String icon) {
             this.pkg = pkg;
             this.label = label;
             this.component = component;
+            this.versionKey = versionKey;
             this.icon = icon;
         }
     }

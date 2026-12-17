@@ -563,7 +563,7 @@ void DoShortcutPkg(LinkWhere where, const std::string& pkg) {
 }
 
 void DoRefreshSelected() {
-    if (g_eng) g_eng->PostRefreshCatalog();
+    if (g_eng) g_eng->PostRefreshCatalog(true);
 }
 
 void DoInstallApk() {
