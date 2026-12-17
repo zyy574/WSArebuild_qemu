@@ -408,7 +408,8 @@ void Engine::WorkerLoop() {
         bool got = false;
         {
             std::unique_lock<std::mutex> lk(qmu_);
-            if (q_.empty()) qcv_.wait_for(lk, std::chrono::milliseconds(400));
+            const bool fastRot = rotWatchUntilMs_ && NowMs() < rotWatchUntilMs_;
+            if (q_.empty()) qcv_.wait_for(lk, std::chrono::milliseconds(fastRot ? 100 : 400));
             if (!q_.empty()) {
                 t = q_.front();
                 q_.pop_front();
@@ -423,6 +424,7 @@ void Engine::WorkerLoop() {
                 Logf("WORKER exception: %s", e.what());
             }
         } else {
+            if (ready_ && startupDone_ && rotWatchUntilMs_) PollRotationWatch();
             if (startupDone_ && instState_ == InstanceState::Stopped && qemuPid_ == 0 &&
                 NowMs() - lastAttachTryMs_ >= 5000) {
                 // 外部拉起的实例（手动跑启动脚本）出现时收养：发现 pid → Running → attach
@@ -1723,6 +1725,28 @@ void Engine::SyncRotation(int disp) {
     }
 }
 
+void Engine::PollRotationWatch() {
+    /* A freshly installed app often starts on the screen's default landscape
+     * orientation and only asks WindowManager to rotate to portrait after its
+     * first activity/window is ready (observed: reveal at +0ms, guest 270 at
+     * +2.5s). Normal 2s Reconcile polling then leaves the host mapping stale
+     * for up to another 2s, showing the portrait composition stretched into
+     * the landscape surface. Poll the resident helper at ~100ms for a few
+     * seconds after launch and push the rotation immediately. */
+    if (!rotWatchUntilMs_) return;
+    if (NowMs() >= rotWatchUntilMs_) {
+        rotWatchUntilMs_ = 0;
+        return;
+    }
+    if (!helperUsable_) {
+        rotWatchUntilMs_ = 0;
+        return;
+    }
+    std::map<int, std::string> tops;
+    if (!ScanTops(tops, true)) return;
+    for (int s : kScreens) SyncRotation(s);
+}
+
 bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail) {
     std::string label;
     std::string component;
@@ -1797,6 +1821,7 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
          * release input. */
         SyncRotation(disp);
         ctl_.RevealApp(pkg, disp);
+        rotWatchUntilMs_ = NowMs() + 8000;
         ctl_.InputGate(disp, false);
         SetState(pkg, RunState::Live, disp);
         return true;

@@ -145,6 +145,7 @@ private:
     void InstallApk(const std::string& pathUtf8);
     bool ScanTops(std::map<int, std::string>& tops, bool force = true); /* §40: force=false may reuse a <600ms cache */
     void SyncRotation(int disp); /* portrait app: push guest display rotation to QEMU (host maps it) */
+    void PollRotationWatch();    /* fast post-launch rotation poll (cold start may rotate late) */
     enum class TopWait { Ok, Elsewhere, Never };
     /* §45: start-confirm wait with elsewhere-detection, one movetask,
      * and one retry-start on total no-show (crash-on-relaunch recovery). */
@@ -190,6 +191,7 @@ private:
     uint64_t dataResizeNextMs_ = 0;        /* worker-only: 下次检查/重试扩容的时刻 */
     bool startupDone_ = false;
     uint64_t lastReconMs_ = 0;
+    uint64_t rotWatchUntilMs_ = 0; /* worker-only: deadline for fast rotation polling after launch */
     uint64_t busyUntilMs_ = 0;
     InstanceState instState_ = InstanceState::Stopped;
     DWORD qemuPid_ = 0;
