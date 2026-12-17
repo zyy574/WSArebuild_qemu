@@ -5631,6 +5631,26 @@ extern "C" int p0_gfx_host_init(void)
     vm_ops.lookup_user_memory = [](uint64_t gpa) -> void* {
         return p0_physical_memory_get_addr(gpa);
     };
+    /* Vulkan 路径会直接调用这些回调，不能留空指针（gfxstream 内部未判空）。 */
+    vm_ops.register_vulkan_instance = [](uint64_t id, const char* name) {
+        LOGF("[p0-vk] registerVulkanInstance id=%llu name=%s\n",
+             (unsigned long long)id, name ? name : "");
+    };
+    vm_ops.unregister_vulkan_instance = [](uint64_t id) {
+        LOGF("[p0-vk] unregisterVulkanInstance id=%llu\n", (unsigned long long)id);
+    };
+    vm_ops.set_skip_snapshot_save = [](bool used) {
+        LOGF("[p0-vk] set_skip_snapshot_save used=%d\n", used ? 1 : 0);
+    };
+    vm_ops.set_skip_snapshot_save_reason = [](uint32_t reason) {
+        LOGF("[p0-vk] set_skip_snapshot_save_reason reason=%u\n", (unsigned)reason);
+    };
+    vm_ops.set_snapshot_uses_vulkan = []() {
+        LOGF("[p0-vk] set_snapshot_uses_vulkan\n");
+    };
+    vm_ops.add_crash_reporter_log = [](const char* message) {
+        LOGF("[p0-vk] %s\n", message ? message : "");
+    };
     sRenderLib->setVmOps(vm_ops);
 
     gfxstream_window_ops win_ops = {};
@@ -5691,8 +5711,9 @@ extern "C" int p0_gfx_host_init(void)
     /* 官方 Vulkan=1。它同时是 shouldEnableAsyncSwap 的前提（render_control.cpp:355），
      * Vulkan 关掉会让 composition fence 不走 vsync gated 路径而掉进 3~5s 的
      * eglClientWaitSyncKHR 超时路径，时间线几乎没有推进。宿主无 loader 时会崩，
-     * 所以用 P0_GFX_VULKAN=1 显式打开。 */
-    features.Vulkan.setEnabled(getenv("P0_GFX_VULKAN") != nullptr);
+     * 所以用 P0_GFX_VULKAN=1 显式打开；值 0 可显式关闭（如无 Vulkan 兜底场景）。 */
+    const char* vkEnv = getenv("P0_GFX_VULKAN");
+    features.Vulkan.setEnabled(vkEnv != nullptr && atoi(vkEnv) != 0);
     features.HasSharedSlotsHostMemoryAllocator.setEnabled(true);
     /* P0_GFX_NOASYNC=1：关掉 async swap 做 A/B（判断 5s fence 超时是不是它引起的） */
     features.GlAsyncSwap.setEnabled(getenv("P0_GFX_NOASYNC") == nullptr);
@@ -5707,6 +5728,11 @@ extern "C" int p0_gfx_host_init(void)
     features.VulkanNullOptionalStrings.setEnabled(true);
     features.VulkanIgnoredHandles.setEnabled(true);
     features.VulkanQueueSubmitWithCommands.setEnabled(true);
+    /* 桌面 GPU 通常不暴露可选 Feature textureCompressionETC2，而 Android 应用/新版
+     * Chromium Graphite(Dawn) 默认要求它。gfxstream 自带 GPU 解压仿真，官方 virtio
+     * 路径默认开启；这里补齐，P0_VK_ETC2_EMU=0 可显式关闭对比。 */
+    features.VulkanEtc2Emulation.setEnabled(getenv("P0_VK_ETC2_EMU") == nullptr ||
+                                            atoi(getenv("P0_VK_ETC2_EMU")) != 0);
     features.YuvCache.setEnabled(true);
     features.VulkanNativeSwapchain.setEnabled(false);
     features.Minigbm.setEnabled(false);
