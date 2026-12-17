@@ -175,19 +175,40 @@ void AddressSpaceHostMediaContext::handleMediaRequest(AddressSpaceDevicePingInfo
     switch (codecType) {
         case MediaCodecType::VP8Codec:
         case MediaCodecType::VP9Codec:
-            // if (!mVpxDecoder) {
-            //     mVpxDecoder.reset(new MediaVpxDecoder);
-            // }
+            if (!mVpxDecoder) {
+                mVpxDecoder.reset(MediaVpxDecoder::create());
+                if (!mVpxDecoder) {
+                    AS_DEVICE_DPRINT("failed to create VP8/VP9 host decoder");
+                    break;
+                }
+            }
             mVpxDecoder->handlePing(
                     codecType, op,
                     (uint8_t*)(mControlOps->get_host_ptr(info->phys_addr)) +
                             offSetAddr);
             break;
         case MediaCodecType::H264Codec:
-            // if (!mH264Decoder) {
-            //     mH264Decoder.reset(MediaH264Decoder::create());
-            // }
+            if (!mH264Decoder) {
+                mH264Decoder.reset(MediaH264Decoder::create());
+                if (!mH264Decoder) {
+                    AS_DEVICE_DPRINT("failed to create H264 host decoder");
+                    break;
+                }
+            }
             mH264Decoder->handlePing(
+                    codecType, op,
+                    (uint8_t*)(mControlOps->get_host_ptr(info->phys_addr)) +
+                            offSetAddr);
+            break;
+        case MediaCodecType::HevcCodec:
+            if (!mHevcDecoder) {
+                mHevcDecoder.reset(MediaHevcDecoder::create());
+                if (!mHevcDecoder) {
+                    AS_DEVICE_DPRINT("failed to create HEVC host decoder");
+                    break;
+                }
+            }
+            mHevcDecoder->handlePing(
                     codecType, op,
                     (uint8_t*)(mControlOps->get_host_ptr(info->phys_addr)) +
                             offSetAddr);

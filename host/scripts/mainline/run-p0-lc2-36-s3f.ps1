@@ -55,6 +55,9 @@ $clocksource = if ($env:P0_CLOCKSOURCE) { $env:P0_CLOCKSOURCE } else { 'pit' }
 $guestVsync  = if ($env:P0_GUEST_VSYNC) { $env:P0_GUEST_VSYNC } else { '120' }
 $flushInterval = if ($env:P0_FLUSH_INTERVAL) { $env:P0_FLUSH_INTERVAL } else { '800' }
 $extraAppend = if ($env:P0_EXTRA_APPEND) { $env:P0_EXTRA_APPEND } else { '' }
+# C1: goldfish host media service is not wired/usable yet; do not advertise
+# hwcodec decoders to the guest unless explicitly re-enabled for C2 testing.
+$hwcodecPart = if ($env:P0_HWCODEC -eq '1') { "androidboot.qemu.hwcodec.avcdec=2 androidboot.qemu.hwcodec.hevcdec=2 androidboot.qemu.hwcodec.vpxdec=2 " } else { "" }
 $smpCores = if ($env:P0_QEMU_SMP_CORES) { $env:P0_QEMU_SMP_CORES } elseif ($env:P0_SMP_CORES) { $env:P0_SMP_CORES } else { '4' }
 $qemuMemMb = if ($env:P0_QEMU_MEM_MB) { $env:P0_QEMU_MEM_MB } else { '3072' }
 $app  = "8250.nr_uarts=1 clocksource=$clocksource no_timer_check $consolePart loop.max_part=7 " +
@@ -67,7 +70,7 @@ $app  = "8250.nr_uarts=1 clocksource=$clocksource no_timer_check $consolePart lo
         "androidboot.dalvik.vm.heapsize=576m androidboot.logcat=*:I " +
         "androidboot.serialno=EMULATOR37X4X2X0 " +
         "mac80211_hwsim.radios=0 $extraAppend " +
-        "androidboot.hardware.vulkan=ranchu androidboot.qemu.virtiowifi=1 androidboot.qemu.settings.system.screen_off_timeout=2147483647 androidboot.qemu.hwcodec.avcdec=2 androidboot.qemu.hwcodec.hevcdec=2 androidboot.qemu.hwcodec.vpxdec=2 androidboot.qemu.camera_hq_edge_processing=0 androidboot.qemu.camera_protocol_ver=1 androidboot.qemu.cpuvulkan.version=4206592 androidboot.qemu.adb.pubkey=QAAAAMGv2/u/n6+AvjGDT0G6WRYvrXAl5EhgXTxkzhouwvoCzx8zfaWuZws/cm03s1qQ25XWMr+mN4Ci6uBTC+/SXL1t00Byny8GYnj9KZlOrIu8hsHuBJisbzKAxM5OnNVNXXhYGsFuepwnh7JoB4bcBEQEySBNhfbYI15Zo3xhJV4RAZj0pdXzciqjKJyn1p25ePnuGmYQRPXWyahWvrl85YTgdqdbbT8QYU/fLwbS+TWp993dz9bt9ReRZfGsAS5UDbXeWRvXZypW5Ixt/woTAccJv0X2FGElqmSii1hSZpP6xXcWLA5o9Yp8S+GUdWgowPBBU6WDIKxwhvUQwOV3G9HxjJ/cp1Z77uWiLaiO+rIm+qTHhQloDPBHziXuHZ8/2ipFC5O0evMXv5QAt96PVWsvNoYeiBxvT/PTc5X61F1nDxOrLMlgYpn4B0dvgcYjh9Sp/sMmO/6igeLMaQgMzlBisz3ArSyf+yIpN/TeYweUuZ2Qem1X4K+6628xicBNeWAUVjtN8lYapfaFLFhmqxekH3p+IkegFjX7gkcvnVJibcmQtz+VXMnRHy6gpz4wbz6618vAOctInQdno7DECbbJARZs6vouQodGzkpA00w3r6He+M+0qd4cCAEgtLugrScYP5sdgyIu2tfimIw/0C3vxCczBacgavFAtcc464dsUiQg2QEAAQA= bootconfig "
+        "androidboot.hardware.vulkan=ranchu androidboot.qemu.virtiowifi=1 androidboot.qemu.settings.system.screen_off_timeout=2147483647 $hwcodecPart androidboot.qemu.camera_hq_edge_processing=0 androidboot.qemu.camera_protocol_ver=1 androidboot.qemu.cpuvulkan.version=4206592 androidboot.qemu.adb.pubkey=QAAAAMGv2/u/n6+AvjGDT0G6WRYvrXAl5EhgXTxkzhouwvoCzx8zfaWuZws/cm03s1qQ25XWMr+mN4Ci6uBTC+/SXL1t00Byny8GYnj9KZlOrIu8hsHuBJisbzKAxM5OnNVNXXhYGsFuepwnh7JoB4bcBEQEySBNhfbYI15Zo3xhJV4RAZj0pdXzciqjKJyn1p25ePnuGmYQRPXWyahWvrl85YTgdqdbbT8QYU/fLwbS+TWp993dz9bt9ReRZfGsAS5UDbXeWRvXZypW5Ixt/woTAccJv0X2FGElqmSii1hSZpP6xXcWLA5o9Yp8S+GUdWgowPBBU6WDIKxwhvUQwOV3G9HxjJ/cp1Z77uWiLaiO+rIm+qTHhQloDPBHziXuHZ8/2ipFC5O0evMXv5QAt96PVWsvNoYeiBxvT/PTc5X61F1nDxOrLMlgYpn4B0dvgcYjh9Sp/sMmO/6igeLMaQgMzlBisz3ArSyf+yIpN/TeYweUuZ2Qem1X4K+6628xicBNeWAUVjtN8lYapfaFLFhmqxekH3p+IkegFjX7gkcvnVJibcmQtz+VXMnRHy6gpz4wbz6618vAOctInQdno7DECbbJARZs6vouQodGzkpA00w3r6He+M+0qd4cCAEgtLugrScYP5sdgyIu2tfimIw/0C3vxCczBacgavFAtcc464dsUiQg2QEAAQA= bootconfig "
 
 $logcatFile = Join-Path $log 'guest-logcat.txt'
 if (Test-Path -LiteralPath $logcatFile) { Remove-Item -LiteralPath $logcatFile -Force }

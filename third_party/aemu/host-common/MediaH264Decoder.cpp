@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "host-common/MediaH264DecoderDefault.h"
+#include "host-common/MediaH264Decoder.h"
 
 namespace android {
 namespace emulation {
 
+// P0: Windows Media Foundation backend (implemented in MediaH264DecoderWin.cpp).
+MediaH264Decoder* p0_createMediaH264DecoderWin();
+
 // static
 MediaH264Decoder* MediaH264Decoder::create() {
-    return new MediaH264DecoderDefault();
+    return p0_createMediaH264DecoderWin();
 }
 
 }  // namespace emulation
 }  // namespace android
-

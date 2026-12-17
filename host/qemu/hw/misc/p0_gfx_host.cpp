@@ -6136,3 +6136,30 @@ extern "C" void p0_gfx_process_cleanup(unsigned long long id)
     LOGF("[p0-gfx] guest graphics process cleanup id=%llu\n", id);
 }
 
+/* P0 media host -> gfxstream color buffer bridge.
+ * Called from aemu-host-common MediaH264DecoderWin/MediaHevcDecoderWin/MediaVpxDecoderWin
+ * getImage (hostColorBuffer path). Pixel data is packed according to `order`:
+ * 0=i420(Y,U,V), 1=yv12(Y,V,U), 2=nv12. */
+extern "C" int p0_media_update_color_buffer(uint32_t handle, int x, int y, int width, int height,
+                                            const void* pixels, int order)
+{
+    if (!sRenderer) {
+        LOGF("[p0-media] update_color_buffer: renderer not ready\n");
+        return -1;
+    }
+    auto* ops = sRenderer->getVirtioGpuOps();
+    if (!ops || !ops->update_color_buffer) {
+        LOGF("[p0-media] update_color_buffer: virtio gpu ops unavailable\n");
+        return -2;
+    }
+    ops->update_color_buffer(handle, x, y, width, height, 0x1908 /*GL_RGBA*/,
+                             0x1401 /*GL_UNSIGNED_BYTE*/, const_cast<void*>(pixels));
+    static std::atomic<int> s_count{0};
+    int n = s_count.fetch_add(1);
+    if (n < 12 || (n % 120) == 0) {
+        LOGF("[p0-media] update_color_buffer #%d handle=%u %dx%d order=%d\n", n, handle, width,
+             height, order);
+    }
+    return 0;
+}
+

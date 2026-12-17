@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "aemu/base/files/Stream.h"
 #include "host-common/GoldfishMediaDefs.h"
 #include "host-common/VpxPingInfoParser.h"
 

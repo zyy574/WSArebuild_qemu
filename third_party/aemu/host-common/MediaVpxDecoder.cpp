@@ -14,7 +14,6 @@
 
 #include "host-common/MediaVpxDecoder.h"
 #include "aemu/base/system/System.h"
-#include "host-common/MediaVpxDecoderGeneric.h"
 #include "host-common/VpxPingInfoParser.h"
 
 #include <cstdint>
@@ -37,11 +36,13 @@
 namespace android {
 namespace emulation {
 
+MediaVpxDecoderPlugin* p0_createMediaVpxDecoderWin(VpxPingInfoParser parser, MediaCodecType type);
+
 namespace {
-class MediaVpxDecoderImpl : MediaVpxDecoder {
+class MediaVpxDecoderImpl : public MediaVpxDecoder {
 public:
     MediaVpxDecoderImpl() = default;
-    virtual ~MediaVpxDecoder() = default;
+    virtual ~MediaVpxDecoderImpl() = default;
     void handlePing(MediaCodecType type, MediaOperation op, void* ptr) override;
 
 public:
@@ -64,7 +65,8 @@ private:
 MediaVpxDecoderPlugin* makeDecoderPlugin(uint64_t pluginid,
                                          VpxPingInfoParser parser,
                                          MediaCodecType type) {
-    return new MediaVpxDecoderGeneric(parser, type);
+    (void)pluginid;
+    return p0_createMediaVpxDecoderWin(parser, type);
 }
 
 };  // namespace
@@ -204,9 +206,9 @@ bool MediaVpxDecoderImpl::load(base::Stream* stream) {
                                          ? MediaCodecType::VP8Codec
                                          : MediaCodecType::VP9Codec;
         int version = stream->getBe32();
-        if (type == MediaVpxDecoderPlugin::PLUGIN_TYPE_GENERIC) {  // libvpx
-            MediaVpxDecoderGeneric* decoder = new MediaVpxDecoderGeneric(
-                    VpxPingInfoParser(version), vpxtype);
+        if (type == MediaVpxDecoderPlugin::PLUGIN_TYPE_GENERIC) {  // Windows MF backend
+            MediaVpxDecoderPlugin* decoder =
+                    p0_createMediaVpxDecoderWin(VpxPingInfoParser(version), vpxtype);
             mDecoders[id] = decoder;
             decoder->load(stream);
             continue;

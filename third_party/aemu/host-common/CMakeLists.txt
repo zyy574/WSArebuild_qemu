@@ -79,6 +79,18 @@ if (BUILD_STANDALONE)
         address_space_graphics.cpp
         address_space_host_media.cpp
 
+        # P0 media host H.264/HEVC/VPX decoders (Windows Media Foundation backend)
+        H264PingInfoParser.cpp
+        MediaH264Decoder.cpp
+        MediaH264DecoderWin.cpp
+        HevcPingInfoParser.cpp
+        MediaHevcDecoder.cpp
+        MediaHevcDecoderWin.cpp
+        VpxPingInfoParser.cpp
+        MediaVpxDecoder.cpp
+        MediaVpxDecoderWin.cpp
+        MediaMfH264Decoder.cpp
+
 	# SubAllocator
         ../base/SubAllocator.cpp
 
