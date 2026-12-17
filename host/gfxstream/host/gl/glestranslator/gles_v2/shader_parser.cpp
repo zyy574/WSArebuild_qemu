@@ -153,6 +153,30 @@ void ShaderParser::convertESSLToGLSL() {
             const std::regex re(R"(\btexture(1D|2D|3D|Cube)(Proj)?EXT\b)");
             src = std::regex_replace(src, re, "texture$1$2Lod");
         }
+        {
+            /* Desktop GLSL 1.20 provides dFdx/dFdy/fwidth as core
+             * functions and has no GL_OES_standard_derivatives extension;
+             * drop Chromium/WebView's ESSL extension directive so Mesa
+             * does not reject the shader with "extension unsupported". */
+            std::string filtered;
+            size_t pos = 0;
+            while (pos <= src.size()) {
+                size_t eol = src.find('\n', pos);
+                size_t len = (eol == std::string::npos) ? src.size() - pos : eol - pos;
+                std::string line = src.substr(pos, len);
+                size_t ns = line.find_first_not_of(" \t\r");
+                static const char kExt[] = "#extension GL_OES_standard_derivatives";
+                bool drop = ns != std::string::npos &&
+                    line.compare(ns, sizeof(kExt) - 1, kExt) == 0;
+                if (!drop) {
+                    filtered += line;
+                    filtered += '\n';
+                }
+                if (eol == std::string::npos) break;
+                pos = eol + 1;
+            }
+            src.swap(filtered);
+        }
         parsedSource = std::string(ver >= 300 ? "#version 330\n" : "#version 120\n") + src;
         m_valid = true;
     }

@@ -51,6 +51,21 @@ void SerialConsole::Close() {
 
 bool SerialConsole::alive() { return conn_.alive() && !stop_; }
 
+bool SerialConsole::WaitForConsole(int timeoutMs) {
+    uint64_t t0 = NowMs();
+    while (NowMs() - t0 < (uint64_t)timeoutMs) {
+        {
+            std::lock_guard<std::mutex> g(bufMu_);
+            if (buf_.find("console:/ $") != std::string::npos ||
+                buf_.find("console:/ #") != std::string::npos)
+                return true;
+        }
+        if (!alive()) return false;
+        Sleep(100);
+    }
+    return false;
+}
+
 void SerialConsole::ReaderLoop() {
     SOCKET s = conn_.raw();
     if (s == INVALID_SOCKET) return;

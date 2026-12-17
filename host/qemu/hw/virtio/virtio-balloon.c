@@ -153,7 +153,9 @@ static void balloon_deflate_page(VirtIOBalloon *balloon,
     RAMBlock *rb;
     size_t rb_page_size;
     void *host_addr;
+#ifndef _WIN32
     int ret;
+#endif
 
     /* XXX is there a better way to get to the RAMBlock than via a
      * host address? */
@@ -162,14 +164,26 @@ static void balloon_deflate_page(VirtIOBalloon *balloon,
 
     host_addr = (void *)((uintptr_t)addr & ~(rb_page_size - 1));
 
-    /* When a page is deflated, we hint the whole host page it lives
-     * on, since we can't do anything smaller */
+    /*
+     * When a page is deflated, we hint the whole host page it lives
+     * on, since we can't do anything smaller.
+     *
+     * mem-opt branch on Windows: CONFIG_MADVISE is off, so every call
+     * would fail and emit a warn_report per 4K page, flooding stderr.
+     * Windows has no WILLNEED hint; deflated pages are simply recommitted
+     * zero-filled by the B-2 VEH handler on first access, so skip here.
+     */
+#ifndef _WIN32
     ret = qemu_madvise(host_addr, rb_page_size, QEMU_MADV_WILLNEED);
     if (ret != 0) {
         warn_report("Couldn't MADV_WILLNEED on balloon deflate: %s",
                     strerror(errno));
         /* Otherwise ignore, failing to page hint shouldn't be fatal */
     }
+#else
+    (void)host_addr;
+    (void)rb_page_size;
+#endif
 }
 
 /*

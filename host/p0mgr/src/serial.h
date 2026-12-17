@@ -21,6 +21,12 @@ public:
     void Close();
     bool alive();
 
+    // Wait until the guest console prompt ("console:/ $") has been seen in
+    // the serial stream. Writing commands before the console shell is up
+    // (e.g. GSI gsi_console starts ~18-27s after kernel start) loses/breaks
+    // the console input channel on GSI, so cold boot must wait for this.
+    bool WaitForConsole(int timeoutMs);
+
     // 无害探针：验证 session 语义（命令回显 + marker）完整后才接管
     bool Probe();
 

@@ -17,14 +17,37 @@ $bin    = Join-Path $binDir 'qemu-system-x86_64.exe'
 $scriptDir = $PSScriptRoot
 foreach ($d in @($run, $log, $avd)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 if (-not (Test-Path -LiteralPath $bin)) { throw "qemu executable not found: $bin" }
-$udBase = Join-Path $img 'ud-base.qcow2'
-$udOverlay = Join-Path $run 'ud-userdata.qcow2'
-if (-not (Test-Path -LiteralPath $udBase)) { throw "userdata base image not found: $udBase" }
-if (-not (Test-Path -LiteralPath $udOverlay)) {
-  $udTemplate = Join-Path $img 'ud-overlay-template.qcow2'
-  if (-not (Test-Path -LiteralPath $udTemplate)) { throw "userdata overlay template not found: $udTemplate" }
-  Copy-Item -LiteralPath $udTemplate -Destination $udOverlay -Force
+# Scheme 1 sparse userdata: single qcow2 seed (no backing chain), host grows
+# virtual size to P0_DATA_MAX_GB; guest ext4 is grown once after boot.
+$udSeed = Join-Path $img 'ud-seed.qcow2'
+$udRun = Join-Path $run 'ud-userdata.qcow2'
+$qemuImg = Join-Path $binDir 'qemu-img.exe'
+if (-not (Test-Path -LiteralPath $udSeed)) { throw "userdata seed image not found: $udSeed" }
+if (-not (Test-Path -LiteralPath $qemuImg)) { throw "qemu-img not found: $qemuImg" }
+$dataMaxRaw = if ($env:P0_DATA_MAX_GB) { $env:P0_DATA_MAX_GB } else { '64' }
+if ($dataMaxRaw -notmatch '^\d+$' -or [int]$dataMaxRaw -lt 8 -or [int]$dataMaxRaw -gt 512) {
+  throw "P0_DATA_MAX_GB must be an integer between 8 and 512 (GiB), got '$dataMaxRaw'"
 }
+$dataMaxGb = [int]$dataMaxRaw
+if (-not (Test-Path -LiteralPath $udRun)) { Copy-Item -LiteralPath $udSeed -Destination $udRun -Force }
+function Get-UdVirtualSize([string]$p) {
+  $raw = (& $qemuImg info --output=json $p 2>&1 | Out-String)
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "qemu-img info failed: $raw" }
+  return [uint64](($raw | ConvertFrom-Json).'virtual-size')
+}
+$udCur = Get-UdVirtualSize $udRun
+$udTarget = [uint64]$dataMaxGb * 1GB
+if ($udCur -lt $udTarget) {
+  & $qemuImg resize -f qcow2 $udRun ("{0}G" -f $dataMaxGb) | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "qemu-img resize failed: $udRun" }
+  $udCur = Get-UdVirtualSize $udRun
+} elseif ($udCur -gt $udTarget) {
+  Write-Warning ("userdata virtual capacity {0:N1} GiB exceeds P0_DATA_MAX_GB={1}; shrink requires reset (delete {2}); keeping current size." -f ($udCur/1GB), $dataMaxGb, $udRun)
+}
+$udPhys = (Get-Item -LiteralPath $udRun).Length
+$dataLine = ("DATA cap_gb={0} virtual_gb={1:N1} physical_mb={2:N1} path={3}" -f $dataMaxGb, ($udCur/1GB), ($udPhys/1MB), $udRun)
+Write-Output $dataLine
+Set-Content -LiteralPath (Join-Path $log 'data-cap.txt') -Value $dataLine -Encoding UTF8
 
 $consolePart = if ($env:P0_SERIAL_CONSOLE -eq '0') { "console=ttynull" } else { "console=ttyS0,115200" }
 $androidConsole = if ($env:P0_SERIAL_CONSOLE -eq '0') { "androidboot.console=ttynull" } else { "androidboot.console=ttyS0" }
@@ -107,6 +130,8 @@ $officialPart = if ($env:P0_NO_OFFICIAL_DEV) { "" } else {
 $maxOutputsPart = if ($env:P0_MAX_OUTPUTS) { ",max_outputs=$($env:P0_MAX_OUTPUTS)" } else { "" }
 $gpuPart = if ($Gpu -eq 'gfxstream') { "-device virtio-gpu-gfxstream-pci,bus=pcie.0,addr=0x8,id=vga$maxOutputsPart " } else { "" }
 $accelPart = if ($KernelIrqchip -or $env:P0_IRQCHIP) { "-accel whpx,kernel-irqchip=on " } else { "-accel whpx " }
+# mem-opt: virtio-balloon/free-page-reporting is disabled by default; enable only with P0_BALLOON=1.
+$balloonPart = if ($env:P0_BALLOON -eq '1') { "-device virtio-balloon-pci,free-page-reporting=on,deflate-on-oom=on " } else { "" }
 $memPart = if ($env:P0_MEMPATH) { "-mem-path run/ram.img " } else { "" }
 if ($env:P0_MEMPATH) { Remove-Item (Join-Path $run 'ram.img') -Force -ErrorAction SilentlyContinue }
 $a = "-L share/qemu -M q35 " + $accelPart + "-cpu android64 -smp cores=$smpCores -m $qemuMemMb " + $memPart + "-nodefaults -vga none " + $(if ($Vnc) { "-vnc 127.0.0.1:1 " } else { "-display none " }) + $gpuPart + $inputPart + $officialPart +
@@ -114,10 +139,10 @@ $a = "-L share/qemu -M q35 " + $accelPart + "-cpu android64 -smp cores=$smpCores
      "$(if ($env:P0_SERIAL_SOCKET) { '-chardev socket,id=ser0,host=127.0.0.1,port=7002,server=on,wait=off -device isa-serial,chardev=ser0 ' } else { '-chardev file,id=ser0,path=log/console-stream.txt -device isa-serial,chardev=ser0 ' })" + $serialPart + $btPart +
      "-drive if=none,id=system,file=images/system.img,read-only=on,format=raw -device virtio-blk-pci,drive=system,modern-pio-notify=on,bus=pcie.0,addr=0x3 " +
      "-drive if=none,id=cache,file=run/cache.img.qcow2,format=qcow2,cache=unsafe,overlap-check=none,l2-cache-size=1048576 -device virtio-blk-pci,drive=cache,modern-pio-notify=on,bus=pcie.0,addr=0x4 " +
-     "-drive if=none,id=userdata,file=run/ud-userdata.qcow2,format=qcow2,cache=unsafe -device virtio-blk-pci,drive=userdata,modern-pio-notify=on,bus=pcie.0,addr=0x5 " +
+     "-drive if=none,id=userdata,file=run/ud-userdata.qcow2,format=qcow2,cache=unsafe,discard=unmap -device virtio-blk-pci,drive=userdata,modern-pio-notify=on,bus=pcie.0,addr=0x5 " +
      "-drive if=none,id=encrypt,file=run/encryptionkey.img,format=raw -device virtio-blk-pci,drive=encrypt,modern-pio-notify=on,bus=pcie.0,addr=0x6 " +
      "-drive if=none,id=vendor,file=images/vendor-patched120.img,read-only=on,format=raw -device virtio-blk-pci,drive=vendor,modern-pio-notify=on,bus=pcie.0,addr=0x7 " +
-     "-monitor tcp:127.0.0.1:14455,server,nowait -qmp tcp:127.0.0.1:14466,server,nowait " + $extraInputPart + "-device virtio-keyboard-pci "
+     "-monitor tcp:127.0.0.1:14455,server,nowait -qmp tcp:127.0.0.1:14466,server,nowait " + $extraInputPart + "-device virtio-keyboard-pci " + $balloonPart
 Set-Content -LiteralPath (Join-Path $log 'p0-s1-cmdline.txt') -Value $a -Encoding UTF8
 
 $env:__GL_THREADED_OPTIMIZATIONS = '0'

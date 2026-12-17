@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "monitor/hmp.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 
 /*
  * @report_type is the type of message: error, warning or
@@ -435,6 +436,7 @@ void error_init(const char *argv0)
 {
     const char *p = strrchr(argv0, '/');
 
+    qemu_log_init_buffering();
     /* Set the program name for error_print_loc(). */
     g_set_prgname(p ? p + 1 : argv0);
 

@@ -22,6 +22,61 @@
 #include "hw/net/virtio-wifi.h"
 #include "standard-headers/linux/virtio_ids.h"
 #include <libslirp.h>
+#include <stdarg.h>
+
+/* ---- optional diagnostics (enabled by P0_WIFI_DIAG_LOG=<path>) ---- */
+static FILE *wifi_diag_fp;
+static int64_t wifi_diag_t0_us;
+static struct {
+    uint64_t tx_msg, tx_mgmt, tx_data, tx_other, tx_cmd_other;
+    uint64_t data_drop_prot, data_drop_short, data_drop_llc;
+    uint64_t inj_ok, inj_notready, inj_empty, inj_pop;
+    uint64_t slirp_out, slirp_arp, slirp_dhcp, slirp_ip;
+    uint64_t guest_arp, guest_dhcp, guest_arp_reply, guest_other;
+    uint64_t beacon_ok, beacon_fail, polls;
+    uint64_t polls_gap_big, beacons_gap_big;
+    int64_t last_poll_ms, last_beacon_ms, last_stat_ms;
+    int64_t max_poll_gap_ms, max_beacon_gap_ms;
+    int empty_streak, pop_streak, pending_streak;
+    int pending_drain_ticks;
+} wd;
+
+static bool wifi_diag_on(void)
+{
+    return wifi_diag_fp != NULL;
+}
+
+static void wifi_diag_open(void)
+{
+    const char *p = getenv("P0_WIFI_DIAG_LOG");
+
+    if (!p || !*p) {
+        return;
+    }
+    wifi_diag_fp = fopen(p, "w");
+    if (!wifi_diag_fp) {
+        return;
+    }
+    wifi_diag_t0_us = g_get_real_time();
+    fprintf(wifi_diag_fp, "# virtio-wifi diag start (pid=%ld)\n", (long)getpid());
+    fflush(wifi_diag_fp);
+}
+
+static void wifi_diag(const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!wifi_diag_fp) {
+        return;
+    }
+    fprintf(wifi_diag_fp, "[%9.3f] ",
+            (double)(g_get_real_time() - wifi_diag_t0_us) / 1000000.0);
+    va_start(ap, fmt);
+    vfprintf(wifi_diag_fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', wifi_diag_fp);
+    fflush(wifi_diag_fp);
+}
 
 #define WIFI_TX_BURST 256
 #define WIFI_MAX_FRAME 2048
@@ -237,14 +292,20 @@ static bool wifi_inject(VirtIOWifi *n, const uint8_t *msg, size_t len)
     }
 
     if (!vdev->vm_running || len == 0) {
+        wd.inj_notready++;
         return false;
     }
     if (!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
+        wd.inj_notready++;
         return false;
     }
     if (virtio_queue_empty(vq)) {
         virtio_queue_set_notification(vq, 1);
         if (virtio_queue_empty(vq)) {
+            wd.inj_empty++;
+            if (wd.empty_streak++ == 0) {
+                wifi_diag("INJ-EMPTY streak start len=%zu", len);
+            }
             return false;
         }
     }
@@ -253,6 +314,10 @@ static bool wifi_inject(VirtIOWifi *n, const uint8_t *msg, size_t len)
     elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
     if (!elem) {
         virtio_queue_set_notification(vq, 1);
+        wd.inj_pop++;
+        if (wd.pop_streak++ == 0) {
+            wifi_diag("INJ-POPFAIL streak start len=%zu", len);
+        }
         if (getenv("P0_WIFI_DEBUG")) {
             static int dbg_ne;
             if ((dbg_ne++ % 100) == 0) {
@@ -261,9 +326,18 @@ static bool wifi_inject(VirtIOWifi *n, const uint8_t *msg, size_t len)
         }
         return false;
     }
+    if (wd.empty_streak > 0) {
+        wifi_diag("INJ-EMPTY recovered after %d fails (len=%zu)", wd.empty_streak, len);
+        wd.empty_streak = 0;
+    }
+    if (wd.pop_streak > 0) {
+        wifi_diag("INJ-POPFAIL recovered after %d fails", wd.pop_streak);
+        wd.pop_streak = 0;
+    }
     if (elem->in_num < 1) {
         virtqueue_detach_element(vq, elem, 0);
         g_free(elem);
+        wd.inj_pop++;
         return false;
     }
     written = iov_from_buf(elem->in_sg, elem->in_num, 0, msg, len);
@@ -277,6 +351,9 @@ static bool wifi_inject(VirtIOWifi *n, const uint8_t *msg, size_t len)
     g_free(elem);
     virtqueue_flush(vq, 1);
     virtio_notify(vdev, vq);
+    if (written > 0) {
+        wd.inj_ok++;
+    }
     return written > 0;
 }
 
@@ -380,7 +457,7 @@ static size_t wifi_build_data(WifiAp *ap, const uint8_t *eth, size_t eth_len,
  * radio's current channel. Until we can observe that channel from the host,
  * emit one copy per 2.4GHz channel next to each frame. */
 
-static void wifi_send_80211(WifiAp *ap, const uint8_t *frame, size_t len)
+static bool wifi_send_80211(WifiAp *ap, const uint8_t *frame, size_t len)
 {
     NlBuf m;
     uint32_t rate = 1;
@@ -388,7 +465,7 @@ static void wifi_send_80211(WifiAp *ap, const uint8_t *frame, size_t len)
     uint32_t freq;
 
     if (len == 0 || len > WIFI_MAX_FRAME) {
-        return;
+        return false;
     }
     if (getenv("P0_WIFI_DEBUG")) {
         static int dbg_rx;
@@ -412,7 +489,15 @@ static void wifi_send_80211(WifiAp *ap, const uint8_t *frame, size_t len)
                     ap->sta[5], len, len ? frame[0] : 0);
         }
     }
-    freq = ap->cur_freq ? ap->cur_freq : WIFI_AP_FREQ;
+    /* Always transmit on the AP's own channel.  ap->cur_freq tracks the
+     * last TX frame from the guest (e.g. a scan probe request on another
+     * channel); using it here leaves beacons/auth/assoc responses on a
+     * stale channel after a scan or regulatory change, so the guest drops
+     * them and cannot re-associate.  Probe requests for our channel are
+     * sent while the guest is tuned to WIFI_AP_FREQ, so responding on the
+     * fixed AP channel is correct for discovery as well. */
+    freq = WIFI_AP_FREQ;
+    (void)ap->cur_freq;
     nl_init(&m, HWSIM_CMD_FRAME);
     nl_attr(&m, HWSIM_ATTR_ADDR_RECEIVER, ap->sta, 6);
     nl_attr(&m, HWSIM_ATTR_FRAME, frame, len);
@@ -420,7 +505,7 @@ static void wifi_send_80211(WifiAp *ap, const uint8_t *frame, size_t len)
     nl_attr(&m, HWSIM_ATTR_SIGNAL, &signal, 4);
     nl_attr(&m, HWSIM_ATTR_FREQ, &freq, 4);
     nl_finish(&m);
-    wifi_inject(ap->n, m.raw, m.bb.len);
+    return wifi_inject(ap->n, m.raw, m.bb.len);
 }
 
 /* ---------------- slirp callbacks ---------------- */
@@ -430,10 +515,41 @@ static ssize_t wifi_slirp_send_packet(const void *buf, size_t len, void *opaque)
     WifiAp *ap = opaque;
     uint8_t frame[WIFI_MAX_FRAME];
     size_t n = wifi_build_data(ap, buf, len, frame, sizeof(frame));
+    bool ok;
+    const uint8_t *eth = buf;
+    bool is_arp = false, is_dhcp = false;
+
+    wd.slirp_out++;
+    if (len >= 14) {
+        if (eth[12] == 0x08 && eth[13] == 0x06) {
+            is_arp = true;
+            wd.slirp_arp++;
+            if (wifi_diag_on() && len >= 42) {
+                const uint8_t *a = eth + 14;
+                wifi_diag("SLIRP-ARP-REP op=%u %u.%u.%u.%u->%u.%u.%u.%u eth_dst=%02x:%02x:%02x:%02x:%02x:%02x",
+                          a[6] << 8 | a[7],
+                          eth[28], eth[29], eth[30], eth[31],
+                          eth[38], eth[39], eth[40], eth[41],
+                          eth[0], eth[1], eth[2], eth[3], eth[4], eth[5]);
+            }
+        } else if (eth[12] == 0x08 && eth[13] == 0x00) {
+            wd.slirp_ip++;
+            if (len >= 14 + 20 + 8 && eth[14 + 9] == 17) {
+                unsigned sp = (unsigned)(eth[14 + 20] << 8 | eth[14 + 21]);
+                unsigned dp = (unsigned)(eth[14 + 22] << 8 | eth[14 + 23]);
+                if (sp == 67 || dp == 67 || sp == 68 || dp == 68) {
+                    is_dhcp = true;
+                    wd.slirp_dhcp++;
+                    if (wifi_diag_on()) {
+                        wifi_diag("SLIRP-DHCP-OUT udp %u->%u len=%zu", sp, dp, len);
+                    }
+                }
+            }
+        }
+    }
 
     if (getenv("P0_WIFI_DEBUG")) {
         static int dbg_out;
-        const uint8_t *eth = buf;
         if (dbg_out < 40) {
             dbg_out++;
             fprintf(stderr, "[slirp] out n=%d dmac=%02x:%02x:%02x:%02x:%02x:%02x "
@@ -443,7 +559,14 @@ static ssize_t wifi_slirp_send_packet(const void *buf, size_t len, void *opaque)
                     len, n);
         }
     }
-    wifi_send_80211(ap, frame, n);
+    ok = wifi_send_80211(ap, frame, n);
+    if (wifi_diag_on() && !ok) {
+        if (is_arp) {
+            wifi_diag("SLIRP-ARP-REP-INJECT fail len=%zu", n);
+        } else if (is_dhcp) {
+            wifi_diag("SLIRP-DHCP-INJECT fail len=%zu", n);
+        }
+    }
     return (ssize_t)len;
 }
 
@@ -592,10 +715,24 @@ static void wifi_slirp_poll(void *opaque)
 {
     WifiAp *ap = opaque;
     uint32_t timeout = WIFI_SLIRP_POLL_MS;
+    int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
     if (!ap->slirp) {
         return;
     }
+    wd.polls++;
+    if (wd.last_poll_ms) {
+        int64_t gap = now_ms - wd.last_poll_ms;
+        if (gap > wd.max_poll_gap_ms) {
+            wd.max_poll_gap_ms = gap;
+        }
+        if (gap > 200) {
+            wd.polls_gap_big++;
+            wifi_diag("POLL-GAP %lldms (polls=%llu)", (long long)gap,
+                      (unsigned long long)wd.polls);
+        }
+    }
+    wd.last_poll_ms = now_ms;
     g_array_set_size(ap->pollfds, 0);
     slirp_pollfds_fill(ap->slirp, &timeout, wifi_slirp_add_poll, ap->pollfds);
     if (ap->pollfds->len) {
@@ -700,6 +837,7 @@ static void wifi_handle_80211(WifiAp *ap, const uint8_t *f, size_t len)
     if (type == 0) {            /* management */
         const uint8_t *sa = f + 10;
 
+        wd.tx_mgmt++;
         if (memcmp(sa, kBcast, 6) != 0) {
             memcpy(ap->if_addr, sa, 6);
         }
@@ -714,15 +852,20 @@ static void wifi_handle_80211(WifiAp *ap, const uint8_t *f, size_t len)
             break;
         case 11:                /* authentication */
             n = wifi_build_auth(ap, ap->if_addr, frame, sizeof(frame));
+            wifi_diag("GUEST-AUTH if=%02x:%02x:%02x:%02x:%02x:%02x",
+                      ap->if_addr[0], ap->if_addr[1], ap->if_addr[2],
+                      ap->if_addr[3], ap->if_addr[4], ap->if_addr[5]);
             wifi_send_80211(ap, frame, n);
             break;
         case 0:                 /* association request */
             n = wifi_build_assoc_resp(ap, ap->if_addr, frame, sizeof(frame));
+            wifi_diag("GUEST-ASSOC");
             wifi_send_80211(ap, frame, n);
             ap->assoc = true;
             break;
         case 10:                /* disassociation */
         case 12:                /* deauthentication */
+            wifi_diag("GUEST-DEAUTH subtype=%u", subtype);
             ap->assoc = false;
             break;
         default:
@@ -738,20 +881,26 @@ static void wifi_handle_80211(WifiAp *ap, const uint8_t *f, size_t len)
         const uint8_t *payload;
         size_t plen;
         uint16_t etype;
+        unsigned etype_net;
 
+        wd.tx_data++;
         if (fc1 & 0x40) {       /* protected: no encryption on open network */
+            wd.data_drop_prot++;
             return;
         }
         if (subtype & 0x8) {    /* QoS data */
             hdr += 2;
         }
         if (len < hdr + 8) {
+            wd.data_drop_short++;
             return;
         }
         if (f[hdr] != 0xaa || f[hdr + 1] != 0xaa || f[hdr + 2] != 0x03) {
+            wd.data_drop_llc++;
             return;
         }
         memcpy(&etype, f + hdr + 6, 2);
+        etype_net = (unsigned)(f[hdr + 6] << 8 | f[hdr + 7]);
         payload = f + hdr + 8;
         plen = len - hdr - 8;
 
@@ -764,6 +913,38 @@ static void wifi_handle_80211(WifiAp *ap, const uint8_t *f, size_t len)
             plen = sizeof(ethbuf) - 14;
         }
         memcpy(ethbuf + 14, payload, plen);
+        if (etype_net == 0x0806) {
+            wd.guest_arp++;
+            if (plen >= 28) {
+                const uint8_t *a = ethbuf + 14;
+                unsigned op = (unsigned)(a[6] << 8 | a[7]);
+                if (op == 2) {
+                    wd.guest_arp_reply++;
+                }
+                if (wifi_diag_on()) {
+                    wifi_diag("GUEST-ARP op=%u %u.%u.%u.%u->%u.%u.%u.%u da=%02x:%02x:%02x:%02x:%02x:%02x",
+                              op, a[14], a[15], a[16], a[17],
+                              a[24], a[25], a[26], a[27],
+                              ethbuf[0], ethbuf[1], ethbuf[2], ethbuf[3],
+                              ethbuf[4], ethbuf[5]);
+                }
+            }
+        } else if (etype_net == 0x0800) {
+            if (plen >= 20 + 8 && ethbuf[14 + 9] == 17) {
+                unsigned sp = (unsigned)(ethbuf[14 + 20] << 8 | ethbuf[14 + 21]);
+                unsigned dp = (unsigned)(ethbuf[14 + 22] << 8 | ethbuf[14 + 23]);
+                if (sp == 67 || dp == 67 || sp == 68 || dp == 68) {
+                    wd.guest_dhcp++;
+                    if (wifi_diag_on()) {
+                        wifi_diag("GUEST-DHCP udp %u->%u len=%zu da=%02x:%02x:%02x:%02x:%02x:%02x",
+                                  sp, dp, plen, ethbuf[0], ethbuf[1], ethbuf[2],
+                                  ethbuf[3], ethbuf[4], ethbuf[5]);
+                    }
+                }
+            }
+        } else {
+            wd.guest_other++;
+        }
         if (getenv("P0_WIFI_DEBUG")) {
             static int dbg_d;
             if (dbg_d < 60) {
@@ -779,6 +960,7 @@ static void wifi_handle_80211(WifiAp *ap, const uint8_t *f, size_t len)
         }
         return;
     }
+    wd.tx_other++;
 }
 
 static void wifi_beacon_fire(void *opaque)
@@ -814,8 +996,85 @@ static void wifi_beacon_fire(void *opaque)
         }
     }
 
+    {
+        int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+        int txpend, rxempty;
+
+        if (wd.last_beacon_ms) {
+            int64_t gap = now_ms - wd.last_beacon_ms;
+
+            if (gap > wd.max_beacon_gap_ms) {
+                wd.max_beacon_gap_ms = gap;
+            }
+            if (gap > 300) {
+                wd.beacons_gap_big++;
+                wifi_diag("BEACON-GAP %lldms", (long long)gap);
+            }
+        }
+        wd.last_beacon_ms = now_ms;
+        txpend = !virtio_queue_empty(wifi_tx_queue(ap->n));
+        rxempty = virtio_queue_empty(wifi_rx_queue(ap->n));
+        if (txpend && !ap->n->vqs[0].tx_waiting &&
+            (VIRTIO_DEVICE(ap->n)->status & VIRTIO_CONFIG_S_DRIVER_OK) &&
+            VIRTIO_DEVICE(ap->n)->vm_running) {
+            /* Safety net: if a kick was ever lost, drain the TX ring from the
+             * periodic tick instead of waiting for the guest to kick again. */
+            wifi_diag("TXQ-POLL-WAKE");
+            virtio_queue_set_notification(wifi_tx_queue(ap->n), 0);
+            ap->n->vqs[0].tx_waiting = 1;
+            qemu_bh_schedule(ap->n->vqs[0].tx_bh);
+        }
+        if (txpend) {
+            wd.pending_streak++;
+            if (wd.pending_streak == 3) {
+                wifi_diag("TXQ-PENDING >=300ms (rxempty=%d)", rxempty);
+            }
+        } else if (wd.pending_streak) {
+            if (wd.pending_streak >= 3) {
+                wifi_diag("TXQ-PENDING cleared after %d ticks", wd.pending_streak);
+            }
+            wd.pending_streak = 0;
+        }
+        if (now_ms - wd.last_stat_ms >= 1000) {
+            wd.last_stat_ms = now_ms;
+            if (wifi_diag_on()) {
+                wifi_diag("STAT tx_msg=%llu mg=%llu data=%llu oth=%llu dcnt=%llu drop=%llu/%llu/%llu "
+                          "inj=%llu/%llu/%llu/%llu slirp=%llu arp=%llu dhcp=%llu ip=%llu "
+                          "garp=%llu gdhcp=%llu bcn=%llu/%llu q=%d/%d gapP=%lld/%lld gapB=%lld/%lld",
+                          (unsigned long long)wd.tx_msg,
+                          (unsigned long long)wd.tx_mgmt,
+                          (unsigned long long)wd.tx_data,
+                          (unsigned long long)wd.tx_other,
+                          (unsigned long long)wd.data_drop_prot,
+                          (unsigned long long)(wd.data_drop_prot + wd.data_drop_short + wd.data_drop_llc),
+                          (unsigned long long)wd.data_drop_short,
+                          (unsigned long long)wd.data_drop_llc,
+                          (unsigned long long)wd.inj_ok,
+                          (unsigned long long)wd.inj_empty,
+                          (unsigned long long)wd.inj_pop,
+                          (unsigned long long)wd.inj_notready,
+                          (unsigned long long)wd.slirp_out,
+                          (unsigned long long)wd.slirp_arp,
+                          (unsigned long long)wd.slirp_dhcp,
+                          (unsigned long long)wd.slirp_ip,
+                          (unsigned long long)wd.guest_arp,
+                          (unsigned long long)wd.guest_dhcp,
+                          (unsigned long long)wd.beacon_ok,
+                          (unsigned long long)wd.beacon_fail,
+                          txpend, rxempty,
+                          (long long)wd.polls_gap_big,
+                          (long long)wd.max_poll_gap_ms,
+                          (long long)wd.beacons_gap_big,
+                          (long long)wd.max_beacon_gap_ms);
+            }
+        }
+    }
     n = wifi_build_beacon(ap, frame, sizeof(frame), false);
-    wifi_send_80211(ap, frame, n);
+    if (wifi_send_80211(ap, frame, n)) {
+        wd.beacon_ok++;
+    } else {
+        wd.beacon_fail++;
+    }
     timer_mod(ap->beacon_timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + WIFI_BEACON_INT_MS);
 }
@@ -877,7 +1136,9 @@ static void wifi_handle_tx_msg(WifiAp *ap, const uint8_t *buf, size_t len)
     attrs = buf + hdr_len;
     alen = len - hdr_len;
 
+    wd.tx_msg++;
     if (cmd != HWSIM_CMD_FRAME) {
+        wd.tx_cmd_other++;
         return;
     }
     trans = nla_find(attrs, alen, HWSIM_ATTR_ADDR_TRANSMITTER, &flen);
@@ -957,7 +1218,7 @@ struct virtio_wifi_config {
     uint16_t mtu;
 } __attribute__((packed));
 
-static void virtio_wifi_flush_tx(VirtIOWifi *n, VirtIOWifiQueue *q)
+static size_t virtio_wifi_flush_tx(VirtIOWifi *n, VirtIOWifiQueue *q)
 {
     VirtIODevice *vdev = VIRTIO_DEVICE(n);
     VirtQueue *vq = q->tx;
@@ -984,7 +1245,7 @@ static void virtio_wifi_flush_tx(VirtIOWifi *n, VirtIOWifiQueue *q)
         g_free(elem);
         num_packets++;
     }
-    virtio_queue_set_notification(vq, 1);
+    return num_packets;
 }
 
 static void virtio_wifi_handle_tx(VirtIODevice *vdev, VirtQueue *vq)
@@ -1008,12 +1269,34 @@ static void virtio_wifi_tx_bh(void *opaque)
     VirtIOWifiQueue *q = opaque;
     VirtIOWifi *n = q->parent;
     VirtIODevice *vdev = VIRTIO_DEVICE(n);
+    size_t ret;
 
     q->tx_waiting = 0;
     if (!vdev->vm_running) {
         return;
     }
-    virtio_wifi_flush_tx(n, q);
+    ret = virtio_wifi_flush_tx(n, q);
+    if (ret >= WIFI_TX_BURST) {
+        /* Hit the burst cap: more frames may be pending.  Keep guest kicks
+         * suppressed and schedule another round. */
+        virtio_queue_set_notification(q->tx, 0);
+        q->tx_waiting = 1;
+        qemu_bh_schedule(q->tx_bh);
+        return;
+    }
+    /*
+     * Re-enable guest kicks and drain anything the guest queued while kicks
+     * were suppressed.  A kick issued in that window is dropped by the
+     * driver (used->flags NO_NOTIFY), so without this re-check the remaining
+     * frame(s) can sit in the avail ring forever and stall the whole queue.
+     */
+    virtio_queue_set_notification(q->tx, 1);
+    ret = virtio_wifi_flush_tx(n, q);
+    if (ret > 0) {
+        virtio_queue_set_notification(q->tx, 0);
+        q->tx_waiting = 1;
+        qemu_bh_schedule(q->tx_bh);
+    }
 }
 
 static void virtio_wifi_handle_rx(VirtIODevice *vdev, VirtQueue *vq)
@@ -1050,6 +1333,7 @@ static void virtio_wifi_device_realize(DeviceState *dev, Error **errp)
 
     ap = g_new0(WifiAp, 1);
     ap->n = n;
+    wifi_diag_open();
     ap->seq = 1;
     ap->cur_freq = WIFI_AP_FREQ;
     memcpy(ap->if_addr, kIfAddr, 6);

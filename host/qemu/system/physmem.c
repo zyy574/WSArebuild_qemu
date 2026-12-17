@@ -4139,6 +4139,48 @@ int qemu_ram_foreach_block(RAMBlockIterFunc func, void *opaque)
     return ret;
 }
 
+#ifdef _WIN32
+/*
+ * mem-opt B-2: recommit pages that ram_block_discard_range() decommitted on
+ * Windows.  Access violations inside a RAMBlock are expected after a discard
+ * (balloon inflate / free-page-reporting); commit the faulting host page as
+ * zero-filled and retry the instruction.  Any other AV is left untouched.
+ */
+static LONG CALLBACK qemu_ram_win32_commit_veh(PEXCEPTION_POINTERS ep)
+{
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    ULONG_PTR fault;
+    ram_addr_t offset;
+    RAMBlock *rb;
+    uintptr_t page;
+    size_t hpage;
+
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        er->NumberParameters < 2) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    fault = er->ExceptionInformation[1];
+    rb = qemu_ram_block_from_host((void *)fault, false, &offset);
+    if (!rb) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    hpage = qemu_real_host_page_size();
+    page = fault & ~(uintptr_t)(hpage - 1);
+    if (VirtualAlloc((void *)page, hpage, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void qemu_ram_win32_ensure_veh(void)
+{
+    static LONG installed;
+    if (InterlockedCompareExchange(&installed, 1, 0) == 0) {
+        AddVectoredExceptionHandler(1, qemu_ram_win32_commit_veh);
+    }
+}
+#endif
+
 /*
  * Unmap pages of memory from offset to offset+length such that
  * they a) read as 0, b) Trigger whatever fault mechanism
@@ -4245,6 +4287,34 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
                              __func__, rb->idstr, offset, length, ret);
                 goto err;
             }
+#elif defined(_WIN32)
+            /*
+             * mem-opt B-2: Windows has no madvise(MADV_DONTNEED).  Decommit
+             * the range so the physical pages are returned to Windows
+             * immediately and commit charge/workingset really drops.  The
+             * first later access (guest vCPU / WHPX / device thread) raises an
+             * access violation; the vectored handler below recommits the
+             * faulting page as zero-filled, matching MADV_DONTNEED semantics.
+             * File-backed RAM still needs a Win32 fallocate-like path and
+             * keeps failing with -ENOSYS elsewhere.
+             */
+            if (qemu_ram_is_shared(rb) && rb->fd < 0) {
+                ret = -ENOSYS;
+                error_report("%s: shared anonymous RAM discard not supported on Windows "
+                             "%s:%" PRIx64 " +%zx (%d)",
+                             __func__, rb->idstr, offset, length, ret);
+                goto err;
+            }
+            if (!VirtualFree(host_startaddr, length, MEM_DECOMMIT)) {
+                ret = -EINVAL;
+                error_report("%s: VirtualFree(MEM_DECOMMIT) failed "
+                             "%s:%" PRIx64 " +%zx err=%lu",
+                             __func__, rb->idstr, offset, length,
+                             (unsigned long)GetLastError());
+                goto err;
+            }
+            qemu_ram_win32_ensure_veh();
+            ret = 0;
 #else
             ret = -ENOSYS;
             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",

@@ -22,6 +22,7 @@ Dear ImGui, libslirp, KernelSU, and the third-party dependency archives) are kep
 | `Android-Emulator-LICENSE.txt` | Official Android Emulator binaries (Apache-2.0) |
 | `Android-Emulator-NOTICE.txt` / `.csv` | Third-party NOTICE summary shipped with official Android Emulator binaries |
 | `AOSP-API36-system-image-NOTICE.txt` | NOTICE shipped with the AOSP API 36 `default/x86_64` system image package |
+| `Google-API36-NDK-Translation-NOTICE.txt` | Notices for the ARM64 native-bridge / `libndk_translation` files extracted from the official Google APIs/Play API 36 x86_64 system image |
 
 ## Third-party dependency archives (`third_party/deps`)
 

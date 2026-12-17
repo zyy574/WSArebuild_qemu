@@ -35,6 +35,7 @@ struct VmConfig {
     int cpuCores = 4;          // QEMU -smp cores
     RunMode runMode = RunMode::OnDemand;
     int idleTimeoutSec = 300;  // 按需模式无窗口多久自动关实例；0=禁用
+    int dataMaxGb = 64;        // data 分区虚拟容量上限 GiB（稀疏 qcow2；下次启动生效，缩小需重置）
 };
 
 // QEMU 实例状态（管理器本体冷启不拉实例；仅起 APP（快捷方式/GUI 打开）或按“启动实例”时拉起）
@@ -62,11 +63,25 @@ struct SnapshotInfo {
     std::wstring icoPath;
 };
 
+// APK 安装弹窗状态（UI 只读快照）
+enum class InstallState { None, Running, Success, Failed };
+struct InstallSnapshot {
+    InstallState state = InstallState::None;
+    std::string apkPath;
+    long long apkSize = 0;
+    long long sentBytes = 0;
+    float progress = -1.0f;   // <0 滚动加载条；0..1 确定进度
+    std::string statusLine;   // 正在准备 / 正在推送 / 正在安装 / 安装成功 / 安装失败
+    std::string output;       // 完整输出信息（逐步追加；失败时含完整错误/系统返回）
+    bool success = false;
+};
+
 // UI 通知消息
 #define WM_P0_REFRESH (WM_APP + 11)
 #define WM_P0_READY (WM_APP + 12)
 #define WM_P0_ERROR (WM_APP + 13)
 #define WM_P0_INFO (WM_APP + 14)
+#define WM_P0_INSTALL (WM_APP + 15)
 
 class Engine {
 public:
@@ -100,6 +115,7 @@ public:
     bool Ready() const { return ready_; }
     InstanceSnapshot GetInstanceSnapshot();
     std::wstring ConsumeError();
+    InstallSnapshot GetInstallSnapshot();
 
 private:
     enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, Shutdown };
@@ -140,6 +156,11 @@ private:
     bool SwapOut(const std::string& victim, int disp);
     void PromoteSnapshot(const std::string& pkg);
 
+    void MaybeRunScheduledDropCache();
+    void ScheduleDropCache(const std::string& pkg);
+    void CancelDropCache(const char* reason);
+    void RunDropCache();
+    void MaybeResizeData();
     int PickFreeScreen();
     std::string PickLruVictim(const std::string& exclude);
     void SetState(const std::string& pkg, RunState st, int disp);
@@ -162,6 +183,10 @@ private:
     std::atomic<bool> freezeMask_{false};  /* task 1: true = fixed mask (blank + icon), false = real frame */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
     uint64_t idleSinceMs_ = 0;             /* worker-only: 首个“无任何应用窗口”的时刻；0=尚未进入空闲 */
+    uint64_t dropCacheDueMs_ = 0;          /* worker-only: D 的延迟 drop_caches 到期时刻；0=无待办 */
+    bool dataResizePending_ = false;       /* worker-only: 本实例本次启动后尚未检查 /data 扩容 */
+    int dataResizeAttempts_ = 0;           /* worker-only: 本次启动扩容尝试次数 */
+    uint64_t dataResizeNextMs_ = 0;        /* worker-only: 下次检查/重试扩容的时刻 */
     bool startupDone_ = false;
     uint64_t lastReconMs_ = 0;
     uint64_t busyUntilMs_ = 0;
@@ -184,6 +209,7 @@ private:
     std::map<int, uint64_t> lru_;           // dispGuest -> 最近使用 ms
     std::map<std::string, SnapshotInfo> snaps_;
     std::wstring lastError_;
+    InstallSnapshot install_;   // 安装流程当前状态（受 mu_ 保护）
     std::vector<CtlWindow> wins_;
     int rr_ = 0;  // 空闲屏轮转
 

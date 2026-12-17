@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 
+#include "apk_error.h"
 #include "common.h"
 
 namespace p0 {
@@ -58,6 +59,7 @@ static VmConfig LoadVmConfig() {
         c.memMb = j["memMb"].asInt(c.memMb);
         c.cpuCores = j["cpuCores"].asInt(c.cpuCores);
         c.idleTimeoutSec = j["idleTimeoutSec"].asInt(c.idleTimeoutSec);
+        c.dataMaxGb = j["dataMaxGb"].asInt(c.dataMaxGb);
         std::string rm = j["runMode"].asStr("");
         c.runMode = (rm == "always") ? RunMode::Always : RunMode::OnDemand;
     }
@@ -67,11 +69,13 @@ static VmConfig LoadVmConfig() {
     if (!(e = EnvStr("P0MGR_QEMU_CPU_CORES", "")).empty()) c.cpuCores = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_IDLE_TIMEOUT_SEC", "")).
             empty()) c.idleTimeoutSec = atoi(e.c_str());  // 0=禁用自动关
+    if (!(e = EnvStr("P0MGR_DATA_MAX_GB", "")).empty()) c.dataMaxGb = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_RUN_MODE", "")).empty())
         c.runMode = (LowerAscii(e) == "always") ? RunMode::Always : RunMode::OnDemand;
     c.memMb = ClampInt(c.memMb, 512, 16384);
     c.cpuCores = ClampInt(c.cpuCores, 1, 64);
     c.idleTimeoutSec = ClampInt(c.idleTimeoutSec, 0, 86400);
+    c.dataMaxGb = ClampInt(c.dataMaxGb, 8, 512);
     return c;
 }
 
@@ -79,6 +83,7 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("memMb", Json::Num(c.memMb));
     StoreSettingField("cpuCores", Json::Num(c.cpuCores));
     StoreSettingField("idleTimeoutSec", Json::Num(c.idleTimeoutSec));
+    StoreSettingField("dataMaxGb", Json::Num(c.dataMaxGb));
     StoreSettingField("runMode", Json::Str(c.runMode == RunMode::Always ? "always" : "ondemand"));
 }
 
@@ -164,6 +169,16 @@ void Engine::PostLaunch(const std::string& pkg) {
 void Engine::PostClose(const std::string& pkg) { Enqueue(TaskKind::Close, pkg); }
 void Engine::PostRefreshCatalog() { Enqueue(TaskKind::Refresh); }
 void Engine::PostInstallApk(const std::wstring& apkPath) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        install_ = InstallSnapshot{};
+        install_.state = InstallState::Running;
+        install_.apkPath = WideToUtf8(apkPath);
+        install_.progress = -1.0f;
+        install_.statusLine = "正在准备安装…";
+        install_.output = "正在准备安装…\nAPK：" + install_.apkPath + "\n";
+    }
+    if (ui_) PostMessageW(ui_, WM_P0_INSTALL, 0, 0);
     Enqueue(TaskKind::InstallApk, WideToUtf8(apkPath));
 }
 std::wstring Engine::ConsumeInfo() {
@@ -186,10 +201,11 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
     n.memMb = ClampInt(n.memMb, 512, 16384);
     n.cpuCores = ClampInt(n.cpuCores, 1, 64);
     n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
-    // 用简单文本载荷传递：memMb,cpuCores,mode(0/1),idleSec
+    n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
+    // 用简单文本载荷传递：memMb,cpuCores,mode(0/1),idleSec,dataMaxGb
     char buf[128];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d", n.memMb, n.cpuCores, n.runMode == RunMode::Always ? 1 : 0,
-             n.idleTimeoutSec);
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d", n.memMb, n.cpuCores,
+             n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb);
     Enqueue(TaskKind::SetVmConfig, buf);
 }
 
@@ -209,6 +225,8 @@ void Engine::ApplyVmConfigAtBoot() {
     SetEnvironmentVariableW(L"P0_QEMU_MEM_MB", Utf8ToWide(buf).c_str());
     snprintf(buf, sizeof(buf), "%d", c.cpuCores);
     SetEnvironmentVariableW(L"P0_QEMU_SMP_CORES", Utf8ToWide(buf).c_str());
+    snprintf(buf, sizeof(buf), "%d", c.dataMaxGb);
+    SetEnvironmentVariableW(L"P0_DATA_MAX_GB", Utf8ToWide(buf).c_str());
 }
 
 InstanceSnapshot Engine::GetInstanceSnapshot() {
@@ -244,6 +262,7 @@ void Engine::NoteQemuPid(DWORD pid) {
 }
 
 void Engine::CloseLinks() {
+    CancelDropCache("close-links");
     serial_.Close();
     ctl_.Close();
     agent_.Close();
@@ -311,6 +330,11 @@ std::wstring Engine::ConsumeError() {
     return e;
 }
 
+InstallSnapshot Engine::GetInstallSnapshot() {
+    std::lock_guard<std::mutex> g(mu_);
+    return install_;
+}
+
 void Engine::SetState(const std::string& pkg, RunState st, int disp) {
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -354,6 +378,8 @@ void Engine::SetState(const std::string& pkg, RunState st, int disp) {
 void Engine::WorkerLoop() {
     LogLine("WORKER start");
     while (!stop_) {
+        MaybeRunScheduledDropCache();
+        MaybeResizeData();
         Task t{TaskKind::Reconcile, ""};
         bool got = false;
         {
@@ -493,7 +519,8 @@ void Engine::Handle(const Task& t) {
         case TaskKind::SetVmConfig: {
             VmConfig n;
             int mode = 0;
-            if (sscanf_s(t.arg.c_str(), "%d,%d,%d,%d", &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec) == 4) {
+            if (sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d", &n.memMb, &n.cpuCores, &mode,
+                         &n.idleTimeoutSec, &n.dataMaxGb) == 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
             } else {
                 n = GetVmConfig();
@@ -501,6 +528,7 @@ void Engine::Handle(const Task& t) {
             n.memMb = ClampInt(n.memMb, 512, 16384);
             n.cpuCores = ClampInt(n.cpuCores, 1, 64);
             n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
+            n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
             {
                 std::lock_guard<std::mutex> g(mu_);
                 vmConfig_ = n;
@@ -508,8 +536,9 @@ void Engine::Handle(const Task& t) {
             StoreVmConfig(n);
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted memMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d (mem/cpu 下次冷启生效)",
-                 n.memMb, n.cpuCores, n.runMode == RunMode::Always ? "always" : "ondemand", n.idleTimeoutSec);
+            Logf("SETTINGS vm persisted memMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d (下次冷启生效)",
+                 n.memMb, n.cpuCores, n.runMode == RunMode::Always ? "always" : "ondemand",
+                 n.idleTimeoutSec, n.dataMaxGb);
             /* 切到“始终运行”且实例未起：立即拉起；切到“按需”且当前空闲：重置计时即可。 */
             if (n.runMode == RunMode::Always && !ready_ && instState_ == InstanceState::Stopped) {
                 LogLine("SETTINGS runMode=always: auto-starting instance");
@@ -654,6 +683,15 @@ bool Engine::ColdBoot() {
         lastError_ = L"串口 7002 连接失败：VM 未就绪。";
         return false;
     }
+    /* Do not write to the serial port before the guest console shell is up:
+     * GSI's gsi_console starts late (~18-27s guest time); early input breaks
+     * the console input channel so every later getprop times out (observed
+     * on ARM GSI: p0mgr sent at ~1.5s, guest booted fine but all serial
+     * commands got no reply). Wait for the "console:/ $" prompt first. */
+    {
+        bool promptSeen = serial_.WaitForConsole(bootTimeout > 0 ? bootTimeout * 1000 : 60000);
+        Logf("COLD serial console prompt seen=%d", promptSeen ? 1 : 0);
+    }
     uint64_t nextBootCheck = 0;
     while (NowMs() - t0 < (uint64_t)bootTimeout * 1000) {
         if (qemuPid_ == 0) {
@@ -787,16 +825,51 @@ void Engine::DrainPendingLoading() {
 }
 
 void Engine::InstallApk(const std::string& pathUtf8) {
-    auto fail = [&](const std::wstring& msg) {
-        Logf("INSTALL failed: %s", WideToUtf8(msg).c_str());
+    auto notify = [&]() {
+        if (ui_) PostMessageW(ui_, WM_P0_INSTALL, 0, 0);
+    };
+    auto appendLog = [&](const std::string& line) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!install_.output.empty() && install_.output.back() != '\n') install_.output += '\n';
+        install_.output += line + "\n";
+    };
+    auto setStatus = [&](const std::string& status) {
         {
             std::lock_guard<std::mutex> g(mu_);
-            lastError_ = msg;
+            install_.statusLine = status;
         }
-        if (ui_) PostMessageW(ui_, WM_P0_ERROR, 0, 0);
+        notify();
     };
+    auto failDetail = [&](const std::string& msg) {
+        Logf("INSTALL failed: %s", msg.c_str());
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!install_.output.empty() && install_.output.back() != '\n') install_.output += '\n';
+            if (!msg.empty()) install_.output += "\n" + msg + "\n";
+            install_.state = InstallState::Failed;
+            install_.success = false;
+            install_.progress = 1.0f;
+            install_.statusLine = "安装失败";
+        }
+        notify();
+    };
+    auto fail = [&](const std::wstring& msg) { failDetail(WideToUtf8(msg)); };
+
     std::wstring wpath = Utf8ToWide(pathUtf8);
     Logf("INSTALL start path=%ls", wpath.c_str());
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (install_.state != InstallState::Running || install_.apkPath != pathUtf8) {
+            install_ = InstallSnapshot{};
+            install_.state = InstallState::Running;
+            install_.apkPath = pathUtf8;
+            install_.progress = -1.0f;
+            install_.statusLine = "正在准备安装…";
+            install_.output = "正在准备安装…\nAPK：" + pathUtf8 + "\n";
+        }
+    }
+    notify();
+
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, wpath.c_str(), L"rb") != 0 || !fp) {
         fail(L"无法打开 APK 文件：" + wpath);
@@ -810,6 +883,14 @@ void Engine::InstallApk(const std::string& pathUtf8) {
         fail(L"APK 文件为空或不可读：" + wpath);
         return;
     }
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        install_.apkSize = fsize;
+        install_.output += "文件大小：" + std::to_string(fsize) + " 字节\n";
+    }
+    notify();
+    appendLog("正在检查实例状态…");
+    setStatus("正在检查实例状态…");
     if (!EnsureInstance()) {
         fclose(fp);
         fail(L"实例未就绪，无法安装 APK。");
@@ -888,11 +969,40 @@ void Engine::InstallApk(const std::string& pathUtf8) {
         transferOk.store(ok && total == fsize);
         Logf("INSTALL transfer sent=%lld/%lld ok=%d", total, fsize, transferOk.load() ? 1 : 0);
     });
+    std::atomic<bool> monitorStop{false};
+    std::thread mon([&] {
+        while (!monitorStop.load()) {
+            Sleep(100);
+            long long s = sentBytes.load();
+            float p = fsize > 0 ? (float)((double)s / (double)fsize) : 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            int pct = (int)(p * 100.0f + 0.5f);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (install_.state == InstallState::Running) {
+                    install_.sentBytes = s;
+                    install_.progress = p;
+                    install_.statusLine = "正在推送 APK 到设备… " + std::to_string(pct) + "%";
+                }
+            }
+            notify();
+            if (transferDone.load()) break;
+        }
+    });
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        install_.progress = 0.0f;
+        install_.statusLine = "正在推送 APK 到设备… 0%";
+    }
+    appendLog("正在推送 APK 到设备…");
+    notify();
 
     std::string ncCmd = "rm -f " + gpath + "; nc 10.0.2.2 " + std::to_string(port) + " > " + gpath;
     std::string ncOut = serial_.Run(ncCmd, 180000, false, 0);
     transferDone.store(true);
     if (xfer.joinable()) xfer.join();
+    monitorStop.store(true);
+    if (mon.joinable()) mon.join();
     closesocket(srv);
     fclose(fp);
     if (!transferOk.load()) {
@@ -900,6 +1010,7 @@ void Engine::InstallApk(const std::string& pathUtf8) {
         fail(L"APK 传输到设备失败（本地监听 18090 / guest nc）。");
         return;
     }
+    appendLog("APK 已推送到设备（" + std::to_string(fsize) + " 字节）");
     std::string sizeOut = serial_.Run("wc -c < " + gpath, 30000, true, 0);
     long long guestSize = -1;
     {
@@ -916,22 +1027,38 @@ void Engine::InstallApk(const std::string& pathUtf8) {
         return;
     }
     Logf("INSTALL pushed %s bytes=%lld", gpath.c_str(), fsize);
+    appendLog("正在执行 pm install…");
+    setStatus("正在安装 APK…");
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        install_.progress = -1.0f;  // 滚动加载条
+    }
+    notify();
     std::string pmOut = serial_.Run(
         "pm install -r " + gpath + " </dev/null >/data/local/tmp/p0_pm.log 2>&1; cat /data/local/tmp/p0_pm.log",
         180000, false, 300);
     Logf("INSTALL pm out=[%s]", pmOut.c_str());
-    if (pmOut.find("Success") == std::string::npos) {
-        std::wstring w = Utf8ToWide(pmOut);
-        if (w.size() > 400) w = w.substr(0, 400) + L"…";
-        fail(L"APK 安装失败：\n" + w);
+    if (!IsPmInstallSuccess(pmOut)) {
+        std::string msg = FormatPmInstallFailure(pmOut);
+        Logf("INSTALL error detail=[%s]", msg.c_str());
+        serial_.Run("rm -f " + gpath + " /data/local/tmp/p0_pm.log", 15000, false, 0);
+        failDetail(msg);
         return;
     }
     serial_.Run("rm -f " + gpath + " /data/local/tmp/p0_pm.log", 15000, false, 0);
     {
+        std::string detail = ExtractPmInstallOutput(pmOut);
+        if (detail.empty()) detail = "Success";
         std::lock_guard<std::mutex> g(mu_);
-        lastInfo_ = L"APK 安装成功";
+        if (!install_.output.empty() && install_.output.back() != '\n') install_.output += '\n';
+        install_.output += "\n系统返回：\n" + detail + "\n";
+        install_.state = InstallState::Success;
+        install_.success = true;
+        install_.progress = 1.0f;
+        install_.statusLine = "安装成功";
     }
-    if (ui_) PostMessageW(ui_, WM_P0_INFO, 0, 0);
+    Logf("INSTALL success");
+    notify();
     PostRefreshCatalog();
 }
 
@@ -973,6 +1100,8 @@ static bool QmpQuit(int port) {
 }
 
 void Engine::StopQemu(const char* reason, int graceMs) {
+    CancelDropCache("instance-stop");
+    dataResizePending_ = false;
     Logf("INSTANCE stop requested reason=%s pid=%lu grace=%dms", reason, (unsigned long)qemuPid_, graceMs);
     auto pids = FindQemuPids();
     if (qemuPid_ == 0 && !pids.empty()) NoteQemuPid(pids[0]);
@@ -1218,6 +1347,9 @@ bool Engine::AttachAll() {
         std::lock_guard<std::mutex> g(pendingLoadingMu_);
         pendingLoading_.clear();
     }
+    dataResizePending_ = true;
+    dataResizeAttempts_ = 0;
+    dataResizeNextMs_ = 0;
     ready_ = true;
     Logf("GUI_READY apps=%zu", Apps().size());
     if (ui_) PostMessageW(ui_, WM_P0_READY, 0, 0);
@@ -1277,6 +1409,90 @@ void Engine::ActivateApp(const std::string& pkg) {
                 SetForegroundWindow(hwnd);
             }
             break;
+        }
+    }
+}
+
+/* Phase 1 D: after a user-initiated close's force-stop has completed, wait
+ * 15s with debounce. Another user close inside the window resets the 15s;
+ * once the last close has been quiet for 15s, run guest drop_caches once. */
+void Engine::ScheduleDropCache(const std::string& pkg) {
+    if (EnvStr("P0MGR_DROPCACHE", "1") == "0") {
+        Logf("DROPCACHE disabled pkg=%s", pkg.c_str());
+        return;
+    }
+    bool resetting = dropCacheDueMs_ != 0;
+    int delayMs = EnvInt("P0MGR_DROPCACHE_DELAY_MS", 15000);
+    if (delayMs < 0) delayMs = 0;
+    dropCacheDueMs_ = NowMs() + (uint64_t)delayMs;
+    Logf("DROPCACHE %s pkg=%s delay_ms=%d (force-stop done)",
+         resetting ? "reset" : "arm", pkg.c_str(), delayMs);
+}
+
+void Engine::CancelDropCache(const char* reason) {
+    if (dropCacheDueMs_) {
+        dropCacheDueMs_ = 0;
+        Logf("DROPCACHE cancel reason=%s", reason);
+    }
+}
+
+void Engine::RunDropCache() {
+    uint64_t t0 = NowMs();
+    std::string cmd = SuPrefix() +
+        " sh -c \"echo 1 > /proc/sys/vm/drop_caches && echo __P0_DROP_OK__\"";
+    std::string out = serial_.Run(cmd, 15000, false, 0);
+    bool ok = out.find("__P0_DROP_OK__") != std::string::npos;
+    Logf("DROPCACHE run ok=%d elapsed_ms=%llu out=[%s]", ok ? 1 : 0,
+         (unsigned long long)(NowMs() - t0), out.c_str());
+}
+
+void Engine::MaybeRunScheduledDropCache() {
+    if (!dropCacheDueMs_ || NowMs() < dropCacheDueMs_) return;
+    dropCacheDueMs_ = 0;
+    if (!ready_ || stopping_ || !serial_.alive()) {
+        Logf("DROPCACHE skip ready=%d stopping=%d serial=%d", ready_ ? 1 : 0,
+             stopping_ ? 1 : 0, serial_.alive() ? 1 : 0);
+        return;
+    }
+    RunDropCache();
+}
+
+/* Scheme 1 guest-side one-shot ext4 grow: after sys.boot_completed=1, resolve
+ * the currently mounted /data block device dynamically (dm-default-key name is
+ * not stable) and run online resize2fs. Idempotent: resize2fs is a fast no-op
+ * when the filesystem already fills the device. */
+void Engine::MaybeResizeData() {
+    if (!dataResizePending_ || !ready_ || stopping_) return;
+    if (NowMs() < dataResizeNextMs_) return;
+    std::string bv = serial_.Run("getprop sys.boot_completed", 8000, false, 0);
+    if (Trim(bv) != "1") {
+        dataResizeNextMs_ = NowMs() + 3000;
+        return;
+    }
+    dataResizePending_ = false;
+    uint64_t t0 = NowMs();
+    std::string cmd = SuPrefix() +
+        " sh -c 'T=/data/local/tmp/p0e2fs; R=\"resize2fs\"; "
+        "if [ -x $T/ld-linux-x86-64.so.2 ] && [ -x $T/resize2fs ]; then "
+        "R=\"$T/ld-linux-x86-64.so.2 --library-path $T $T/resize2fs\"; "
+        "elif [ -x $T/ld-linux-aarch64.so.1 ] && [ -x $T/resize2fs ]; then "
+        "R=\"$T/ld-linux-aarch64.so.1 --library-path $T $T/resize2fs\"; fi; "
+        "d=$(grep -m1 \" /data \" /proc/mounts | cut -d\" \" -f1); "
+        "if [ -z \"$d\" ]; then echo DATA_RESIZE no_mount; exit 0; fi; "
+        "b=$(blockdev --getsize64 \"$d\" 2>/dev/null); "
+        "echo DATA_RESIZE dev=$d block=$b; $R \"$d\" 2>&1; df -h /data | tail -1' </dev/null";
+    std::string out = serial_.Run(cmd, 120000, false, 0);
+    bool ok = out.find("DATA_RESIZE dev=") != std::string::npos &&
+              out.find("unsupported feature") == std::string::npos;
+    Logf("DATA resize ok=%d elapsed_ms=%llu out=[%s]", ok ? 1 : 0,
+         (unsigned long long)(NowMs() - t0), out.c_str());
+    if (!ok) {
+        // KernelSU's su hook may not be ready in the first seconds after boot;
+        // retry a bounded number of times without blocking the UI.
+        if (++dataResizeAttempts_ < 18) {
+            dataResizePending_ = true;
+            dataResizeNextMs_ = NowMs() + 10000;
+            Logf("DATA resize retry scheduled attempt=%d", dataResizeAttempts_);
         }
     }
 }
@@ -1751,6 +1967,9 @@ void Engine::DoClose(const std::string& pkg, const char* reason) {
     int disp = StateOf(pkg).disp;
     Logf("ACT close pkg=%s disp=%d reason=%s", pkg.c_str(), disp, reason);
     ForceStopPkg(pkg);
+    /* D is triggered only by a user-closed app window (TaskKind::Close
+     * passes reason="user"), timed after force-stop has completed. */
+    if (reason && strcmp(reason, "user") == 0) ScheduleDropCache(pkg);
     if (disp >= 0) ctl_.ClearApp(pkg, disp);
     {
         std::lock_guard<std::mutex> g(mu_);

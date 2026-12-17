@@ -239,6 +239,12 @@ void SerialHandleLine(const std::string& line0) {
                  std::to_string(10 + kv.first) + "}\n";
         }
         out = s;
+    } else if (cmd.find("resize2fs") != std::string::npos) {
+        tag = "DATA_RESIZE";
+        out = "DATA_RESIZE_MOCK_OK";
+    } else if (cmd.find("drop_caches") != std::string::npos) {
+        tag = "DROP_CACHES";
+        out = "__P0_DROP_OK__";
     } else {
         tag = "OTHER";
     }
@@ -264,6 +270,8 @@ void SerialServer(int port) {
         SOCKET c = accept(l, nullptr, nullptr);
         if (c == INVALID_SOCKET) continue;
         Logf("MOCK serial client connected");
+        // 模拟 GSI 控制台提示符（p0mgr ColdBoot 先 WaitForConsole 等 console prompt 再发命令）
+        SendAll(c, "console:/ $ ", 12);
         std::string buf;
         char tmp[8192];
         while (!g_stop) {

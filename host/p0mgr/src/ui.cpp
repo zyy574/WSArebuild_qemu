@@ -10,15 +10,19 @@
 #include <dxgi.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
@@ -52,6 +56,15 @@ HWND g_hwnd = nullptr;
 bool g_testMode = false;
 bool g_closing = false;
 bool g_swapOccluded = false;
+
+// 按需渲染：仅在输入/状态变化/动画期间出帧，空闲时不占 GPU。
+// （旧实现每帧无条件 Render + Present(1,0)，弱 GPU 上闲置也持续 20-30% 占用。）
+bool g_uiDirty = true;
+uint64_t g_forceFramesUntilMs = 0;   // 输入后短时连帧，让点击/弹层/动画走完
+uint64_t g_toastWallUntilMs = 0;     // toast 消失的墙钟时刻（用于定时唤醒）
+uint64_t g_frameCount = 0;
+uint64_t g_uiLoopStartMs = 0;
+int g_tab = 0;  // 0 应用 / 1 选项
 
 UINT g_dpi = 96;
 float g_scale = 1.0f;
@@ -91,11 +104,20 @@ std::map<std::string, ID3D11ShaderResourceView*> g_iconCache;
 std::string g_selectedPkg;
 std::string g_ctxPkg;
 bool g_appsDirty = true;
-int g_tab = 0;  // 0 应用 / 1 选项
 
 std::string g_errorText;
 bool g_errorPending = false;
 bool g_errorOpen = false;
+bool g_errorScrollTop = true;
+bool g_errorCopied = false;
+// APK 安装模态框状态
+bool g_installPending = false;
+bool g_installOpen = false;
+bool g_installScrollTop = true;
+bool g_installFollowTail = true;
+bool g_installCopied = false;
+size_t g_installSeenOutput = 0;
+InstallState g_installSeenState = InstallState::None;
 std::string g_toast;
 double g_toastUntil = 0.0;
 
@@ -161,6 +183,258 @@ std::string FormatUptime(uint64_t sinceMs) {
     else
         snprintf(buf, sizeof(buf), "%02llu:%02llu", (unsigned long long)m, (unsigned long long)s);
     return buf;
+}
+
+// ---------------- 触控输入（WM_TOUCH -> 列表拖动/惯性滚动 + 合成鼠标点击） ----------------
+// 触摸设备上 RegisterTouchWindow 后系统不再把触摸提升为鼠标消息，因此：
+//   - 单击/双击：向 ImGui 注入触摸源（TouchScreen）的按下/抬起，复用原有按钮/行点击逻辑；
+//   - 纵向拖动：若起点所在的 ImGui 窗口（或祖先）可纵向滚动，则直接改其 ScrollTarget；
+//     超过阈值即取消待处理的点击（发送 FarPos+Up），松手后按速度继续惯性滑动直到衰减；
+//   - 仅跟踪第一个触点，其余触点忽略（列表单指滑动即可）。
+struct TouchSynthEvent {
+    int kind;  // 0=pos 1=far 2=button down 3=button up
+    float x, y;
+};
+
+struct TouchState {
+    bool active = false;    // 当前有主触点在屏上
+    bool moved = false;     // 已超过拖动阈值（本次触摸不再是点击）
+    bool dragging = false;  // 正在拖动可滚动列表
+    bool inertia = false;   // 松手后的惯性滚动中
+    DWORD pointerId = 0;
+    float startX = 0, startY = 0;
+    float curX = 0, curY = 0;
+    float lastY = 0;
+    uint64_t downMs = 0, lastMoveMs = 0, lastInertiaMs = 0;
+    ImGuiWindow* target = nullptr;
+    ImGuiID targetId = 0;
+    float baseScroll = 0;   // 拖动起始时目标的 Scroll.y
+    float scrollPos = 0;    // 当前滚动位置（px）
+    float velocity = 0;     // 滚动速度（内容 px/s，正=向下滚动/内容上移）
+};
+
+TouchState g_touch;
+std::deque<TouchSynthEvent> g_touchSynth;
+
+bool TouchLogEnabled() {
+    static int s = -1;
+    if (s < 0) s = EnvFlag("P0MGR_TOUCH_LOG") ? 1 : 0;
+    return s != 0;
+}
+
+float ClampF(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+ImGuiWindow* FindTouchScrollTarget(float x, float y) {
+    if (!ImGui::GetCurrentContext()) return nullptr;
+    ImGuiWindow* hovered = nullptr;
+    ImGuiWindow* under = nullptr;
+    ImGui::FindHoveredWindowEx(ImVec2(x, y), false, &hovered, &under);
+    for (ImGuiWindow* w = hovered; w; w = w->ParentWindow) {
+        if (w->ScrollMax.y > 0.5f && !(w->Flags & ImGuiWindowFlags_NoScrollWithMouse)) return w;
+    }
+    return nullptr;
+}
+
+void TouchQueue(int kind, float x = 0.0f, float y = 0.0f) { g_touchSynth.push_back({kind, x, y}); }
+
+void TouchCancelPendingClick() {
+    TouchQueue(1);  // FarPos
+    TouchQueue(3);  // ButtonUp
+}
+
+void TouchDown(DWORD id, float x, float y) {
+    if (g_touch.active) return;  // 忽略第二触点
+    g_touch = TouchState{};
+    g_touch.inertia = false;
+    g_touch.active = true;
+    g_touch.pointerId = id;
+    g_touch.startX = g_touch.curX = x;
+    g_touch.startY = g_touch.curY = g_touch.lastY = y;
+    g_touch.downMs = g_touch.lastMoveMs = NowMs();
+    g_touch.target = FindTouchScrollTarget(x, y);
+    g_touch.targetId = g_touch.target ? g_touch.target->ID : 0;
+    g_touch.baseScroll = g_touch.target ? g_touch.target->Scroll.y : 0.0f;
+    g_touch.scrollPos = g_touch.baseScroll;
+    TouchQueue(0, x, y);
+    TouchQueue(2);  // ButtonDown
+    g_uiDirty = true;
+    if (TouchLogEnabled())
+        Logf("TOUCH down id=%lu x=%.1f y=%.1f target=%s maxScroll=%.1f scroll=%.1f", (unsigned long)id, x, y,
+             g_touch.target ? g_touch.target->Name : "(none)", g_touch.target ? g_touch.target->ScrollMax.y : 0.0f,
+             g_touch.baseScroll);
+}
+
+void TouchMove(DWORD id, float x, float y) {
+    if (!g_touch.active || id != g_touch.pointerId) return;
+    const uint64_t now = NowMs();
+    const float s = g_scale > 0.0f ? g_scale : 1.0f;
+    const float threshold = 8.0f * s;
+    if (!g_touch.moved) {
+        const float dx = x - g_touch.startX;
+        const float dy = y - g_touch.startY;
+        if (fabsf(dx) > threshold || fabsf(dy) > threshold) {
+            g_touch.moved = true;
+            TouchCancelPendingClick();
+            if (g_touch.target && g_touch.targetId != 0 && g_touch.target->ID == g_touch.targetId &&
+                g_touch.target->ScrollMax.y > 0.5f) {
+                g_touch.dragging = true;
+                g_touch.baseScroll = g_touch.target->Scroll.y;
+                g_touch.scrollPos = g_touch.baseScroll;
+                g_touch.velocity = 0.0f;
+            }
+            if (TouchLogEnabled())
+                Logf("TOUCH drag %s x=%.1f y=%.1f target=%s", g_touch.dragging ? "start" : "cancel", x, y,
+                     g_touch.target ? g_touch.target->Name : "(none)");
+        }
+    }
+    if (g_touch.moved && g_touch.dragging && g_touch.target && g_touch.target->ID == g_touch.targetId) {
+        ImGuiWindow* w = g_touch.target;
+        const float dyStep = g_touch.lastY - y;  // 手指上滑 -> dyStep>0 -> 内容上移/滚动增大
+        const float dt = (float)(now - g_touch.lastMoveMs) / 1000.0f;
+        g_touch.scrollPos = ClampF(g_touch.baseScroll + (g_touch.startY - y), 0.0f, w->ScrollMax.y);
+        if (dt > 0.0005f) {
+            float inst = dyStep / dt;
+            if (inst > 12000.0f) inst = 12000.0f;
+            if (inst < -12000.0f) inst = -12000.0f;
+            g_touch.velocity = g_touch.velocity * 0.60f + inst * 0.40f;
+        }
+        w->ScrollTarget.y = g_touch.scrollPos;
+        w->ScrollTargetCenterRatio.y = 0.0f;
+        w->ScrollTargetEdgeSnapDist.y = 0.0f;
+        g_uiDirty = true;
+    }
+    g_touch.lastY = g_touch.curY = y;
+    g_touch.curX = x;
+    g_touch.lastMoveMs = now;
+    if (!g_touch.moved) g_uiDirty = true;
+}
+
+void TouchUp(DWORD id) {
+    if (!g_touch.active || id != g_touch.pointerId) return;
+    const uint64_t now = NowMs();
+    if (g_touch.dragging && g_touch.target && g_touch.target->ID == g_touch.targetId) {
+        ImGuiWindow* w = g_touch.target;
+        float v = (now - g_touch.lastMoveMs > 80) ? 0.0f : g_touch.velocity;
+        if (fabsf(v) > 250.0f && w->ScrollMax.y > 0.5f) {
+            g_touch.inertia = true;
+            g_touch.lastInertiaMs = now;
+            g_touch.velocity = v;
+            w->ScrollTarget.y = g_touch.scrollPos;
+            w->ScrollTargetCenterRatio.y = 0.0f;
+            w->ScrollTargetEdgeSnapDist.y = 0.0f;
+            if (TouchLogEnabled()) Logf("TOUCH fling start v=%.0f scroll=%.1f", v, g_touch.scrollPos);
+        } else {
+            g_touch.velocity = 0.0f;
+            if (TouchLogEnabled()) Logf("TOUCH drag end scroll=%.1f v=%.0f", g_touch.scrollPos, v);
+        }
+        g_uiDirty = true;
+    } else if (!g_touch.moved) {
+        TouchQueue(0, g_touch.curX, g_touch.curY);
+        TouchQueue(3);
+        if (TouchLogEnabled()) Logf("TOUCH tap x=%.1f y=%.1f", g_touch.curX, g_touch.curY);
+    }
+    g_touch.active = false;
+    g_touch.dragging = false;
+    g_touch.pointerId = 0;
+}
+
+// 返回 true 表示本帧需要重绘（惯性仍在滑动或刚结束需出最终帧）
+bool TouchTick(uint64_t nowMs) {
+    if (!g_touch.inertia) return false;
+    ImGuiWindow* w = g_touch.target;
+    if (!w || g_touch.targetId == 0 || w->ID != g_touch.targetId) {
+        g_touch.inertia = false;
+        return false;
+    }
+    const double dtSec = (double)(nowMs - g_touch.lastInertiaMs) / 1000.0;
+    g_touch.lastInertiaMs = nowMs;
+    if (dtSec <= 0.0) return true;
+    const float dt = (float)(dtSec > 0.05 ? 0.05 : dtSec);
+    const float maxS = w->ScrollMax.y;
+    if (maxS <= 0.5f) {
+        g_touch.inertia = false;
+        return false;
+    }
+    float v = g_touch.velocity;
+    float pos = g_touch.scrollPos + v * dt;
+    v *= expf(-4.5f * dt);
+    if (pos <= 0.0f) {
+        pos = 0.0f;
+        v = 0.0f;
+    } else if (pos >= maxS) {
+        pos = maxS;
+        v = 0.0f;
+    }
+    g_touch.scrollPos = pos;
+    g_touch.velocity = v;
+    w->ScrollTarget.y = pos;
+    w->ScrollTargetCenterRatio.y = 0.0f;
+    w->ScrollTargetEdgeSnapDist.y = 0.0f;
+    if (fabsf(v) < 30.0f) {
+        g_touch.inertia = false;
+        if (TouchLogEnabled()) Logf("TOUCH fling end scroll=%.1f", pos);
+    }
+    return true;
+}
+
+// 每帧在 ImGui_ImplWin32_NewFrame 之后、ImGui::NewFrame 之前调用：
+// 注入触摸合成的鼠标事件；同时保证触摸按住期间位置不被后端 OS 光标回退覆盖。
+void FeedTouchToImGui() {
+    if (!ImGui::GetCurrentContext()) {
+        g_touchSynth.clear();
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (g_touch.active) {
+        io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+        if (g_touch.dragging || g_touch.moved)
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        else
+            io.AddMousePosEvent(g_touch.curX, g_touch.curY);
+    }
+    for (const auto& e : g_touchSynth) {
+        io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+        switch (e.kind) {
+            case 0: io.AddMousePosEvent(e.x, e.y); break;
+            case 1: io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); break;
+            case 2: io.AddMouseButtonEvent(0, true); break;
+            case 3: io.AddMouseButtonEvent(0, false); break;
+            default: break;
+        }
+    }
+    g_touchSynth.clear();
+}
+
+void OnTouchMessage(HWND h, WPARAM w, LPARAM l) {
+    const UINT count = (UINT)w;
+    if (count == 0 || count > 10) {
+        if (l) CloseTouchInputHandle((HTOUCHINPUT)l);
+        return;
+    }
+    TOUCHINPUT ti[10] = {};
+    if (!GetTouchInputInfo((HTOUCHINPUT)l, count, ti, sizeof(TOUCHINPUT))) {
+        if (l) CloseTouchInputHandle((HTOUCHINPUT)l);
+        return;
+    }
+    g_forceFramesUntilMs = NowMs() + 300;
+    for (UINT i = 0; i < count; ++i) {
+        POINT pt;
+        pt.x = (LONG)llround((double)ti[i].x / 100.0);
+        pt.y = (LONG)llround((double)ti[i].y / 100.0);
+        ScreenToClient(h, &pt);
+        const float x = (float)pt.x;
+        const float y = (float)pt.y;
+        if (ti[i].dwFlags & TOUCHEVENTF_DOWN) {
+            if (GetForegroundWindow() != h) SetForegroundWindow(h);
+            TouchDown(ti[i].dwID, x, y);
+        } else if (ti[i].dwFlags & TOUCHEVENTF_UP) {
+            TouchUp(ti[i].dwID);
+        } else if (ti[i].dwFlags & TOUCHEVENTF_MOVE) {
+            TouchMove(ti[i].dwID, x, y);
+        }
+    }
+    CloseTouchInputHandle((HTOUCHINPUT)l);
+    g_uiDirty = true;
 }
 
 // ---------------- 图标纹理（WIC 解码 PNG -> DX11 SRV） ----------------
@@ -264,11 +538,18 @@ void DoStopPkg(const std::string& pkg) {
 void ShowToast(const std::string& msg) {
     g_toast = msg;
     g_toastUntil = ImGui::GetTime() + 6.0;
+    g_toastWallUntilMs = NowMs() + 6000;  // 到点唤醒重绘一次让 toast 消失
+    g_uiDirty = true;
 }
 
 void ShowError(const std::string& msg) {
     g_errorText = msg;
-    if (!g_testMode) g_errorPending = true;
+    g_errorScrollTop = true;
+    g_errorCopied = false;
+    if (!g_testMode) {
+        g_errorPending = true;
+        g_uiDirty = true;
+    }
 }
 
 void DoShortcutPkg(LinkWhere where, const std::string& pkg) {
@@ -300,7 +581,6 @@ void DoInstallApk() {
         std::wstring path(buf);
         Logf("UI install apk path=%ls", path.c_str());
         g_eng->PostInstallApk(path);
-        ShowToast("正在安装 APK：" + WideToUtf8(path));
     }
 }
 
@@ -381,9 +661,9 @@ void ApplyStyleAndFonts(bool rebuildFonts) {
         io.Fonts->Clear();
         const char* bodyPath =
             FileExists(L"C:\\Windows\\Fonts\\msyh.ttc") ? "C:\\Windows\\Fonts\\msyh.ttc" : "C:\\Windows\\Fonts\\simsun.ttc";
-        // SimplifiedCommon (2500 常用字) 缺 帧/瞬/烁 等字：把源码里用到的所有非 ASCII 字符并入子集。
+        // 常用 2500 字缺少“哔/哩”等应用名用字：正文字体改用完整 CJK 范围，避免目录/APK 名渲染缺字。
         ImFontGlyphRangesBuilder bodyRb;
-        bodyRb.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        bodyRb.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
         bodyRb.AddText(kP0UiExtraGlyphs);
         static ImVector<ImWchar> bodyRanges;
         bodyRb.BuildRanges(&bodyRanges);
@@ -768,7 +1048,7 @@ void RenderOptions() {
     struct OptionsDraft {
         bool loaded = false;
         bool freeze = false;
-        int mem = 3072, cpu = 4, idle = 300, mode = 0;
+        int mem = 3072, cpu = 4, idle = 300, mode = 0, dataMax = 64;
     };
     static OptionsDraft d;
     auto reloadFromEngine = [&]() {
@@ -778,6 +1058,7 @@ void RenderOptions() {
         d.mem = c.memMb;
         d.cpu = c.cpuCores;
         d.idle = c.idleTimeoutSec;
+        d.dataMax = c.dataMaxGb;
         d.mode = (c.runMode == RunMode::Always) ? 1 : 0;
         d.loaded = true;
     };
@@ -788,7 +1069,8 @@ void RenderOptions() {
     if (g_eng && d.loaded) {
         VmConfig c = g_eng->GetVmConfig();
         dirty = (d.freeze != g_eng->FreezeMask() || d.mem != c.memMb || d.cpu != c.cpuCores ||
-                 d.idle != c.idleTimeoutSec || d.mode != (int)c.runMode);
+                 d.idle != c.idleTimeoutSec || d.dataMax != c.dataMaxGb ||
+                 d.mode != (int)c.runMode);
     }
 
     // 冻结画面
@@ -826,13 +1108,20 @@ void RenderOptions() {
             ImGui::SetNextItemWidth(180 * s);
             ImGui::InputInt("##vmCpu", &d.cpu, 1, 0);
 
+            ImGui::TextUnformatted("data 分区容量上限 (GiB)");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputInt("##vmDataMax", &d.dataMax, 8, 0);
+            ImGui::SameLine(0, 8 * s);
+            DimWrapped("8–512；稀疏 qcow2，按实际写入占用宿主空间");
+
             ImGui::TextUnformatted("空闲超时 (秒)");
             ImGui::SetNextItemWidth(180 * s);
             ImGui::InputInt("##vmIdle", &d.idle, 30, 0);
             ImGui::SameLine(0, 8 * s);
             DimWrapped("0 = 禁用自动关闭");
 
-            DimWrapped("内存上限与 CPU 核心数在下次启动实例时生效；运行模式与空闲超时立即生效。");
+            DimWrapped("内存上限、CPU 核心数与 data 容量上限在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
+            DimWrapped("运行模式与空闲超时立即生效。");
             DimWrapped("始终运行：管理器启动即拉起 QEMU，无窗口也不自动关闭。");
             DimWrapped("按需：管理器启动不自启；所有应用窗口关闭并持续超过空闲超时后自动关闭实例。");
         }
@@ -864,14 +1153,16 @@ void RenderOptions() {
                 int mem = d.mem < 512 ? 512 : (d.mem > 16384 ? 16384 : d.mem);
                 int cpu = d.cpu < 1 ? 1 : (d.cpu > 64 ? 64 : d.cpu);
                 int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
-                d.mem = mem; d.cpu = cpu; d.idle = idle;
+                int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
+                d.mem = mem; d.cpu = cpu; d.idle = idle; d.dataMax = dataMax;
                 VmConfig c;
                 c.memMb = mem;
                 c.cpuCores = cpu;
                 c.idleTimeoutSec = idle;
+                c.dataMaxGb = dataMax;
                 c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
-                Logf("UI options apply freeze=%d mem=%d cpu=%d mode=%d idle=%d",
-                     d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec);
+                Logf("UI options apply freeze=%d mem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d",
+                     d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb);
                 g_eng->PostSetFreezeMask(d.freeze);
                 g_eng->PostSetVmConfig(c);
             }
@@ -909,9 +1200,13 @@ void RenderUi() {
                      ImGuiWindowFlags_NoScrollWithMouse);
 
     if (g_errorPending) {
-        ImGui::OpenPopup("提示");
+        ImGui::OpenPopup("错误详情");
         g_errorOpen = true;
         g_errorPending = false;
+    }
+    if (g_installPending) {
+        ImGui::OpenPopup("安装 APK");
+        g_installPending = false;
     }
 
     const ImVec2 wp = ImGui::GetWindowPos();
@@ -989,19 +1284,196 @@ void RenderUi() {
                     g_toast.c_str());
     }
 
-    // 错误提示模态框
+    // 错误详情模态框：固定大小窗口，正文区域可上下滚动，完整展示长错误。
     if (g_errorOpen) {
-        if (ImGui::BeginPopupModal("提示", &g_errorOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::PushTextWrapPos(420 * s);
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float modalW = std::max(320.0f * s, std::min(760.0f * s, vp->WorkSize.x - 40.0f * s));
+        const float modalH = std::max(240.0f * s, std::min(520.0f * s, vp->WorkSize.y - 40.0f * s));
+        ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(
+                ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            // 模态弹窗使用 WindowRounding（ImGui 中 Modal 不吃 PopupRounding），并加大内边距避免文字贴边。
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * s, 20.0f * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f * s, 10.0f * s));
+            if (ImGui::BeginPopupModal("错误详情", &g_errorOpen,
+                                       ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+                ImGui::TextColored(g_pal.dim, "可上下滚动查看完整错误信息；如为安装失败，可复制后反馈。");
+            ImGui::Spacing();
+            const float footerH = 46.0f * s;
+            float childH = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - footerH -
+                           ImGui::GetStyle().WindowPadding.y;
+            if (childH < 80.0f * s) childH = 80.0f * s;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * s, 12.0f * s));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, WithA(g_pal.bg, 0.65f));
+            ImGui::BeginChild("##error_scroll", ImVec2(0, childH),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_None);
+            if (g_errorScrollTop) {
+                ImGui::SetScrollY(0.0f);
+                g_errorScrollTop = false;
+            }
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(g_errorText.c_str());
             ImGui::PopTextWrapPos();
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
             ImGui::Spacing();
-            if (ImGui::Button("确定", ImVec2(88 * s, 30 * s)) || ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+            const float btnW = 96.0f * s;
+            const float okW = 88.0f * s;
+            const float gap = 8.0f * s;
+            float bx = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - btnW - gap - okW;
+            if (bx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(bx);
+            if (ImGui::Button(g_errorCopied ? "已复制" : "复制错误", ImVec2(btnW, 30.0f * s))) {
+                ImGui::SetClipboardText(g_errorText.c_str());
+                g_errorCopied = true;
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (ImGui::Button("确定", ImVec2(okW, 30.0f * s)) || ImGui::IsKeyPressed(ImGuiKey_Enter) ||
                 ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 ImGui::CloseCurrentPopup();
                 g_errorOpen = false;
+                g_errorCopied = false;
             }
             ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar(3);
+    }
+
+    // APK 安装模态框：安装全程展示；运行中为滚动加载条 + 可滚动日志，结束后显示成功/失败与完整输出。
+    if (g_installOpen && g_eng) {
+        const InstallSnapshot inst = g_eng->GetInstallSnapshot();
+        if (inst.state == InstallState::None) {
+            g_installOpen = false;
+        } else {
+            ImGuiViewport* vp = ImGui::GetMainViewport();
+            const float modalW = std::max(360.0f * s, std::min(780.0f * s, vp->WorkSize.x - 40.0f * s));
+            const float modalH = std::max(280.0f * s, std::min(560.0f * s, vp->WorkSize.y - 40.0f * s));
+            ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+            ImGui::SetNextWindowPos(
+                ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * s, 20.0f * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f * s, 10.0f * s));
+            if (ImGui::BeginPopupModal("安装 APK", nullptr,
+                                       ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoMove)) {
+                const bool running = inst.state == InstallState::Running;
+                const bool success = inst.state == InstallState::Success;
+                const bool failed = inst.state == InstallState::Failed;
+                const bool stateChanged = inst.state != g_installSeenState;
+
+                // 标题
+                ImGui::PushFont(g_fontBold);
+                const char* heading = running ? "正在安装 APK…" : success ? "安装成功" : "安装失败";
+                const ImVec4 hcol = success ? g_pal.green : failed ? g_pal.red : g_pal.accent;
+                ImGui::TextColored(hcol, "%s", heading);
+                ImGui::PopFont();
+
+                // 状态行 + APK 路径
+                std::string status = inst.statusLine.empty() ? (running ? "正在安装…" : heading) : inst.statusLine;
+                ImGui::TextUnformatted(status.c_str());
+                if (!inst.apkPath.empty()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, g_pal.dim);
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(inst.apkPath.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::PopStyleColor();
+                }
+                ImGui::Spacing();
+
+                // 加载条：推送阶段为确定进度；等待/安装阶段为滚动加载条；结束显示满条
+                {
+                    const float barW = ImGui::GetContentRegionAvail().x;
+                    const float barH = 14.0f * s;
+                    const ImVec2 bp = ImGui::GetCursorScreenPos();
+                    ImDrawList* dlg = ImGui::GetWindowDrawList();
+                    const ImVec2 br(bp.x + barW, bp.y + barH);
+                    const float rounding = barH * 0.5f;
+                    dlg->AddRectFilled(bp, br, ToU32(WithA(g_pal.text, 0.10f)), rounding);
+                    dlg->PushClipRect(bp, br, true);
+                    const ImVec4 fillCol = success ? g_pal.green : failed ? g_pal.red : g_pal.accent;
+                    if (running && inst.progress < 0.0f) {
+                        // 滚动条：固定宽度滑块循环扫过，连续帧驱动。
+                        const float segW = barW * 0.30f;
+                        const float t = fmodf((float)ImGui::GetTime() * 0.55f, 1.0f);
+                        const float x0 = bp.x - segW + t * (barW + segW);
+                        dlg->AddRectFilled(ImVec2(x0, bp.y), ImVec2(x0 + segW, br.y), ToU32(fillCol), rounding);
+                    } else {
+                        float frac = inst.progress;
+                        if (frac < 0.0f) frac = 0.0f;
+                        if (frac > 1.0f) frac = 1.0f;
+                        if (frac > 0.0f)
+                            dlg->AddRectFilled(bp, ImVec2(bp.x + barW * frac, br.y), ToU32(fillCol), rounding);
+                    }
+                    dlg->PopClipRect();
+                    ImGui::Dummy(ImVec2(barW, barH));
+                }
+                ImGui::Spacing();
+
+                // 可滚动输出区
+                const float footerH = 46.0f * s;
+                float childH = ImGui::GetContentRegionAvail().y - footerH;
+                if (childH < 100.0f * s) childH = 100.0f * s;
+                const bool newOutput = inst.output.size() != g_installSeenOutput || stateChanged;
+                if (stateChanged && !running) g_installScrollTop = true;
+                if (stateChanged) {
+                    g_installSeenState = inst.state;
+                    if (running) g_installFollowTail = true;
+                }
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * s, 12.0f * s));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, WithA(g_pal.bg, 0.65f));
+                ImGui::BeginChild("##install_scroll", ImVec2(0, childH),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                  ImGuiWindowFlags_None);
+                if (g_installScrollTop) {
+                    ImGui::SetScrollY(0.0f);
+                    g_installScrollTop = false;
+                }
+                const bool userWheel = ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f;
+                if (userWheel) g_installFollowTail = false;
+                std::string shown = inst.output;
+                if (shown.empty()) shown = status;
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(shown.c_str());
+                ImGui::PopTextWrapPos();
+                if (newOutput && running && g_installFollowTail)
+                    ImGui::SetScrollY(ImGui::GetScrollMaxY());
+                if (!userWheel && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 2.0f)
+                    g_installFollowTail = true;
+                g_installSeenOutput = inst.output.size();
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar();
+                ImGui::Spacing();
+
+                // 底部按钮
+                const float btnW = 132.0f * s;
+                const float okW = 88.0f * s;
+                const float gap = 8.0f * s;
+                float bx = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - btnW - gap - okW;
+                if (bx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(bx);
+                if (ImGui::Button(g_installCopied ? "已复制" : "复制全部输出", ImVec2(btnW, 30.0f * s))) {
+                    ImGui::SetClipboardText((inst.output.empty() ? status : inst.output).c_str());
+                    g_installCopied = true;
+                }
+                ImGui::SameLine(0.0f, gap);
+                ImGui::BeginDisabled(running);
+                if (ImGui::Button("确定", ImVec2(okW, 30.0f * s)) ||
+                    (!running && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_Escape)))) {
+                    ImGui::CloseCurrentPopup();
+                    g_installOpen = false;
+                    g_installCopied = false;
+                    g_installSeenState = InstallState::None;
+                    g_installSeenOutput = 0;
+                }
+                ImGui::EndDisabled();
+                ImGui::EndPopup();
+            }
+            ImGui::PopStyleVar(3);
         }
     }
 
@@ -1010,8 +1482,77 @@ void RenderUi() {
     ImGui::PopStyleVar(3);
 }
 
+// ---------------- 按需渲染调度 ----------------
+bool IsUserInputMessage(UINT msg) {
+    switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK:
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+        case WM_CHAR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// UI 可见状态签名：后台轮询（1s）时无消息也能发现引擎状态变化并触发一次重绘
+uint64_t UiStateHash() {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    auto mixStr = [&](const std::string& s) {
+        for (unsigned char c : s) mix(c);
+        mix(0xFF);
+    };
+    InstanceSnapshot snap{};
+    if (g_eng) snap = g_eng->GetInstanceSnapshot();
+    mix((uint64_t)snap.state);
+    mix((uint64_t)snap.qemuPid);
+    mix(snap.stopping ? 1 : 0);
+    mix(snap.pidAlive ? 1 : 0);
+    mix((uint64_t)snap.screens.size());
+    for (const auto& kv : snap.screens) {
+        mix((uint64_t)kv.first);
+        mixStr(kv.second);
+    }
+    for (const auto& a : g_apps) {
+        AppRuntime rt{};
+        if (g_eng) rt = g_eng->StateOf(a.pkg);
+        mix((uint64_t)rt.st);
+        mix((uint64_t)(int64_t)rt.disp);
+    }
+    return h;
+}
+
+// 是否需要连续出帧（仅交互/动画期间）：拖动后惯性滑动、输入后的短时连帧、
+// 停止实例的加载圈、按住控件/文本输入。静止时全部为 false -> 完全不出帧。
+bool UiContinuousFrames(uint64_t nowMs) {
+    if (g_touch.inertia) return true;
+    if (nowMs < g_forceFramesUntilMs) return true;
+    if (g_eng && g_eng->GetInstanceSnapshot().stopping) return true;
+    if (g_eng && g_eng->GetInstallSnapshot().state == InstallState::Running) return true;
+    if (g_touch.active) return false;  // 手指按住不动时无需刷帧；移动/松手会置 dirty
+    if (ImGui::IsAnyItemActive()) return true;
+    if (ImGui::GetIO().WantTextInput) return true;
+    return false;
+}
+
 // ---------------- 窗口过程 ----------------
 LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_TOUCH) {
+        OnTouchMessage(h, w, l);
+        return 0;
+    }
+    if (msg != WM_NULL) {
+        g_uiDirty = true;
+        if (IsUserInputMessage(msg)) g_forceFramesUntilMs = NowMs() + 250;
+    }
     if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return 1;
     switch (msg) {
         case WM_SIZE:
@@ -1056,6 +1597,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             std::wstring e = g_eng ? g_eng->ConsumeError() : L"未知错误";
             Logf("UI error: %s", WideToUtf8(e).c_str());
             g_errorText = WideToUtf8(e);
+            g_errorScrollTop = true;
+            g_errorCopied = false;
             if (!g_testMode) g_errorPending = true;
             return 0;
         }
@@ -1065,6 +1608,20 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 if (!info.empty()) ShowToast(WideToUtf8(info));
             }
             g_appsDirty = true;
+            return 0;
+        }
+        case WM_P0_INSTALL: {
+            InstallSnapshot is = g_eng ? g_eng->GetInstallSnapshot() : InstallSnapshot{};
+            if (!g_installOpen && is.state != InstallState::None) {
+                g_installPending = true;
+                g_installOpen = true;
+                g_installScrollTop = true;
+                g_installFollowTail = true;
+                g_installCopied = false;
+                g_installSeenOutput = 0;
+                g_installSeenState = InstallState::None;
+            }
+            g_uiDirty = true;
             return 0;
         }
         case WM_CLOSE:
@@ -1086,6 +1643,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             return 0;
         case WM_DESTROY:
             LogLine("UI WM_DESTROY (main window)");
+            g_touch = TouchState{};
+            g_touchSynth.clear();
             PostQuitMessage(0);
             return 0;
         default:
@@ -1168,6 +1727,13 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         return 1;
     }
     g_hwnd = hwnd;
+    // 注册触控：接收 WM_TOUCH 原始触点（由 OnTouchMessage 做单指滑动列表/惯性 + 合成点击）。
+    // TWF_WANTPALM：不因手掌接触延迟触摸响应。
+    if (RegisterTouchWindow(hwnd, TWF_WANTPALM)) {
+        LogLine("UI touch registered (WM_TOUCH)");
+    } else {
+        Logf("UI touch register failed err=%lu", (unsigned long)GetLastError());
+    }
 
     if (!CreateDeviceD3D(hwnd)) {
         LogLine("UI D3D11 init failed");
@@ -1199,6 +1765,14 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     UpdateWindow(hwnd);
     LogLine("UI main window shown");
 
+    g_uiLoopStartMs = NowMs();
+    g_frameCount = 0;
+    g_uiDirty = true;
+    g_forceFramesUntilMs = g_uiLoopStartMs + 150;  // 启动首帧 + 字体纹理/布局稳定
+    uint64_t lastPollMs = 0;
+    uint64_t lastSig = 0;
+    bool haveSig = false;
+
     bool done = false;
     while (!done) {
         MSG msg;
@@ -1212,19 +1786,62 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         }
         if (done) break;
         if (g_swapOccluded || !g_rtv) {
-            Sleep(10);
+            // 最小化/无后台缓冲：挂起等消息，不轮询不出帧（CPU/GPU 均为 0）
+            MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             continue;
         }
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        RenderUi();
-        ImGui::Render();
-        const float clear[4] = {g_pal.bg.x, g_pal.bg.y, g_pal.bg.z, 1.0f};
-        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-        g_ctx->ClearRenderTargetView(g_rtv, clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_swap->Present(1, 0);
+        const uint64_t now = NowMs();
+        bool needFrame = g_uiDirty;
+        g_uiDirty = false;
+        if (TouchTick(now)) needFrame = true;
+        if (g_toastWallUntilMs && now >= g_toastWallUntilMs) {
+            g_toastWallUntilMs = 0;
+            needFrame = true;  // 到点重绘一次让 toast 消失
+        }
+        if (now - lastPollMs >= 1000) {
+            lastPollMs = now;
+            const uint64_t sig = UiStateHash();
+            if (!haveSig || sig != lastSig) {
+                lastSig = sig;
+                haveSig = true;
+                needFrame = true;  // 无消息兜底：发现引擎/应用状态变化
+            } else if (g_eng && g_tab == 0) {
+                const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
+                if (snap.state == InstanceState::Ready) needFrame = true;  // 已运行时间每秒刷新
+            }
+        }
+        const bool continuous = UiContinuousFrames(now);
+        if (needFrame || continuous) {
+            static int frameDebug = -1;
+            if (frameDebug < 0) frameDebug = EnvFlag("P0MGR_FRAME_DEBUG") ? 1 : 0;
+            if (frameDebug && (g_frameCount < 3 || (g_frameCount % 30) == 0)) {
+                Logf("UI frame n=%llu elapsedMs=%llu need=%d cont=%d dirty=%d forceRemain=%lld active=%d text=%d touchA=%d touchI=%d stopping=%d",
+                     (unsigned long long)g_frameCount, (unsigned long long)(now - g_uiLoopStartMs), needFrame ? 1 : 0,
+                     continuous ? 1 : 0, g_uiDirty ? 1 : 0,
+                     (long long)g_forceFramesUntilMs - (long long)now, ImGui::IsAnyItemActive() ? 1 : 0,
+                     ImGui::GetIO().WantTextInput ? 1 : 0, g_touch.active ? 1 : 0, g_touch.inertia ? 1 : 0,
+                     (g_eng && g_eng->GetInstanceSnapshot().stopping) ? 1 : 0);
+            }
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            FeedTouchToImGui();
+            ImGui::NewFrame();
+            RenderUi();
+            ImGui::Render();
+            const float clear[4] = {g_pal.bg.x, g_pal.bg.y, g_pal.bg.z, 1.0f};
+            g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+            g_ctx->ClearRenderTargetView(g_rtv, clear);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            g_swap->Present(1, 0);
+            ++g_frameCount;
+            continue;  // 连续动画直接下一帧（Present(1,0) 已按 vsync 节流）
+        }
+        // 空闲：阻塞等消息或下一次 1s 轮询 / toast 到期，不空转不出帧
+        uint64_t deadline = lastPollMs + 1000;
+        if (g_toastWallUntilMs && g_toastWallUntilMs < deadline) deadline = g_toastWallUntilMs;
+        uint64_t remain = deadline > now ? deadline - now : 1;
+        if (remain > 1000) remain = 1000;
+        MsgWaitForMultipleObjectsEx(0, nullptr, (DWORD)remain, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
     g_selfStop = true;
@@ -1243,7 +1860,8 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     ImGui::DestroyContext();
     CleanupDeviceD3D();
     CoUninitialize();
-    LogLine("UI exit");
+    Logf("UI exit frames=%llu elapsedMs=%llu", (unsigned long long)g_frameCount,
+         (unsigned long long)(NowMs() - g_uiLoopStartMs));
     return 0;
 }
 

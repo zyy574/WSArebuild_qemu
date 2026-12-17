@@ -434,22 +434,17 @@ std::wstring ProcessImagePath(DWORD pid) {
 
 std::vector<DWORD> FindQemuPids() {
     std::vector<DWORD> out;
-    // Release layout: <pkgRoot>\p0mgr\bin\x64\p0mgr.exe and
-    // <pkgRoot>\bin\qemu-system-x86_64.exe. Compute <pkgRoot>\bin\qemu-system.
+    // Release layout: <pkgRoot>\p0mgr\bin\<x64|arm64>\p0mgr.exe and
+    // <pkgRoot>\bin\qemu-system-*.exe. Compute <pkgRoot>\bin\qemu-system.
     std::wstring modRoot;
     {
         wchar_t mbuf[32768];
         DWORD mn = GetModuleFileNameW(nullptr, mbuf, (DWORD)(sizeof(mbuf) / sizeof(mbuf[0])));
         if (mn > 0) {
             modRoot.assign(mbuf, mn);
-            for (int i = 0; i < 4; ++i) {  // strip exe name + bin + p0mgr + x64 (3 dirs)
-                if (i == 0) {
-                    size_t p = modRoot.find_last_of(L"\\/");
-                    if (p != std::wstring::npos) modRoot.resize(p);
-                } else if (i <= 3) {
-                    size_t p = modRoot.find_last_of(L"\\/");
-                    if (p != std::wstring::npos) modRoot.resize(p);
-                }
+            for (int i = 0; i < 4; ++i) {  // strip exe name + bin + p0mgr + arch (3 dirs)
+                size_t p = modRoot.find_last_of(L"\\/");
+                if (p != std::wstring::npos) modRoot.resize(p);
             }
             for (auto& c : modRoot) c = (wchar_t)towlower(c);
             modRoot += L"\\bin\\qemu-system";

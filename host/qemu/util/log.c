@@ -30,6 +30,9 @@
 #ifdef CONFIG_LINUX
 #include <sys/syscall.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 
 typedef struct RCUCloseFILE {
@@ -47,6 +50,94 @@ static __thread Notifier qemu_log_thread_cleanup_notifier;
 unsigned qemu_loglevel;
 static bool log_per_thread;
 static GArray *debug_regions;
+
+#ifdef _WIN32
+/*
+ * mem-opt branch: buffered logging for Windows/NTFS.
+ * stderr is unbuffered by default and qemu_log_unlock() used to fflush every
+ * message; high-rate logs (e.g. balloon/vsock tracing) then become one small
+ * host write per line, which NTFS amplifies.  Use a 1 MiB stdio buffer and a
+ * background periodic flush (default 1000 ms), tunable via
+ * P0_LOG_BUFFER_KB / P0_LOG_FLUSH_MS.  At exit stdio/atexit flushes the rest.
+ */
+static LONG log_buf_init_done;
+static size_t log_buf_bytes = 1024 * 1024;
+static DWORD log_flush_interval_ms = 1000;
+
+static void p0_log_flush_now(void)
+{
+    fflush(stderr);
+    {
+        FILE *f = qatomic_read(&global_file);
+        if (f && f != stderr) {
+            fflush(f);
+        }
+    }
+}
+
+static DWORD WINAPI p0_log_flush_thread_proc(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        Sleep(log_flush_interval_ms);
+        p0_log_flush_now();
+    }
+    return 0;
+}
+
+static void p0_log_apply_buffer(FILE *f)
+{
+    if (f) {
+        setvbuf(f, NULL, _IOFBF, log_buf_bytes);
+    }
+}
+
+void qemu_log_init_buffering(void)
+{
+    const char *e;
+    int kb;
+    int ms;
+
+    if (InterlockedCompareExchange(&log_buf_init_done, 1, 0) != 0) {
+        return;
+    }
+    e = getenv("P0_LOG_BUFFER_KB");
+    kb = e ? atoi(e) : 1024;
+    if (kb < 4) {
+        kb = 4;
+    } else if (kb > 16384) {
+        kb = 16384;
+    }
+    log_buf_bytes = (size_t)kb * 1024;
+
+    e = getenv("P0_LOG_FLUSH_MS");
+    ms = e ? atoi(e) : 1000;
+    if (ms < 50) {
+        ms = 50;
+    } else if (ms > 10000) {
+        ms = 10000;
+    }
+    log_flush_interval_ms = (DWORD)ms;
+
+    p0_log_apply_buffer(stderr);
+    atexit(p0_log_flush_now);
+    {
+        HANDLE h = CreateThread(NULL, 0, p0_log_flush_thread_proc, NULL, 0, NULL);
+        if (h) {
+            CloseHandle(h);
+        }
+    }
+}
+#else
+static void p0_log_apply_buffer(FILE *f)
+{
+    (void)f;
+}
+
+void qemu_log_init_buffering(void)
+{
+}
+#endif
 
 /* Returns true if qemu_log() will really write somewhere. */
 bool qemu_log_enabled(void)
@@ -103,6 +194,7 @@ static FILE *qemu_log_trylock_with_err(Error **errp)
                                  filename, log_thread_id());
                 return NULL;
             }
+            p0_log_apply_buffer(logfile);
             thread_file = logfile;
             qemu_log_thread_cleanup_notifier.notify = qemu_log_thread_cleanup;
             qemu_thread_atexit_add(&qemu_log_thread_cleanup_notifier);
@@ -162,7 +254,9 @@ void qemu_log_unlock(FILE *logfile)
     assert(log_depth);
     log_depth--;
     if (logfile) {
+#ifndef _WIN32
         fflush(logfile);
+#endif
         qemu_funlockfile(logfile);
         if (!log_per_thread) {
             rcu_read_unlock();
@@ -349,6 +443,7 @@ static bool qemu_set_log_internal(const char *filename, bool changed_name,
                                      filename);
                     return false;
                 }
+                p0_log_apply_buffer(logfile);
             }
             /* In case we are a daemon redirect stderr to logfile */
             if (daemonized) {

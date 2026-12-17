@@ -405,6 +405,20 @@ static int p0_slot_of_gfx(int dispGfx)
     for (int i = 0; i < P0_SLOT_COUNT; i++) if (kP0SlotGfx[i] == dispGfx) return i;
     return -1;
 }
+/* Fixed virtio-multitouch dev index for a pool display: gfx6/slot1->1,
+ * gfx7/slot2->2, gfx8/slot3->3 (dev 0 is the main display). Matches the
+ * device creation order (local:0 main, local:1..3) and the guest
+ * viewport-port association. Must NOT be derived from the sorted list
+ * of currently live pool windows: per-app frames destroy a screen's GL
+ * child on clear/freeze (p0_detach_gl_to_holder -> e.hwnd=nullptr), so
+ * the live list shrinks and higher displays would be shifted to another
+ * display's touch device (touch "lost" on windows whose screen index is
+ * not contiguous from gfx6). */
+static int p0_multi_touch_dev(uint32_t displayId)
+{
+    const int slot = p0_slot_of_gfx((int)displayId);
+    return (slot > 0 && slot < P0_SLOT_COUNT) ? slot : -1;
+}
 static const wchar_t* p0_default_title(int slot)
 {
     static const wchar_t* t[P0_SLOT_COUNT] = {L"P0 Android (gfxstream)", L"P0 Display 6", L"P0 Display 7",
@@ -1451,10 +1465,11 @@ static void p0_m1_window_touch(HWND h, LPARAM lp, int down)
 
 /* S3 scheme A: route a multi-display window's mouse to that display's own
  * virtio-multitouch device (guest-side association by viewport port does
- * the rest). Host index: 0 = main display; 1..N by sorted host displayId
- * among live multi windows (6 -> 1, 7 -> 2 for pool=3), matching the
- * guest port order 0/1/2. Fixed-size windows make client px == guest px,
- * so normalization is exact 1:1. */
+ * the rest). Host index is fixed per display: 0 = main display;
+ * gfx6/slot1 -> 1, gfx7/slot2 -> 2, gfx8/slot3 -> 3, matching the guest
+ * port order 0/1/2/3 and the host device creation order. It does not
+ * depend on which other pool windows are currently live. Fixed-size
+ * windows make client px == guest px, so normalization is exact 1:1. */
 static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
 {
     const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
@@ -1463,28 +1478,8 @@ static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
     /* §36 funnel gate: swallow stroke starts during a switch (button-up
      * with down==0 still flows through to end any earlier stroke). */
     if (down && p0_slot_input_gated(p0_slot_of_gfx((int)did))) return;
-    int dev = -1;
-    {
-        uint32_t ids[8];
-        int n = 0;
-        std::lock_guard<std::mutex> lk(g_multiMx);
-        for (const P0MultiWin& e : g_multiWins) {
-            /* 90 = mirror pseudo-display: output-only, never takes a
-             * touch/wheel dev slot (it would sort last and steal the
-             * dev index, and its touches have no guest device). */
-            if (e.hwnd && IsWindow(e.hwnd) && n < 8 && e.displayId != 90) ids[n++] = e.displayId;
-        }
-        for (int i = 1; i < n; i++) {
-            const uint32_t v = ids[i];
-            int j = i - 1;
-            while (j >= 0 && ids[j] > v) { ids[j + 1] = ids[j]; j--; }
-            ids[j + 1] = v;
-        }
-        for (int i = 0; i < n; i++) {
-            if (ids[i] == did) dev = i + 1;
-        }
-    }
-    if (dev < 0 || dev > 3) return;
+    const int dev = p0_multi_touch_dev(did);
+    if (dev < 0) return;
     RECT cr = {0, 0, 0, 0};
     GetClientRect(h, &cr);
     const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
@@ -1571,28 +1566,9 @@ static int p0_multi_dev_index(HWND h)
 {
     const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
     if (!(tag & 0x80000000u)) return -1;
-    const uint32_t did = tag & 0x7fffffffu;
-    uint32_t ids[8];
-    int n = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_multiMx);
-        for (const P0MultiWin& e : g_multiWins) {
-            /* 90 = mirror pseudo-display: output-only, never takes a
-             * touch/wheel dev slot (it would sort last and steal the
-             * dev index, and its touches have no guest device). */
-            if (e.hwnd && IsWindow(e.hwnd) && n < 8 && e.displayId != 90) ids[n++] = e.displayId;
-        }
-    }
-    for (int i = 1; i < n; i++) {
-        const uint32_t v = ids[i];
-        int j = i - 1;
-        while (j >= 0 && ids[j] > v) { ids[j + 1] = ids[j]; j--; }
-        ids[j + 1] = v;
-    }
-    for (int i = 0; i < n; i++) {
-        if (ids[i] == did) return i + 1;
-    }
-    return -1;
+    /* Same fixed display->dev mapping as p0_multi_window_touch (mirror
+     * display 90 / unknown ids have no touch device -> -1). */
+    return p0_multi_touch_dev(tag & 0x7fffffffu);
 }
 
 /* S3 wheel: synthesized touch swipe paced by the bridge BH drain
@@ -2551,11 +2527,23 @@ static LRESULT CALLBACK p0_frame_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         p0_caption_mouse_leave(slot, h);
         break;
-    case WM_KEYDOWN:
-    case WM_KEYUP:
     case WM_IME_STARTCOMPOSITION:
     case WM_IME_COMPOSITION:
-    case WM_IME_ENDCOMPOSITION:
+    case WM_IME_ENDCOMPOSITION: {
+        /* Pool frame is the focused HWND; handle HostIME with its HIMC
+         * before forwarding to the GL child. */
+        if (p0_hostime_on_ime(h, msg, wp, lp)) return 0;
+        HWND child = p0_pool_hwnd(slot);
+        if (child && child != h) PostMessageW(child, msg, wp, lp);
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_KEYUP: {
+        if (p0_hostime_is_composing(h)) return 0;
+        HWND child = p0_pool_hwnd(slot);
+        if (child && child != h) PostMessageW(child, msg, wp, lp);
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         HWND child = p0_pool_hwnd(slot);
         if (child && child != h) PostMessageW(child, msg, wp, lp);
@@ -4345,11 +4333,27 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         p0ctl_notify_close_app(af);
         ShowWindow(h, SW_HIDE);
         return 0;
-    case WM_KEYDOWN:
-    case WM_KEYUP:
     case WM_IME_STARTCOMPOSITION:
     case WM_IME_COMPOSITION:
-    case WM_IME_ENDCOMPOSITION:
+    case WM_IME_ENDCOMPOSITION: {
+        /* The app frame is the focused top-level HWND (content clicks are
+         * forwarded to the hit-test-transparent glChild), so Windows IME
+         * composition messages arrive here with this frame's HIMC.  Handle
+         * HostIME on the frame first; only forward when HostIME is not
+         * active (e.g. fallback path).  Forwarding blindly made the child
+         * read an empty HIMC, so host Chinese IME commits were lost. */
+        if (p0_slot_input_gated(slot)) return 0; /* §36 switch gate */
+        if (p0_hostime_on_ime(h, msg, wp, lp)) return 0;
+        if (af->glChild && IsWindow(af->glChild)) PostMessageW(af->glChild, msg, wp, lp);
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_KEYUP: {
+        if (p0_hostime_is_composing(h)) return 0;
+        if (p0_slot_input_gated(slot)) return 0; /* §36 switch gate */
+        if (af->glChild && IsWindow(af->glChild)) PostMessageW(af->glChild, msg, wp, lp);
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         if (p0_slot_input_gated(slot)) return 0; /* §36 switch gate */
         if (af->glChild && IsWindow(af->glChild)) PostMessageW(af->glChild, msg, wp, lp);

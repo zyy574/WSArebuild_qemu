@@ -7,6 +7,9 @@
 # P0_MULTI_INPUT touch devices local:1..3 (unpinned, at command-line end).
 # Drives: system/vendor snapshot=on (protected bases); userdata+metadata
 # snapshot=off (persistent /data incl. hostime install + settings).
+# Scheme 1 sparse userdata: single qcow2 seed (no backing chain) copied to
+# run\ud-userdata.qcow2, host grows virtual size to P0_DATA_MAX_GB; guest
+# ext4 is grown once after boot by p0mgr (online resize2fs from p0e2fs).
 # NO bluetooth device (WoA has no python for fhci; guest side handled by
 # settings bluetooth_on=0 persisted in userdata - AGENTS API36 supplement).
 # WaitSec: >0 = kill own QEMU after that many seconds (debug only);
@@ -20,18 +23,46 @@ $root = Split-Path -Parent $apiDir
 $bin  = Join-Path $root 'bin'
 $img  = Join-Path $root 'images'
 $log  = Join-Path $root 'log'
-New-Item -ItemType Directory -Force -Path $log | Out-Null
+$run  = Join-Path $root 'run'
+foreach ($d in @($log, $run)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 $rom  = Join-Path $root 'share\qemu'
 $exe  = Join-Path $bin 'qemu-system-aarch64.exe'
+$qemuImg = Join-Path $bin 'x64tools\qemu-img.exe'
 $kernel  = Join-Path $img 'kernel-ranchu-ksu-arm64'
 $initrd  = Join-Path $img 'ramdisk-gsi36.img'
 $system  = Join-Path $img 'system-gsi.img'
 $vendor  = Join-Path $img 'vendor-gsi36.img'
-$userdata = Join-Path $img 'userdata-raw.img'
+$udSeed = Join-Path $img 'ud-seed.qcow2'
+$userdata = Join-Path $run 'ud-userdata.qcow2'
 $metadata = Join-Path $img 'metadata-raw.img'
-foreach ($need in @($exe, $kernel, $initrd, $system, $vendor, $userdata, $metadata)) {
+foreach ($need in @($exe, $qemuImg, $kernel, $initrd, $system, $vendor, $udSeed, $metadata)) {
     if (-not (Test-Path -LiteralPath $need)) { Write-Host ("MISSING: " + $need); exit 2 }
 }
+$dataMaxRaw = if ($env:P0_DATA_MAX_GB) { $env:P0_DATA_MAX_GB } else { '64' }
+if ($dataMaxRaw -notmatch '^\d+$' -or [int]$dataMaxRaw -lt 8 -or [int]$dataMaxRaw -gt 512) {
+    Write-Host ("BAD P0_DATA_MAX_GB='" + $dataMaxRaw + "' (expected integer 8..512 GiB)")
+    exit 2
+}
+$dataMaxGb = [int]$dataMaxRaw
+if (-not (Test-Path -LiteralPath $userdata)) { Copy-Item -LiteralPath $udSeed -Destination $userdata -Force }
+function Get-UdVirtualSize([string]$p) {
+    $raw = (& $qemuImg info --output=json $p 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or -not $raw) { throw ("qemu-img info failed: " + $raw) }
+    return [uint64](($raw | ConvertFrom-Json).'virtual-size')
+}
+$udCur = Get-UdVirtualSize $userdata
+$udTarget = [uint64]$dataMaxGb * 1GB
+if ($udCur -lt $udTarget) {
+    & $qemuImg resize -f qcow2 $userdata ("{0}G" -f $dataMaxGb) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ("qemu-img resize failed: " + $userdata) }
+    $udCur = Get-UdVirtualSize $userdata
+} elseif ($udCur -gt $udTarget) {
+    Write-Warning ("userdata virtual capacity {0:N1} GiB exceeds P0_DATA_MAX_GB={1}; shrink requires reset (delete {2}); keeping current size." -f ($udCur/1GB), $dataMaxGb, $userdata)
+}
+$udPhys = (Get-Item -LiteralPath $userdata).Length
+$dataLine = ("DATA cap_gb={0} virtual_gb={1:N1} physical_mb={2:N1} path={3}" -f $dataMaxGb, ($udCur/1GB), ($udPhys/1MB), $userdata)
+Write-Output $dataLine
+Set-Content -LiteralPath (Join-Path $log 'data-cap.txt') -Value $dataLine -Encoding UTF8
 # env defaults (launch script normally sets these; keep run standalone-safe)
 if (-not $env:P0_EGL2EGL) { $env:P0_EGL2EGL = '0' }
 if (-not $env:P0_GLES) { $env:P0_GLES = 'native' }
@@ -41,6 +72,11 @@ if (-not $env:P0_VCPU_BIGBIND) { $env:P0_VCPU_BIGBIND = '1' }
 Remove-Item Env:ANDROID_EGL_ON_EGL -ErrorAction SilentlyContinue
 $smpCores = if ($env:P0_QEMU_SMP_CORES) { $env:P0_QEMU_SMP_CORES } elseif ($env:P0_SMP_CORES) { $env:P0_SMP_CORES } else { '4' }
 $qemuMemMb = if ($env:P0_QEMU_MEM_MB) { $env:P0_QEMU_MEM_MB } else { '4096' }
+# ARM GSI guest kernel panics at ~22-31s when booted with -m 3072
+# (pagetypeinfo_showfree_print Oops at fffffffe00000000 on system_server
+# startup); -m 4096 boots cleanly. Manager's x64 default is 3072, so clamp
+# the ARM guest minimum to 4096 regardless of what the manager passes.
+if ([int]$qemuMemMb -lt 4096) { $qemuMemMb = '4096' }
 # boot_devices ONLY in bootconfig trailer (space-separated). API36 init
 # does not split the comma cmdline form and it shadows the bootconfig value,
 # which stops /dev/block/platform mirror links being generated (diag boot
@@ -73,6 +109,8 @@ if ($env:P0_MULTI_INPUT) {
     if ($env:P0_MAX_OUTPUTS) { $cnt = [Math]::Max(0, [int]$env:P0_MAX_OUTPUTS - 1) }
     for ($i = 1; $i -le $cnt; $i++) { $extraInputPart += "-device virtio-multitouch-pci,serial=local:$i " }
 }
+# mem-opt: virtio-balloon/free-page-reporting is disabled by default; enable only with P0_BALLOON=1.
+$balloonPart = if ($env:P0_BALLOON -eq '1') { "-device virtio-balloon-pci,free-page-reporting=on,deflate-on-oom=on " } else { "" }
 $a = "-L `"$rom`" -M virt,gic-version=3 -accel whpx -cpu max -smp cores=$smpCores -m $qemuMemMb " +
      "-display none -monitor none -nic none -qmp tcp:127.0.0.1:14466,server,nowait " +
      $gpuPart +
@@ -86,14 +124,14 @@ $a = "-L `"$rom`" -M virt,gic-version=3 -accel whpx -cpu max -smp cores=$smpCore
      "-chardev socket,id=ser0,host=127.0.0.1,port=7002,server=on,wait=off -serial chardev:ser0 " +
      "-drive `"if=none,id=system,file=$system,format=raw,cache=unsafe,snapshot=on`" -device virtio-blk-pci,drive=system,addr=05.0 " +
      "-drive `"if=none,id=vendor,file=$vendor,format=raw,cache=unsafe,snapshot=on`" -device virtio-blk-pci,drive=vendor,addr=06.0 " +
-     "-drive `"if=none,id=userdata,file=$userdata,format=raw,cache=unsafe,snapshot=off`" -device virtio-blk-pci,drive=userdata,addr=07.0 " +
+     "-drive `"if=none,id=userdata,file=$userdata,format=qcow2,cache=unsafe,discard=unmap,snapshot=off`" -device virtio-blk-pci,drive=userdata,addr=07.0 " +
      "-drive `"if=none,id=metadata,file=$metadata,format=raw,cache=unsafe,snapshot=off`" -device virtio-blk-pci,drive=metadata,addr=08.0 " +
      "-device virtio-vsock-pci,guest-cid=77,disable-legacy=on,addr=09.0 " +
      "-device virtio-keyboard-pci,addr=0a.0 " +
      "-device goldfish_address_space,addr=0b.0 " +
      "-device virtio-multitouch-pci,serial=local:0,addr=0c.0 " +
      "-netdev user,id=mynet,hostfwd=tcp:127.0.0.1:15555-10.0.2.16:5555 -device virtio-net-pci,netdev=mynet " +
-     $extraInputPart
+     $extraInputPart + $balloonPart
 Set-Content (Join-Path $log 'cmdline.txt') $a -Encoding UTF8
 $env:PATH = "$bin;" + $env:PATH
 $console = Join-Path $log 'qemu-out.txt'

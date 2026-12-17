@@ -100,6 +100,8 @@ X = `force-stop` + 删快照窗。
    （被占则换出占用者回自己框架）。BMP 加载须归一化 top-down（负 biHeight）并在 DC 存活期内 SetDIBits。
 9. **任务栏身份**：app 框架创建时预置 AUMID（`P0.app.<pkg>`，出生即独立按钮），
    每个 app 在任务栏是独立按钮、互不堆叠。
+10. **按需渲染（低 GPU 占用）**：旧主循环每轮无条件下 `NewFrame → Render → Present(1,0)`，管理器闲置也按屏幕刷新率持续整窗渲染，弱 GPU 上长期占用 20–30%。现改为事件驱动：仅窗口消息/引擎状态变化（1s 轮询兜底）/输入后的短时连帧（250ms）/触摸惯性/停止实例加载圈/文本输入/按住控件时出帧；静止且未连接实例时完全不出帧，已连接时仅 1s 刷一次“已运行时间”；最小化时阻塞等消息（CPU/GPU 均为 0）。退出日志 `UI exit frames=<n> elapsedMs=<ms>` 可量化；`P0MGR_FRAME_DEBUG=1` 打印出帧原因。
+11. **触控支持（WM_TOUCH）**：主窗 `RegisterTouchWindow(..., TWF_WANTPALM)` 后由 `WM_TOUCH` 接管触摸（不再依赖系统提升的鼠标消息）。单指按下/拖动起点所在的可滚动 ImGui 窗口（含祖先，如 `##applist`/选项页）：超过 8×DPI 阈值即取消待点击（注入 FarPos+ButtonUp）并 1:1 拖动 `ScrollTarget.y`，松手按速度惯性衰减（`exp(-4.5t)`，<30px/s 停）；轻点/双击则向 ImGui 注入 `TouchScreen` 源的鼠标按下/抬起事件，复用原按钮/行选中/双击打开逻辑；仅跟踪第一触点。`P0MGR_TOUCH_LOG=1` 可观察 `TOUCH down/drag/fling/tap`。
 
 ## 测试（mock 离线验收）
 
