@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace android {
@@ -181,6 +182,8 @@ public:
         mParser.parseInitContextParams(ptr, param);
         mId = param.id;
         mFrames.clear();
+        mUserPrivBySeq.clear();
+        mNextSampleSeq = 1;
         mMf.destroy();
         mDecodeCount = 0;
         mGetImageCount = 0;
@@ -194,6 +197,7 @@ public:
         (void)ptr;
         mMf.destroy();
         mFrames.clear();
+        mUserPrivBySeq.clear();
     }
 
     void decodeFrame(void* ptr) override {
@@ -229,13 +233,27 @@ public:
             mMfInitializationFailed = false;
         }
         if (mMfInitializationFailed || !mMf.isInitialized()) return;
-        bool ok = mMf.decode(param.p_data, param.size, param.user_priv);
+        // VPX guest passes an opaque pointer (work frameIndex pointer) as user_priv.
+        // ARM64 guest pointers can have tagged top bytes, so they must not be used as
+        // MF sample times (multiplying by 10 overflows and corrupts the pointer).
+        // Give MF a small monotonic sample time and map it back to the guest token.
+        const uint64_t seq = mNextSampleSeq++;
+        mUserPrivBySeq[seq] = param.user_priv;
+        bool ok = mMf.decode(param.p_data, param.size, seq);
         if (mDecodeCount <= 5 || (mDecodeCount % 100) == 0) {
-            WLOG("VPX id=%llu decode #%d size=%zu pts=%llu ok=%d\n", (unsigned long long)mId,
-                 mDecodeCount, param.size, (unsigned long long)param.user_priv, (int)ok);
+            WLOG("VPX id=%llu decode #%d size=%zu seq=%llu user_priv=0x%llx ok=%d\n",
+                 (unsigned long long)mId, mDecodeCount, param.size,
+                 (unsigned long long)seq, (unsigned long long)param.user_priv, (int)ok);
         }
         MfDecodedFrame fr;
-        while (mMf.popFrame(&fr)) mFrames.push_back(std::move(fr));
+        while (mMf.popFrame(&fr)) {
+            auto it = mUserPrivBySeq.find(fr.pts);
+            if (it != mUserPrivBySeq.end()) {
+                fr.pts = it->second;
+                mUserPrivBySeq.erase(it);
+            }
+            mFrames.push_back(std::move(fr));
+        }
     }
 
     void flush(void* ptr) override {
@@ -243,7 +261,14 @@ public:
         if (!mMf.isInitialized()) return;
         mMf.flush();
         MfDecodedFrame fr;
-        while (mMf.popFrame(&fr)) mFrames.push_back(std::move(fr));
+        while (mMf.popFrame(&fr)) {
+            auto it = mUserPrivBySeq.find(fr.pts);
+            if (it != mUserPrivBySeq.end()) {
+                fr.pts = it->second;
+                mUserPrivBySeq.erase(it);
+            }
+            mFrames.push_back(std::move(fr));
+        }
     }
 
     void getImage(void* ptr) override {
@@ -317,6 +342,8 @@ private:
     bool mMfInitializationFailed = false;
     MfH264Decoder mMf;
     std::deque<MfDecodedFrame> mFrames;
+    std::unordered_map<uint64_t, uint64_t> mUserPrivBySeq;
+    uint64_t mNextSampleSeq = 1;
 };
 
 MediaVpxDecoderPlugin* p0_createMediaVpxDecoderWin(VpxPingInfoParser parser, MediaCodecType type) {
