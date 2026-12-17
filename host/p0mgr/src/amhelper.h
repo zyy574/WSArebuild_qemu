@@ -28,7 +28,7 @@ public:
     bool Ping(std::string& info, int timeoutMs = 5000);
     bool Start(const std::string& component, int disp, int* resultOut = nullptr);
     bool MoveTask(const std::string& pkg, int disp);  /* §45: move existing task to display */
-    bool Tops(std::map<int, std::string>& tops);
+    bool Tops(std::map<int, std::string>& tops, std::map<int, int>* rotations = nullptr);
     bool ForceStop(const std::string& pkg);
     void Close() { conn_.Close(); }
 

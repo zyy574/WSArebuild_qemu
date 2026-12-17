@@ -289,6 +289,9 @@ void Engine::CloseLinks() {
     agent_.Close();
     helper_.Close();
     helperUsable_ = false;
+    rotsCache_.clear();
+    lastSentRot_.clear();
+    rotsSource_ = false;
 }
 
 void Engine::ClearAppStates() {
@@ -1627,15 +1630,19 @@ bool Engine::ScanTops(std::map<int, std::string>& tops, bool force) {
         return true;
     }
     tops.clear();
+    rotsSource_ = false;
     /* §44: resident helper answers TOPS in-process (~30ms vs serial
      * dumpsys round-trip). First comm failure disables it for this
      * attach and falls through to the serial path below. */
     if (helperUsable_) {
         std::map<int, std::string> ht;
-        if (helper_.Tops(ht)) {
+        std::map<int, int> hr;
+        if (helper_.Tops(ht, &hr)) {
             tops = ht;
             topsCache_ = tops;
             topsCacheAtMs_ = NowMs();
+            rotsCache_ = hr;
+            rotsSource_ = true;
             return true;
         }
         Logf("AMHELPER TOPS failed, fallback serial dumpsys");
@@ -1696,6 +1703,24 @@ bool Engine::ScanTops(std::map<int, std::string>& tops, bool force) {
     topsCache_ = tops;
     topsCacheAtMs_ = NowMs();
     return true;
+}
+
+void Engine::SyncRotation(int disp) {
+    /* guest only reports its display rotation; the host (QEMU) owns the
+     * window/geometry/transform mapping. No helper v4 scan (mock or serial
+     * fallback) means no ctl traffic, keeping existing tests unchanged. */
+    if (!rotsSource_) return;
+    int guestDeg = 0;
+    auto it = rotsCache_.find(disp);
+    if (it != rotsCache_.end()) guestDeg = it->second;
+    auto sit = lastSentRot_.find(disp);
+    if (sit != lastSentRot_.end() && sit->second == guestDeg) return;
+    if (ctl_.SetRotation(disp, guestDeg)) {
+        lastSentRot_[disp] = guestDeg;
+        Logf("ROTATION disp=%d guest=%d", disp, guestDeg);
+    } else {
+        Logf("ROTATION disp=%d guest=%d send failed", disp, guestDeg);
+    }
 }
 
 bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail) {
@@ -1767,8 +1792,10 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
     int elsewhereDisp = -1;
     TopWait w = WaitStartTop(disp, pkg, issueStart, 6000, elsewhereDisp);
     if (w == TopWait::Ok) {
-        /* §36: guest top confirmed -- reveal the GL child now (before
-         * this, paints still show the previous app) and release input. */
+        /* §36: guest top confirmed -- report its display rotation first
+         * (host adapts window/transform), then reveal the GL child and
+         * release input. */
+        SyncRotation(disp);
         ctl_.RevealApp(pkg, disp);
         ctl_.InputGate(disp, false);
         SetState(pkg, RunState::Live, disp);
@@ -2118,6 +2145,11 @@ bool Engine::Reconcile() {
             continue;
         }
         SetState(pkg, RunState::Live, disp);
+    }
+    /* Portrait adaptation: keep each managed display's reported rotation in
+     * sync (covers in-app orientation changes and guest-driven switches). */
+    if (rotsSource_) {
+        for (int s : kScreens) SyncRotation(s);
     }
     return true;
 }

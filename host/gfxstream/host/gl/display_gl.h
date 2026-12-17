@@ -64,6 +64,10 @@ struct P0MultiTarget {
     std::unique_ptr<DisplaySurface> surface;
     uint64_t presented = 0;
     uint32_t attempts = 0;
+    /* Host visible rotation in clockwise 90-degree steps (0/1/2/3) applied
+     * when drawing the composed cb into this window. Kept in sync with the
+     * guest-reported display rotation by QEMU. */
+    int rot = 0;
     /* TK-S4-D: last successfully painted cb texture + dims, for on-demand
      * capture. Written on the post thread under mP0Mx (same lock as paint). */
     GLuint lastTex = 0;
@@ -126,7 +130,7 @@ class DisplayGl : public Display {
     /* M4: paint one display's color buffer texture whole into its window.
      * Called on the post thread from paint_multi_display_window forwarding. */
     bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
-                             int cbWidth, int cbHeight);
+                             int cbWidth, int cbHeight, int rotation);
     void p0MultiWindowRemove(uintptr_t hwnd);
 
     /* TK-S4-D: on-demand capture of the last painted frame to a BMP file.

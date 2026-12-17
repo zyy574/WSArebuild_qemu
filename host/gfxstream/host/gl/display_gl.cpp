@@ -469,9 +469,30 @@ void DisplayGl::p0WindowClear() {
  * crop of the main frame and not a layer replay.  Runs on the post thread
  * with the main window context bound; the main context/surface/viewport are
  * restored exactly as found (a failed restore is the hard flicker signal). */
+/* Portrait adaptation: the single transform lookup from the host visible
+ * rotation (clockwise 90-degree steps applied to the visible image) to the
+ * TextureDraw/HWC enum. Rotation 0 is the historical FLIP_V quad; composing
+ * that with HAL rotation bits gives:
+ *   0   -> FLIP_V          (landscape, unchanged baseline)
+ *   90  -> FLIP_V_ROT_90
+ *   180 -> FLIP_H
+ *   270 -> FLIP_H_ROT_90
+ * Used by both the live paint path and on-demand capture so they can never
+ * disagree. */
+static hwc_transform_t p0MultiTransformForRot(int rot) {
+    static const hwc_transform_t kTable[4] = {
+        HWC_TRANSFORM_FLIP_V,         /* 0   : landscape baseline */
+        HWC_TRANSFORM_FLIP_H_ROT_90,  /* 90  : rotate visible image clockwise 90 */
+        HWC_TRANSFORM_FLIP_H,         /* 180 */
+        HWC_TRANSFORM_FLIP_V_ROT_90,  /* 270 : rotate visible image clockwise 270 */
+    };
+    return kTable[((rot % 4) + 4) % 4];
+}
+
 bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
-                                    int cbWidth, int cbHeight) {
+                                    int cbWidth, int cbHeight, int rotation) {
     if (!hwnd || !tex || cbWidth <= 0 || cbHeight <= 0) return false;
+    rotation = ((rotation % 4) + 4) % 4;
     auto p0t0 = std::chrono::steady_clock::now();
     auto p0tBind = p0t0;
     auto p0tDraw = p0t0;
@@ -501,6 +522,17 @@ bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t hei
         /* Surface size is fixed at creation; a size change needs a new one. */
         t->width = width;
         t->height = height;
+        t->surface.reset();
+        t->attempts = 0;
+    }
+    if (t->rot != rotation) {
+        /* Transform changed: rebuild the window surface so the next swap
+         * presents the new orientation cleanly (same rule as a resize).
+         * Keep lastTex/dims so capture keeps working from the last frame. */
+        fprintf(stderr, "[p0-multi] rotation hwnd=%llx %d->%d\n",
+                (unsigned long long)hwnd, t->rot, rotation);
+        fflush(stderr);
+        t->rot = rotation;
         t->surface.reset();
         t->attempts = 0;
     }
@@ -557,8 +589,7 @@ bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t hei
     lc.alpha = 1.0f;
     /* The cb texture is GL-oriented; the received frame must be flipped once
      * (P0_MULTI_NO_FLIP=1 selects the unflipped quad for A/B). */
-    static const bool noFlip = getenv("P0_MULTI_NO_FLIP") != nullptr;
-    lc.transform = noFlip ? HWC_TRANSFORM_NONE : HWC_TRANSFORM_FLIP_V;
+    lc.transform = p0MultiTransformForRot(t->rot);
     lc.displayFrame.left = 0;
     lc.displayFrame.top = 0;
     lc.displayFrame.right = (int32_t)t->width;
@@ -883,8 +914,7 @@ bool DisplayGl::p0CaptureMultiPixels(uintptr_t hwnd,
     lc.composeMode = HWC2_COMPOSITION_DEVICE;
     lc.blendMode = HWC2_BLEND_MODE_NONE;
     lc.alpha = 1.0f;
-    static const bool noFlip = getenv("P0_MULTI_NO_FLIP") != nullptr;
-    lc.transform = noFlip ? HWC_TRANSFORM_NONE : HWC_TRANSFORM_FLIP_V;
+    lc.transform = p0MultiTransformForRot(t->rot);
     lc.displayFrame.left = 0;
     lc.displayFrame.top = 0;
     lc.displayFrame.right = (int32_t)t->width;

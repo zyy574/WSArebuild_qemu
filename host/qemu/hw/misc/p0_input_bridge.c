@@ -82,8 +82,9 @@ typedef struct P0WheelState {
     bool active;
     bool down_sent;
     bool pending_up;
-    int ax;
-    int curAy;
+    int axis;        /* 0 = Y, 1 = X (rotated host window scrolls on X) */
+    int fixed;       /* normalized coordinate on the other axis */
+    int cur;         /* normalized coordinate along the scrolling axis */
     int stepNorm;   /* cruise step, normalized */
     int incNorm;    /* accel: step change per tick, normalized */
     int velNorm;    /* current signed step per tick, normalized */
@@ -141,15 +142,16 @@ static bool p0_wheel_service(int64_t *out_wake_ns)
     for (int dev = 0; dev < 4; dev++) {
         P0WheelState *w = &s_wheel[dev];
         bool active, pending_up, down_sent;
-        int ax, curAy, stepNorm, remain;
+        int axis, fixed, cur, stepNorm, remain;
         int incNorm = 1, velNorm = 0;
         int64_t next_ns, up_at_ns, step_ns = 6250000;
         g_mutex_lock(&s_touch_lock);
         active = w->active;
         pending_up = w->pending_up;
         down_sent = w->down_sent;
-        ax = w->ax;
-        curAy = w->curAy;
+        axis = w->axis;
+        fixed = w->fixed;
+        cur = w->cur;
         stepNorm = w->stepNorm;
         incNorm = w->incNorm;
         velNorm = w->velNorm;
@@ -200,7 +202,8 @@ static bool p0_wheel_service(int64_t *out_wake_ns)
                 }
                 const int step = newVel >= 0 ? stepMag : -stepMag;
                 if (!down_sent) {
-                    if (!p0_mt_try_send(dev, ax, curAy, 1)) {
+                    if (!p0_mt_try_send(dev, axis == 0 ? fixed : cur,
+                                        axis == 0 ? cur : fixed, 1)) {
                         earliest = now_ns + step_ns;
                         continue;
                     }
@@ -210,9 +213,10 @@ static bool p0_wheel_service(int64_t *out_wake_ns)
                     g_mutex_unlock(&s_touch_lock);
                     down_sent = true;
                 }
-                if (p0_mt_try_send(dev, ax, curAy + step, 1)) {
+                if (p0_mt_try_send(dev, axis == 0 ? fixed : cur + step,
+                                   axis == 0 ? cur + step : fixed, 1)) {
                     g_mutex_lock(&s_touch_lock);
-                    s_wheel[dev].curAy += step;
+                    s_wheel[dev].cur += step;
                     s_wheel[dev].remain -= step;
                     s_wheel[dev].velNorm = newVel;
                     s_wheel[dev].next_ns = now_ns + step_ns;
@@ -234,7 +238,8 @@ static bool p0_wheel_service(int64_t *out_wake_ns)
             }
         } else if (pending_up) {
             if (now_ns >= up_at_ns) {
-                if (p0_mt_try_send(dev, ax, curAy, 0)) {
+                if (p0_mt_try_send(dev, axis == 0 ? fixed : cur,
+                                   axis == 0 ? cur : fixed, 0)) {
                     g_mutex_lock(&s_touch_lock);
                     s_wheel[dev].active = false;
                     s_wheel[dev].down_sent = false;
@@ -257,9 +262,12 @@ static bool p0_wheel_service(int64_t *out_wake_ns)
     return false;
 }
 
-void p0_input_wheel(int dev, int ax, int ay0, int ch, int totalPx)
+/* ax/ay0 are already normalized to 0..0x7fff.  axis selects which
+ * normalized coordinate advances (0 = Y, 1 = X); span is the pixel extent
+ * along that axis (used to convert totalPx / velocity to normalized units). */
+void p0_input_wheel(int dev, int ax, int ay0, int span, int axis, int totalPx)
 {
-    if (dev < 0 || dev >= 4 || ch <= 1) {
+    if (dev < 0 || dev >= 4 || span <= 1) {
         return;
     }
     if (!p0_mt_dev_exists(dev)) {
@@ -267,22 +275,23 @@ void p0_input_wheel(int dev, int ax, int ay0, int ch, int totalPx)
     }
     const int64_t scale = 32767;
     const int64_t step_ns = s_wheel_step_ns[dev];
-    int totalNorm = (int)((int64_t)totalPx * scale / (ch - 1));
+    int totalNorm = (int)((int64_t)totalPx * scale / (span - 1));
     p0_touch_lock_init_once();
     g_mutex_lock(&s_touch_lock);
     P0WheelState *w = &s_wheel[dev];
     if (!w->active) {
         int v;
-        w->ax = ax;
-        w->curAy = ay0;
+        w->axis = axis ? 1 : 0;
+        w->fixed = axis ? ay0 : ax;
+        w->cur = axis ? ax : ay0;
         w->step_ns = step_ns;
-        v = (int)((int64_t)P0_WHEEL_VEL_MAX_PX_S * step_ns / 1000000000 * scale / (ch - 1));
+        v = (int)((int64_t)P0_WHEEL_VEL_MAX_PX_S * step_ns / 1000000000 * scale / (span - 1));
         w->stepNorm = v > 0 ? v : 1;
         {
             /* Accel per tick^2 in milli-px: A * dt^2, then to normalized. */
             const int64_t incMilli = (int64_t)P0_WHEEL_ACCEL_PX_S2 * step_ns *
                 step_ns / 1000000000000000LL;
-            v = (int)(incMilli * scale / ((ch - 1) * 1000LL));
+            v = (int)(incMilli * scale / ((span - 1) * 1000LL));
         }
         w->incNorm = v > 0 ? v : 1;
         w->velNorm = 0;

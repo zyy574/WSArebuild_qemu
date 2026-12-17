@@ -1001,10 +1001,11 @@ VG_EXPORT void stream_renderer_p0_window_clear(void) {
 /* M4 route B: the VMM (qemu) owns one HWND per physical display and forwards
  * paint_multi_display_window(displayId, cb) here; the renderer draws that
  * display's own color buffer whole into the window.  Returns 1 on success. */
-VG_EXPORT int stream_renderer_p0_paint_multi_display(void* hwnd, uint32_t cbHandle) {
+VG_EXPORT int stream_renderer_p0_paint_multi_display(void* hwnd, uint32_t cbHandle, int rotation,
+                                                     int targetW, int targetH) {
     FrameBuffer* fb = FrameBuffer::getFB();
     if (!fb || !hwnd || !cbHandle) return 0;
-    return fb->p0PaintMultiDisplay((uintptr_t)hwnd, cbHandle) ? 1 : 0;
+    return fb->p0PaintMultiDisplay((uintptr_t)hwnd, cbHandle, rotation, targetW, targetH) ? 1 : 0;
 }
 
 VG_EXPORT void stream_renderer_p0_multi_window_remove(void* hwnd) {

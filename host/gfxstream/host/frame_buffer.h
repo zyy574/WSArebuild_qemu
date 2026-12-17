@@ -124,7 +124,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     void p0WindowClear();
 
     /* M4 route B: paint one display's own color buffer whole into its window. */
-    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle);
+    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation, int targetW,
+                             int targetH);
     void p0MultiWindowRemove(uintptr_t hwnd);
 
     /* TK-S4-D: on-demand capture of the last painted frame to BMP. */

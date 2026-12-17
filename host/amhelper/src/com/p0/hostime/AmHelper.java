@@ -39,7 +39,7 @@ public class AmHelper {
     private static final String HOST_IP = "10.0.2.2";
     private static final int DEFAULT_PORT = 17004;
     private static final int MAX_FRAME = 1024 * 1024;
-    private static final String VERSION = "v3";
+    private static final String VERSION = "v4";
 
     private static Object sAm;            // IActivityManager proxy
     private static Class<?> sAmClass;     // android.app.IActivityManager
@@ -221,17 +221,21 @@ public class AmHelper {
         BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
         StringBuilder sb = new StringBuilder("OK TOPS");
         int cur = -1;
+        boolean rotPending = false;
+        int rotFallback = -1;
         String line;
         while ((line = r.readLine()) != null) {
             int dp = line.indexOf("Display #");
             if (dp >= 0) {
+                if (rotPending && cur >= 0 && rotFallback >= 0)
+                    sb.append(" rot").append(cur).append('=').append(rotFallback);
                 int i = dp + 9, val = 0;
                 boolean any = false;
                 while (i < line.length() && Character.isDigit(line.charAt(i))) {
                     val = val * 10 + (line.charAt(i) - '0');
                     i++; any = true;
                 }
-                if (any) cur = val;
+                if (any) { cur = val; rotPending = false; rotFallback = -1; }
             }
             /* Only per-display "topResumedActivity=ActivityRecord{" belongs to
              * the current Display #N section.  Android 16 also prints a
@@ -242,6 +246,8 @@ public class AmHelper {
             int tp = line.indexOf("topResumedActivity=ActivityRecord{");
             String marker = "topResumedActivity=ActivityRecord{";
             if (tp >= 0 && cur >= 0) {
+                if (rotPending && rotFallback >= 0)
+                    sb.append(" rot").append(cur).append('=').append(rotFallback);
                 String rest = line.substring(tp + marker.length());
                 for (String tok : rest.split("[ }]+")) {
                     int sl = tok.indexOf('/');
@@ -250,8 +256,38 @@ public class AmHelper {
                         break;
                     }
                 }
+                /* Display rotation appears in the ActivityRecord's config
+                 * block that follows.  mGlobalConfig is the app's own
+                 * (possibly letterboxed) config and can report ROTATION_0
+                 * even when the display is rotated; the display override is
+                 * in mOverrideConfig.  Prefer mOverrideConfig, fall back to
+                 * mGlobalConfig only if no override line shows up. */
+                rotPending = true;
+                rotFallback = -1;
+            }
+            if (rotPending && cur >= 0) {
+                int rp = line.indexOf("mDisplayRotation=ROTATION_");
+                if (rp >= 0) {
+                    int i = rp + "mDisplayRotation=ROTATION_".length(), deg = 0;
+                    boolean any = false;
+                    while (i < line.length() && Character.isDigit(line.charAt(i))) {
+                        deg = deg * 10 + (line.charAt(i) - '0');
+                        i++; any = true;
+                    }
+                    if (any) {
+                        if (line.indexOf("mOverrideConfig=") >= 0) {
+                            sb.append(" rot").append(cur).append('=').append(deg);
+                            rotPending = false;
+                            rotFallback = -1;
+                        } else if (rotFallback < 0 && line.indexOf("mGlobalConfig=") >= 0) {
+                            rotFallback = deg;
+                        }
+                    }
+                }
             }
         }
+        if (rotPending && cur >= 0 && rotFallback >= 0)
+            sb.append(" rot").append(cur).append('=').append(rotFallback);
         p.waitFor();
         long ms = SystemClock.uptimeMillis() - t0;
         sb.append(" ms=").append(ms);

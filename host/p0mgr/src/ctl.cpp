@@ -211,6 +211,16 @@ bool CtlClient::SetMainShield(bool on) {
     return resp["ok"].asBool(false);
 }
 
+bool CtlClient::SetRotation(int dispGuest, int guestDeg) {
+    Json req = Json::Obj();
+    req.set("cmd", Json::Str("SET_ROTATION"));
+    req.set("dispGuest", Json::Num(dispGuest));
+    req.set("rotation", Json::Num(guestDeg));
+    Json resp;
+    if (!Request(req, resp)) return false;
+    return resp["ok"].asBool(false);
+}
+
 bool CtlClient::LoadingApp(const std::string& pkg, const std::string& title, const std::string& icoPath) {
     Json req = Json::Obj();
     req.set("cmd", Json::Str("LOADING_APP"));

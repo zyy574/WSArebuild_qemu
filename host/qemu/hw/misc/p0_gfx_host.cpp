@@ -230,7 +230,8 @@ static P0SkipSetFn g_p0SkipSet = nullptr;
  * buffer to the renderer, which draws it whole into that HWND.  Windows are
  * tagged GWLP_USERDATA = 0x80000000|displayId so the shared wndproc never
  * GDI-paints them and handles their close itself. */
-typedef int (*P0PaintMultiFn)(void* hwnd, uint32_t cbHandle);
+typedef int (*P0PaintMultiFn)(void* hwnd, uint32_t cbHandle, int rotation, int targetW,
+                              int targetH);
 typedef void (*P0MultiRemoveFn)(void* hwnd);
 static P0PaintMultiFn g_p0PaintMulti = nullptr;
 static P0MultiRemoveFn g_p0MultiRemove = nullptr;
@@ -262,7 +263,8 @@ struct P0MultiWin {
     uint32_t displayId = 0;
     HWND hwnd = nullptr;       /* GL child window (gfxstream surface) */
     HWND frameHwnd = nullptr;  /* S4 C2: popup parent carrying the caption */
-    uint32_t w = 0, h = 0;
+    uint32_t w = 0, h = 0;     /* host content size (rotated when portrait) */
+    uint32_t poseW = 0, poseH = 0; /* guest physical pose size (1280x720) */
     uint64_t paints = 0;
     bool pending = false;  /* UI-thread creation queued, hwnd not ready yet */
 };
@@ -292,6 +294,20 @@ static bool g_freezeMaskMode = false;
 /* task 2: main screen shield -- set by manager (SET_MAIN_SHIELD on=1):
  * slot0 never binds an app frame and stays hidden. */
 static bool g_mainShielded = false;
+/* Portrait adaptation (step 1): last guest-reported display rotation in
+ * degrees (0/90/180/270) per slot, as reported by the manager (AmHelper v4
+ * read-only TOPS). Guest rendering is untouched; later steps map this to
+ * host window geometry, gfxstream transform and input coordinates. */
+static std::atomic<int> g_guestRot[P0_SLOT_COUNT]; /* zero-initialized */
+
+/* Single conversion from guest display rotation degrees (AmHelper v4) to
+ * the host visible clockwise 90-degree step applied by gfxstream when it
+ * draws that display's composed cb into the host window (the inverse
+ * rotation, so the logical portrait content is upright on the host). */
+static int p0_guest_to_host_visual_rot(int guestDeg) {
+    int g = ((guestDeg % 360) + 360) % 360;
+    return ((4 - (g / 90)) & 3);
+}
 /* slot: 0=main(guest0/gfx0) 1=ext1(guest2/gfx6) 2=ext2(guest3/gfx7) 3=ext3(guest4/gfx8) */
 static P0AppState g_appState[P0_SLOT_COUNT];
 /* S4 C2 native caption metrics per slot (computed at creation). */
@@ -547,6 +563,7 @@ static bool p0_freeze_tail(P0AppFrame* af, int slot);
 static bool p0_appframe_freeze_bitmap(P0AppFrame* af, HBITMAP hb);
 static bool p0_appframe_freeze_mask(P0AppFrame* af);
 static void p0_appframe_clear(P0AppFrame* af);
+static void p0_apply_slot_rotation(int slot, int guestDeg);
 
 struct P0CtlReq {
     std::string json;
@@ -671,6 +688,21 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
         if (g_mainShielded && g_hwnd) ShowWindow(g_hwnd, SW_HIDE);
         LOGF("[p0ctl] SET_MAIN_SHIELD on=%d\n", g_mainShielded ? 1 : 0);
         req->reply = "{\"ok\":true}";
+    } else if (cmd == "SET_ROTATION") {
+        /* Portrait adaptation (step 1): record the guest-reported rotation
+         * only -- no geometry/transform/input change in this step. */
+        long dg = -1, rot = 0;
+        int slot = -1;
+        if (!p0ctl_jint(req->json, "dispGuest", dg) || (slot = p0_slot_of_guest((int)dg)) < 0 ||
+            !p0ctl_jint(req->json, "rotation", rot)) {
+            req->reply = p0ctl_err("bad dispGuest/rotation");
+        } else {
+            g_guestRot[slot].store((int)rot);
+            p0_apply_slot_rotation(slot, (int)rot);
+            LOGF("[p0ctl] SET_ROTATION disp=%d slot=%d guest=%d hostVis=%d\n", (int)dg, slot,
+                 (int)rot, p0_guest_to_host_visual_rot((int)rot));
+            req->reply = "{\"ok\":true}";
+        }
     } else if (cmd == "LOADING_APP") {
         /* Manager asks for an additional cold-boot loading window for an app
          * opened while the guest is still starting (the env P0_LOADING_* path
@@ -1395,7 +1427,7 @@ extern "C" void p0_goldfish_touch(int x, int y, int down);
 /* 触摸注入走 C 封装：qom/object.h 的 `typename` 参数名在 C++ 里是关键字 */
 extern "C" void p0_input_touch(int ax, int ay, int down);
 extern "C" void p0_input_touch_multi(int dev, int ax, int ay, int down);
-extern "C" void p0_input_wheel(int dev, int ax, int ay0, int ch, int totalPx);
+extern "C" void p0_input_wheel(int dev, int ax, int ay0, int span, int axis, int totalPx);
 extern "C" void p0_input_key(int linuxCode, int down);
 extern "C" bool p0_input_dev_exists(void);
 /* ASG / 内存映射（hw/misc/p0_address_space_vmops.c 的 C 实现） */
@@ -1470,6 +1502,83 @@ static void p0_m1_window_touch(HWND h, LPARAM lp, int down)
  * port order 0/1/2/3 and the host device creation order. It does not
  * depend on which other pool windows are currently live. Fixed-size
  * windows make client px == guest px, so normalization is exact 1:1. */
+/* Host window -> guest raw touch panel mapping for rotated portrait apps.
+ * The guest panel keeps its physical pose (e.g. 1280x720); the host window
+ * shows that source color buffer rotated clockwise by hostRot*90 into a
+ * host-sized target (720x1280 for hostRot=1).  Touch/wheel coordinates in
+ * host client pixels therefore have to be mapped back into the unrotated
+ * guest panel coordinates before normalization. */
+static int p0_window_host_rot(HWND h)
+{
+    const int slot = p0_slot_of_gfx_window(h);
+    if (!p0_slot_valid(slot)) return 0;
+    return p0_guest_to_host_visual_rot(g_guestRot[slot].load());
+}
+
+static void p0_window_raw_dims(HWND h, int cw, int ch, int hostRot, int* rw, int* rh)
+{
+    uint32_t pw = 0, ph = 0;
+    const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
+    if (tag & 0x80000000u) {
+        const uint32_t did = tag & 0x7fffffffu;
+        std::lock_guard<std::mutex> lk(g_multiMx);
+        for (const P0MultiWin& e : g_multiWins) {
+            if (e.displayId == did && e.poseW && e.poseH) {
+                pw = e.poseW;
+                ph = e.poseH;
+                break;
+            }
+        }
+    }
+    if (pw >= 16 && ph >= 16) {
+        *rw = (int)pw;
+        *rh = (int)ph;
+    } else if (hostRot & 1) {
+        *rw = ch;
+        *rh = cw;
+    } else {
+        *rw = cw;
+        *rh = ch;
+    }
+}
+
+/* Inverse of the visual CW rotation used by p0PaintMultiDisplay:
+ * 0: dst(x,y)=src(x,y)
+ * 1: dst(x,y)=src(y, H-1-x)
+ * 2: dst(x,y)=src(W-1-x, H-1-y)
+ * 3: dst(x,y)=src(W-1-y, x) */
+static void p0_window_host_to_raw(int hx, int hy, int cw, int ch,
+                                  int rw, int rh, int hostRot,
+                                  int* rx, int* ry)
+{
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx >= cw) hx = cw - 1;
+    if (hy >= ch) hy = ch - 1;
+    switch (hostRot & 3) {
+    case 1:
+        *rx = hy;
+        *ry = rh - 1 - hx;
+        break;
+    case 2:
+        *rx = rw - 1 - hx;
+        *ry = rh - 1 - hy;
+        break;
+    case 3:
+        *rx = rw - 1 - hy;
+        *ry = hx;
+        break;
+    default:
+        *rx = hx;
+        *ry = hy;
+        break;
+    }
+    if (*rx < 0) *rx = 0;
+    if (*ry < 0) *ry = 0;
+    if (*rx >= rw) *rx = rw - 1;
+    if (*ry >= rh) *ry = rh - 1;
+}
+
 static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
 {
     const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
@@ -1484,14 +1593,16 @@ static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
     GetClientRect(h, &cr);
     const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
     if (cw <= 1 || ch <= 1) return;
+    const int hostRot = p0_window_host_rot(h);
+    int rw = cw, rh = ch;
+    p0_window_raw_dims(h, cw, ch, hostRot, &rw, &rh);
+    if (rw <= 1 || rh <= 1) return;
     int x = (int)(short)LOWORD((uintptr_t)lp);
     int y = (int)(short)HIWORD((uintptr_t)lp);
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x >= cw) x = cw - 1;
-    if (y >= ch) y = ch - 1;
-    const int ax = (int)((long long)x * 0x7fff / (cw - 1));
-    const int ay = (int)((long long)y * 0x7fff / (ch - 1));
+    int rx = x, ry = y;
+    p0_window_host_to_raw(x, y, cw, ch, rw, rh, hostRot, &rx, &ry);
+    const int ax = (int)((long long)rx * 0x7fff / (rw - 1));
+    const int ay = (int)((long long)ry * 0x7fff / (rh - 1));
     p0_input_touch_multi(dev, ax, ay, down);
     /* No per-event logging here: this is the mouse-move hot path and a
      * fprintf per move visibly stutters scrolling. Routing evidence is
@@ -1654,7 +1765,6 @@ static void p0_wheel_tick(HWND h)
 
 static void p0_window_wheel_touch(HWND h, int dev, int cw, int ch, int x, int y, int delta)
 {
-    (void)h;
     if (dev < 0 || dev > 3 || cw <= 1 || ch <= 1) return;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
@@ -1664,10 +1774,23 @@ static void p0_window_wheel_touch(HWND h, int dev, int cw, int ch, int x, int y,
     if (notches == 0) notches = delta > 0 ? 1 : -1;
     if (notches > 3) notches = 3;
     if (notches < -3) notches = -3;
-    const int ax = (int)((long long)x * 0x7fff / (cw - 1));
-    const int ay0 = (int)((long long)y * 0x7fff / (ch - 1));
-    const int totalPx = notches * kWheelPxPerNotch;
-    p0_input_wheel(dev, ax, ay0, ch, totalPx);
+    const int hostRot = p0_window_host_rot(h);
+    int rw = cw, rh = ch;
+    p0_window_raw_dims(h, cw, ch, hostRot, &rw, &rh);
+    if (rw <= 1 || rh <= 1) return;
+    int rx = x, ry = y;
+    p0_window_host_to_raw(x, y, cw, ch, rw, rh, hostRot, &rx, &ry);
+    const int ax = (int)((long long)rx * 0x7fff / (rw - 1));
+    const int ay0 = (int)((long long)ry * 0x7fff / (rh - 1));
+    /* Wheel-up drags the finger down on the host screen (+host Y).  Under a
+     * 90-degree visual rotation that is +raw X (k=1) or -raw X (k=3); under
+     * 180 it is -raw Y.  p0_input_wheel synthesizes the swipe along `axis`
+     * (0=Y, 1=X) with pixel span `span`. */
+    const int axis = hostRot & 1;
+    const int dir = (hostRot & 2) ? -1 : 1;
+    const int span = axis ? rw : rh;
+    const int totalPx = notches * kWheelPxPerNotch * dir;
+    p0_input_wheel(dev, ax, ay0, span, axis, totalPx);
 }
 
 /* ---- P0 HostIME: Windows IME composition -> guest IME app over TCP ----
@@ -2481,9 +2604,12 @@ static LRESULT CALLBACK p0_frame_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
      * is set -- it must be handled ahead of the slot guard below. */
     if (msg == WM_NCCALCSIZE) {
         if (wp) {
-            NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
-            np->rgrc[0] = np->rgrc[1];
-            return WVR_REDRAW | WVR_VALIDRECTS;
+            /* Client covers the whole window (zero non-client).  Leave
+             * rgrc[0] (the proposed NEW window rect) untouched: copying
+             * rgrc[1] (the OLD window rect) pins the client to the previous
+             * size on every resize, which made a resized GL child report a
+             * transposed stale client rect to EGL. */
+            return 0;
         }
         return 0;
     }
@@ -2596,11 +2722,11 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NCCALCSIZE:
         /* Framed style (WS_CAPTION|WS_THICKFRAME) with zero non-client
          * area: DWM still draws the native border/shadow/rounded corners
-         * for such windows once the frame is extended into the client. */
+         * for such windows once the frame is extended into the client.
+         * Keep rgrc[0] as proposed (new window rect) -- copying rgrc[1]
+         * would leave the client at the old size after any resize. */
         if (wp) {
-            NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
-            np->rgrc[0] = np->rgrc[1];
-            return WVR_REDRAW | WVR_VALIDRECTS;
+            return 0;
         }
         return 0;
     case WM_PAINT: {
@@ -3119,12 +3245,25 @@ static bool p0_screen_content_size(int slot, int* w, int* h)
     std::lock_guard<std::mutex> lk(g_multiMx);
     for (const P0MultiWin& e : g_multiWins) {
         if (e.displayId == (uint32_t)kP0SlotGfx[slot]) {
-            *w = (int)e.w;
-            *h = (int)e.h;
-            return *w > 0 && *h > 0;
+            if (e.w > 0 && e.h > 0) {
+                *w = (int)e.w;
+                *h = (int)e.h;
+                return true;
+            }
+            break;
         }
     }
-    return false;
+    /* No pool entry yet: derive the host content size from the default
+     * guest pose rotated by the reported rotation. */
+    {
+        int pw = g_dispW, ph = g_dispH;
+        if (p0_guest_to_host_visual_rot(g_guestRot[slot].load()) & 1) {
+            int t = pw; pw = ph; ph = t;
+        }
+        *w = pw;
+        *h = ph;
+        return *w > 0 && *h > 0;
+    }
 }
 
 static HWND p0_screen_gl_child(int slot)
@@ -3246,6 +3385,8 @@ static HWND p0_recreate_secondary_child(int slot, HWND newParent, int capH, int 
         for (P0MultiWin& e : g_multiWins) {
             if (e.displayId == dispId) {
                 e.hwnd = nc;
+                e.w = (uint32_t)cw;
+                e.h = (uint32_t)ch;
                 e.pending = false;
             }
         }
@@ -3256,6 +3397,84 @@ static HWND p0_recreate_secondary_child(int slot, HWND newParent, int capH, int 
     }
     LOGF("[p0-appframe] recreated secondary child slot=%d old=%p new=%p\n", slot, (void*)oldChild, (void*)nc);
     return nc;
+}
+
+/* Portrait adaptation: apply a host content-size change for one managed
+ * slot. Live (unfrozen) app frames follow the reported guest orientation:
+ * 90/270-degree guest rotation -> 720x1280 host content (frame stays
+ * 720x(1280+capH), caption NOT rotated, top-left stays put; child GL HWND
+ * resized + surface reset so gfxstream rebuilds at the new size). A frozen
+ * frame keeps its own captured geometry. With no live owner the pool
+ * holder window/child are resized in place. Runs on the UI thread only. */
+static void p0_apply_slot_rotation(int slot, int guestDeg)
+{
+    if (!p0_slot_valid(slot) || slot == 0) return;
+    const int hostRot = p0_guest_to_host_visual_rot(guestDeg);
+    int baseW = g_dispW, baseH = g_dispH;
+    {
+        std::lock_guard<std::mutex> lk(g_multiMx);
+        for (const P0MultiWin& e : g_multiWins) {
+            if (e.displayId == (uint32_t)kP0SlotGfx[slot] && e.poseW > 0 && e.poseH > 0) {
+                baseW = (int)e.poseW;
+                baseH = (int)e.poseH;
+                break;
+            }
+        }
+    }
+    int cw = baseW, ch = baseH;
+    if (hostRot & 1) {
+        cw = baseH;
+        ch = baseW;
+    }
+    P0AppFrame* owner = g_screenOwnerFrame[slot];
+    P0AppFrame* live = (owner && !owner->frozen) ? owner : nullptr;
+    HWND resetChild = nullptr;
+    if (live && IsWindow(live->frame) && (live->contentW != cw || live->contentH != ch)) {
+        live->contentW = cw;
+        live->contentH = ch;
+        live->frameW = cw;
+        live->frameH = ch + live->capH;
+        RECT wr{};
+        GetWindowRect(live->frame, &wr);
+        if (!IsIconic(live->frame)) {
+            SetWindowPos(live->frame, nullptr, wr.left, wr.top, live->frameW, live->frameH,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        if (live->glChild && IsWindow(live->glChild)) {
+            SetWindowPos(live->glChild, nullptr, 0, live->capH, cw, ch,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            resetChild = live->glChild;
+        }
+        InvalidateRect(live->frame, nullptr, FALSE);
+        LOGF("[p0-rot] slot=%d live pkg=%s -> %dx%d hostVis=%d\n", slot, live->pkg.c_str(), cw, ch,
+             hostRot);
+    }
+    HWND poolFrame = nullptr, poolChild = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_multiMx);
+        for (P0MultiWin& e : g_multiWins) {
+            if (e.displayId != (uint32_t)kP0SlotGfx[slot]) continue;
+            if (e.poseW == 0 || e.poseH == 0) {
+                e.poseW = (uint32_t)baseW;
+                e.poseH = (uint32_t)baseH;
+            }
+            e.w = (uint32_t)cw;
+            e.h = (uint32_t)ch;
+            if (!live && e.hwnd && IsWindow(e.hwnd)) {
+                poolChild = e.hwnd;
+                poolFrame = e.frameHwnd;
+            }
+            break;
+        }
+    }
+    if (resetChild && g_p0ResetMulti) g_p0ResetMulti((void*)resetChild);
+    if (poolChild && poolFrame && IsWindow(poolFrame)) {
+        SetWindowPos(poolFrame, nullptr, 0, 0, cw, ch + g_capH[slot],
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(poolChild, nullptr, 0, g_capH[slot], cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_p0ResetMulti) g_p0ResetMulti((void*)poolChild);
+        LOGF("[p0-rot] slot=%d pool holder -> %dx%d hostVis=%d\n", slot, cw, ch, hostRot);
+    }
 }
 
 static void p0_detach_gl_to_holder(int slot, HWND child)
@@ -3605,6 +3824,17 @@ static void p0_appframe_bind(P0AppFrame* af, int slot, int dispGuest, bool holdR
     }
     af->slot = slot;
     af->dispGuest = dispGuest;
+    /* Follow the slot's current host content geometry (portrait-adapted
+     * apps are 720x1280; frozen frames keep their own geometry until here). */
+    {
+        int cw = af->contentW, ch = af->contentH;
+        if (p0_screen_content_size(slot, &cw, &ch)) {
+            af->contentW = cw;
+            af->contentH = ch;
+            af->frameW = cw;
+            af->frameH = ch + af->capH;
+        }
+    }
     af->frozen = false;
     af->maskFrozen = false;
     af->lastBindTick = GetTickCount64();
@@ -4075,9 +4305,9 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
 {
     if (msg == WM_NCCALCSIZE) {
         if (wp) {
-            NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
-            np->rgrc[0] = np->rgrc[1];
-            return WVR_REDRAW | WVR_VALIDRECTS;
+            /* Zero non-client: keep the proposed NEW window rect in
+             * rgrc[0] (do not copy the old rect from rgrc[1]). */
+            return 0;
         }
         return 0;
     }
@@ -4400,19 +4630,30 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
  * otherwise queue exactly one UI-thread creation (pending flag) and return
  * nullptr -- this frame's paint for that display is simply skipped.  No
  * synchronous wait, no cross-thread CreateWindowEx, no duplicate windows. */
-static HWND p0_multi_lookup_or_queue(uint32_t displayId, uint32_t w, uint32_t h)
+static HWND p0_multi_lookup_or_queue(uint32_t displayId, uint32_t poseW, uint32_t poseH,
+                                     uint32_t w, uint32_t h)
 {
     HWND oldHwnd = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_multiMx);
         for (P0MultiWin& e : g_multiWins) {
             if (e.displayId != displayId) continue;
-            if (e.hwnd && IsWindow(e.hwnd) && e.w == w && e.h == h) return e.hwnd;
-            if (e.pending && e.w == w && e.h == h) return nullptr;
+            if (e.hwnd && IsWindow(e.hwnd) && e.w == w && e.h == h) {
+                e.poseW = poseW;
+                e.poseH = poseH;
+                return e.hwnd;
+            }
+            if (e.pending && e.w == w && e.h == h) {
+                e.poseW = poseW;
+                e.poseH = poseH;
+                return nullptr;
+            }
             oldHwnd = e.hwnd;
             e.hwnd = nullptr;
             e.w = w;
             e.h = h;
+            e.poseW = poseW;
+            e.poseH = poseH;
             e.pending = true;
             break;
         }
@@ -4426,6 +4667,8 @@ static HWND p0_multi_lookup_or_queue(uint32_t displayId, uint32_t w, uint32_t h)
                 e.displayId = displayId;
                 e.w = w;
                 e.h = h;
+                e.poseW = poseW;
+                e.poseH = poseH;
                 e.pending = true;
                 g_multiWins.push_back(e);
             }
@@ -4482,7 +4725,22 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
                  displayId, cbHandle, w, h, (unsigned long long)n);
         }
     }
-    HWND hwnd = p0_multi_lookup_or_queue(displayId, w, h);
+    HWND hwnd = nullptr;
+    uint32_t hostW = w, hostH = h;
+    int hostRot = 0;
+    {
+        const int rslot = p0_slot_of_gfx((int)displayId);
+        if (p0_slot_valid(rslot)) {
+            hostRot = p0_guest_to_host_visual_rot(g_guestRot[rslot].load());
+            if (hostRot & 1) {
+                hostW = h;
+                hostH = w;
+            }
+        }
+    }
+    /* Pool/child windows are sized for the HOST content (e.g. 720x1280 for
+     * a portrait-adapted app); w,h above stay the guest physical pose. */
+    hwnd = p0_multi_lookup_or_queue(displayId, w, h, hostW, hostH);
     if (!hwnd) return false;  /* creation queued on UI thread; skip this frame */
     if (!g_p0PaintMulti) {
         static bool logged = false;
@@ -4493,7 +4751,7 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
         return false;
     }
     auto p0t1 = std::chrono::steady_clock::now();
-    const int ok = g_p0PaintMulti((void*)hwnd, cbHandle);
+    const int ok = g_p0PaintMulti((void*)hwnd, cbHandle, hostRot, (int)hostW, (int)hostH);
     auto p0t2 = std::chrono::steady_clock::now();
     uint64_t n = 0;
     {

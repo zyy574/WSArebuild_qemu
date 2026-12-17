@@ -144,6 +144,7 @@ private:
     void DrainPendingLoading();
     void InstallApk(const std::string& pathUtf8);
     bool ScanTops(std::map<int, std::string>& tops, bool force = true); /* §40: force=false may reuse a <600ms cache */
+    void SyncRotation(int disp); /* portrait app: push guest display rotation to QEMU (host maps it) */
     enum class TopWait { Ok, Elsewhere, Never };
     /* §45: start-confirm wait with elsewhere-detection, one movetask,
      * and one retry-start on total no-show (crash-on-relaunch recovery). */
@@ -218,6 +219,9 @@ private:
     AgentClient agent_;
     AmHelperClient helper_;
     bool helperUsable_ = false;  /* §44: guest AmHelper verified at attach; cleared on first comm failure */
+    std::map<int, int> rotsCache_;    /* dispGuest -> guest display rotation degrees (AmHelper v4 TOPS) */
+    std::map<int, int> lastSentRot_;  /* dispGuest -> guest rotation degrees last accepted by QEMU */
+    bool rotsSource_ = false;         /* true when rotsCache_ came from an AmHelper v4 scan */
 };
 
 }  // namespace p0

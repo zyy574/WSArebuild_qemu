@@ -55,6 +55,7 @@ public:
     bool MaskApp(const std::string& pkg, int dispGuest);      /* task 1: mask-mode freeze (no capture/BMP) */
     bool SetFreezeMask(bool on);                              /* task 1: global freeze presentation mode */
     bool SetMainShield(bool on);                              /* task 2: main screen never binds an app frame */
+    bool SetRotation(int dispGuest, int guestDeg);            /* portrait app: report guest display rotation (0/90/180/270) */
     bool LoadingApp(const std::string& pkg, const std::string& title, const std::string& icoPath); /* cold-boot loading window */
     bool CancelReveal(const std::string& pkg, int dispGuest); /* §47: preserve-rollback keeps frozen frame; stop QEMU reveal timers */
     bool Hide(int dispGuest);

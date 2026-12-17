@@ -92,7 +92,7 @@ bool AmHelperClient::Rpc(const std::string& req, std::string& resp, int timeoutM
 bool AmHelperClient::Ping(std::string& info, int timeoutMs) {
     info.clear();
     if (!Rpc("PING", info, timeoutMs)) return false;
-    return StartsWith(info, "PONG P0AM1 v3");
+    return StartsWith(info, "PONG P0AM1 v4");
 }
 
 bool AmHelperClient::Start(const std::string& component, int disp, int* resultOut) {
@@ -131,8 +131,9 @@ bool AmHelperClient::MoveTask(const std::string& pkg, int disp) {
     return true;
 }
 
-bool AmHelperClient::Tops(std::map<int, std::string>& tops) {
+bool AmHelperClient::Tops(std::map<int, std::string>& tops, std::map<int, int>* rotations) {
     tops.clear();
+    if (rotations) rotations->clear();
     std::string resp;
     if (!Rpc("TOPS", resp, 10000)) return false;
     if (!StartsWith(resp, "OK TOPS")) {
@@ -144,12 +145,20 @@ bool AmHelperClient::Tops(std::map<int, std::string>& tops) {
         size_t eq = t.find('=');
         if (eq == std::string::npos || eq == 0) continue;
         std::string key = t.substr(0, eq);
+        std::string val = t.substr(eq + 1);
+        if (key.size() > 3 && key.compare(0, 3, "rot") == 0) {
+            /* rot<dispGuest>=<guest degrees> from AmHelper v4 TOPS. */
+            bool dnum = true;
+            for (size_t i = 3; i < key.size(); ++i)
+                if (!isdigit((unsigned char)key[i])) dnum = false;
+            if (dnum && rotations) (*rotations)[atoi(key.c_str() + 3)] = atoi(val.c_str());
+            continue;
+        }
         bool numeric = true;
         for (char c : key)
             if (!isdigit((unsigned char)c)) numeric = false;
         if (!numeric) continue;  /* ms=.. */
-        std::string pkg = t.substr(eq + 1);
-        if (!pkg.empty()) tops[atoi(key.c_str())] = pkg;
+        if (!val.empty()) tops[atoi(key.c_str())] = val;
     }
     return true;
 }

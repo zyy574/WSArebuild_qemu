@@ -635,7 +635,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void p0WindowRemove(uintptr_t hwnd);
     void p0WindowClear();
     /* M4 route B: per-physical-display window painting its own color buffer. */
-    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle);
+    bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation, int targetW,
+                             int targetH);
     void p0MultiWindowRemove(uintptr_t hwnd);
     bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);
     bool p0CaptureMain(const char* bmpPath);
@@ -5261,7 +5262,8 @@ void FrameBuffer::p0WindowClear() { mImpl->p0WindowClear(); }
  * across a GL paint (and a possible main-context restore) risks stalling or
  * deadlocking other FrameBuffer entry points.  findColorBuffer has its own
  * lock; m_displayGl is set once at init and read-only afterwards. */
-bool FrameBuffer::Impl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle) {
+bool FrameBuffer::Impl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation,
+                                            int targetW, int targetH) {
     if (!hwnd || !cbHandle || !m_displayGl) return false;
     IColorBufferRef ref = findColorBuffer(cbHandle);
     if (!ref) return false;
@@ -5270,7 +5272,12 @@ bool FrameBuffer::Impl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle) {
     const uint32_t w = cbGl->getWidth();
     const uint32_t h = cbGl->getHeight();
     if (!w || !h) return false;
-    return m_displayGl->p0PaintMultiDisplay(hwnd, w, h, cbGl->getTexture(), (int)w, (int)h);
+    /* targetW/targetH = host window surface size (content area). For a
+     * portrait-adapted app this is 720x1280 while the guest cb stays
+     * 1280x720; rotation transforms/scales the source into the target. */
+    if (targetW < 16 || targetW > 4096 || targetH < 16 || targetH > 4096) return false;
+    return m_displayGl->p0PaintMultiDisplay(hwnd, (uint32_t)targetW, (uint32_t)targetH,
+                                             cbGl->getTexture(), (int)w, (int)h, rotation);
 }
 
 void FrameBuffer::Impl::p0MultiWindowRemove(uintptr_t hwnd) {
@@ -5295,8 +5302,9 @@ bool FrameBuffer::Impl::p0CaptureMain(const char* bmpPath) {
     return m_displayGl->p0CaptureMain(bmpPath);
 }
 
-bool FrameBuffer::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle) {
-    return mImpl->p0PaintMultiDisplay(hwnd, cbHandle);
+bool FrameBuffer::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation, int targetW,
+                                      int targetH) {
+    return mImpl->p0PaintMultiDisplay(hwnd, cbHandle, rotation, targetW, targetH);
 }
 void FrameBuffer::p0MultiWindowRemove(uintptr_t hwnd) { mImpl->p0MultiWindowRemove(hwnd); }
 bool FrameBuffer::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath) {
