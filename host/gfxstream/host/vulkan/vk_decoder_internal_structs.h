@@ -224,6 +224,7 @@ struct PhysicalDeviceInfo {
 
 struct ExternalFenceInfo {
     VkExternalSemaphoreHandleTypeFlagBits supportedBinarySemaphoreHandleTypes;
+    VkExternalSemaphoreHandleTypeFlagBits supportedTimelineSemaphoreHandleTypes;
     VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
 };
 
@@ -559,6 +560,7 @@ struct SemaphoreInfo {
     Boxed<VkSemaphore> boxed;
     int externalHandleId = 0;
     VK_EXT_SYNC_HANDLE externalHandle = VK_EXT_SYNC_HANDLE_INVALID;
+    VkExternalSemaphoreHandleTypeFlagBits externalHandleType = static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
     // If this fence was used in an additional host operation that must be waited
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.

@@ -2777,6 +2777,7 @@ class VkDecoderGlobalState::Impl {
 
         uint32_t supportedFenceHandleTypes = 0;
         uint32_t supportedBinarySemaphoreHandleTypes = 0;
+        uint32_t supportedTimelineSemaphoreHandleTypes = 0;
         // Run the underlying API call, filtering extensions and features.
 
         VkDeviceCreateInfo createInfoFiltered;
@@ -3121,20 +3122,28 @@ class VkDecoderGlobalState::Impl {
             m_vkEmulation->getAstcLdrEmulationMode() == AstcEmulationMode::Cpu &&
             AstcCpuDecompressor::get().available();
         getSupportedFenceHandleTypes(vk, physicalDevice, &supportedFenceHandleTypes);
-        getSupportedSemaphoreHandleTypes(vk, physicalDevice, &supportedBinarySemaphoreHandleTypes);
+        getSupportedSemaphoreHandleTypes(vk, physicalDevice, /*timeline=*/false,
+                                         &supportedBinarySemaphoreHandleTypes);
+        getSupportedSemaphoreHandleTypes(vk, physicalDevice, /*timeline=*/true,
+                                         &supportedTimelineSemaphoreHandleTypes);
 
         deviceInfo.externalFenceInfo.supportedFenceHandleTypes =
             static_cast<VkExternalFenceHandleTypeFlagBits>(supportedFenceHandleTypes);
         deviceInfo.externalFenceInfo.supportedBinarySemaphoreHandleTypes =
             static_cast<VkExternalSemaphoreHandleTypeFlagBits>(supportedBinarySemaphoreHandleTypes);
+        deviceInfo.externalFenceInfo.supportedTimelineSemaphoreHandleTypes =
+            static_cast<VkExternalSemaphoreHandleTypeFlagBits>(supportedTimelineSemaphoreHandleTypes);
 
         GFXSTREAM_INFO(
             "Created VkDevice:%p for application:'%s' instance:%p. ASTC emulation:%s CPU "
-            "decoding:%s. Protected memory:%s",
+            "decoding:%s. Protected memory:%s. External semaphore handle types: binary=0x%x "
+            "timeline=0x%x",
             *pDevice, instanceInfo.applicationName.c_str(), physicalDeviceInfo.instance,
             deviceInfo.emulateTextureAstc ? "on" : "off",
             deviceInfo.useAstcCpuDecompression ? "on" : "off",
-            deviceInfo.emulateProtectedMemory ? "on" : "off");
+            deviceInfo.emulateProtectedMemory ? "on" : "off",
+            static_cast<uint32_t>(supportedBinarySemaphoreHandleTypes),
+            static_cast<uint32_t>(supportedTimelineSemaphoreHandleTypes));
 
         for (uint32_t i = 0; i < createInfoFiltered.enabledExtensionCount; ++i) {
             deviceInfo.enabledExtensionNames.push_back(
@@ -5122,31 +5131,58 @@ class VkDecoderGlobalState::Impl {
         destroySamplerLocked(device, deviceDispatch, sampler);
     }
 
-    VkResult exportSemaphore(
-        VulkanDispatch* vk, VkDevice device, VkSemaphore semaphore, VK_EXT_SYNC_HANDLE* outHandle,
-        std::optional<VkExternalSemaphoreHandleTypeFlagBits> handleType = std::nullopt)
-        EXCLUDES(mMutex) {
+    VkExternalSemaphoreHandleTypeFlagBits selectSupportedSemaphoreHandleType(uint32_t supported) {
+        if (supported & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+            return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        }
+#ifdef _WIN32
+        if (supported & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT) {
+            return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+        }
+#endif
+#ifndef _WIN32
+        if (supported & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+            return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        }
+        if (supported & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+            return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        }
+#endif
+        return static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
+    }
+
+    VkResult exportSemaphore(VulkanDispatch* vk, VkDevice device, VkSemaphore semaphore,
+                             VkExternalSemaphoreHandleTypeFlagBits handleTypeBits,
+                             VK_EXT_SYNC_HANDLE* outHandle) EXCLUDES(mMutex) {
+        if (handleTypeBits == 0) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
 #if defined(_WIN32)
+        if (handleTypeBits != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
+            handleTypeBits != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT &&
+            handleTypeBits != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
         VkSemaphoreGetWin32HandleInfoKHR getWin32 = {
             VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR,
             0,
             semaphore,
-            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+            handleTypeBits,
         };
 
         return vk->vkGetSemaphoreWin32HandleKHR(device, &getWin32, outHandle);
 #elif defined(__linux__)
-        VkExternalSemaphoreHandleTypeFlagBits handleTypeBits =
-            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-        if (handleType) {
-            handleTypeBits = *handleType;
+        VkExternalSemaphoreHandleTypeFlagBits handleType = handleTypeBits;
+        if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT &&
+            handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
 
         VkSemaphoreGetFdInfoKHR getFd = {
             VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
             0,
             semaphore,
-            handleTypeBits,
+            handleType,
         };
 
         {
@@ -5191,22 +5227,17 @@ class VkDecoderGlobalState::Impl {
         }
 
         VkExportSemaphoreCreateInfoKHR localExportSemaphoreCi = {};
+        VkExternalSemaphoreHandleTypeFlagBits selectedExternalHandleType =
+            static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
 
-        /* Timeline semaphores are exportable:
-         *
-         * "Timeline semaphore specific external sharing capabilities can be queried using
-         *  vkGetPhysicalDeviceExternalSemaphoreProperties by chaining the new
-         *  VkSemaphoreTypeCreateInfoKHR structure to its pExternalSemaphoreInfo structure.
-         *  This allows having a different set of external semaphore handle types supported
-         *  for timeline semaphores vs. binary semaphores."
-         *
-         *  We just don't support this here since neither Android or Zink use this feature
-         *  with timeline semaphores yet.
-         */
-        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled() && !timelineSemaphore) {
-            localExportSemaphoreCi.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-            localExportSemaphoreCi.pNext = nullptr;
-
+        /* Timeline semaphores are exportable too, but the supported handle types
+         * must be queried with VkSemaphoreTypeCreateInfo chained to
+         * VkPhysicalDeviceExternalSemaphoreInfo. Doze on WoA only supports
+         * external timelines (OPAQUE_WIN32 / D3D12_FENCE), not binary external
+         * semaphores. Keep the non-timeline path unchanged, and fall back to a
+         * plain (non-exportable) semaphore when the driver has no supported
+         * external handle type instead of passing handleTypes == 0. */
+        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
             {
                 std::lock_guard<std::mutex> lock(mMutex);
                 auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
@@ -5215,22 +5246,21 @@ class VkDecoderGlobalState::Impl {
                     return VK_ERROR_DEVICE_LOST;
                 }
 
-                if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
-                    localExportSemaphoreCi.handleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-                } else if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                           VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
-                    localExportSemaphoreCi.handleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-                } else if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                           VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
-                    localExportSemaphoreCi.handleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-                }
+                const uint32_t supportedTypes =
+                    timelineSemaphore
+                        ? static_cast<uint32_t>(
+                              deviceInfo->externalFenceInfo.supportedTimelineSemaphoreHandleTypes)
+                        : static_cast<uint32_t>(
+                              deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes);
+                selectedExternalHandleType = selectSupportedSemaphoreHandleType(supportedTypes);
             }
 
-            vk_append_struct(&structChainIter, &localExportSemaphoreCi);
+            if (selectedExternalHandleType != 0) {
+                localExportSemaphoreCi.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+                localExportSemaphoreCi.pNext = nullptr;
+                localExportSemaphoreCi.handleTypes = selectedExternalHandleType;
+                vk_append_struct(&structChainIter, &localExportSemaphoreCi);
+            }
         }
 
         VkResult res = vk->vkCreateSemaphore(device, &localCreateInfo, nullptr, pSemaphore);
@@ -5244,6 +5274,7 @@ class VkDecoderGlobalState::Impl {
         semaphoreInfo.device = device;
         semaphoreInfo.isTimelineSemaphore = timelineSemaphore;
         semaphoreInfo.lastSignalValue = initialValue;
+        semaphoreInfo.externalHandleType = selectedExternalHandleType;
 
         semaphoreInfo.boxed = new_boxed_non_dispatchable_VkSemaphore(*pSemaphore);
         *pSemaphore = semaphoreInfo.boxed.value();
@@ -5480,6 +5511,8 @@ class VkDecoderGlobalState::Impl {
 
 #ifdef _WIN32
         VK_EXT_SYNC_HANDLE handle = VK_EXT_SYNC_HANDLE_INVALID;
+        VkExternalSemaphoreHandleTypeFlagBits importHandleType =
+            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
@@ -5490,6 +5523,9 @@ class VkDecoderGlobalState::Impl {
             }
 
             handle = dupExternalSync(infoPtr->externalHandle);
+            if (infoPtr->externalHandleType != 0) {
+                importHandleType = infoPtr->externalHandleType;
+            }
         }
 
         VkImportSemaphoreWin32HandleInfoKHR win32ImportInfo = {
@@ -5497,9 +5533,9 @@ class VkDecoderGlobalState::Impl {
             0,
             pImportSemaphoreFdInfo->semaphore,
             pImportSemaphoreFdInfo->flags,
-            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
+            importHandleType,
             handle,
-            L"",
+            nullptr,
         };
 
         return vk->vkImportSemaphoreWin32HandleKHR(device, &win32ImportInfo);
@@ -5526,15 +5562,38 @@ class VkDecoderGlobalState::Impl {
                                     const VkSemaphoreGetFdInfoKHR* pGetFdInfo, int* pFd) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
-        VK_EXT_SYNC_HANDLE handle;
+        VkExternalSemaphoreHandleTypeFlagBits handleType =
+            static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
 
-        VkResult result = exportSemaphore(vk, device, pGetFdInfo->semaphore, &handle);
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto semaphoreInfoIt = mSemaphoreInfo.find(pGetFdInfo->semaphore);
+            if (semaphoreInfoIt != mSemaphoreInfo.end()) {
+                handleType = semaphoreInfoIt->second.externalHandleType;
+                if (handleType == 0) {
+                    auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                    if (deviceInfo) {
+                        const uint32_t supportedTypes =
+                            semaphoreInfoIt->second.isTimelineSemaphore
+                                ? static_cast<uint32_t>(deviceInfo->externalFenceInfo
+                                                            .supportedTimelineSemaphoreHandleTypes)
+                                : static_cast<uint32_t>(deviceInfo->externalFenceInfo
+                                                            .supportedBinarySemaphoreHandleTypes);
+                        handleType = selectSupportedSemaphoreHandleType(supportedTypes);
+                    }
+                }
+            }
+        }
+
+        VK_EXT_SYNC_HANDLE handle;
+        VkResult result = exportSemaphore(vk, device, pGetFdInfo->semaphore, handleType, &handle);
         if (result != VK_SUCCESS) {
             return result;
         }
 
         std::lock_guard<std::mutex> lock(mMutex);
         mSemaphoreInfo[pGetFdInfo->semaphore].externalHandle = handle;
+        mSemaphoreInfo[pGetFdInfo->semaphore].externalHandleType = handleType;
 #ifdef _WIN32
         int nextId = genSemaphoreId();
         mExternalSemaphoresById[nextId] = pGetFdInfo->semaphore;
@@ -5567,15 +5626,19 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_DEVICE_LOST;
             }
 
-            if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
-                flagBits = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-            } else if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
-                flagBits = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            } else if (deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes &
-                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
-                flagBits = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            auto* semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, semaphore);
+            const bool timelineSemaphore = semaphoreInfo && semaphoreInfo->isTimelineSemaphore;
+            const uint32_t supportedTypes =
+                timelineSemaphore
+                    ? static_cast<uint32_t>(
+                          deviceInfo->externalFenceInfo.supportedTimelineSemaphoreHandleTypes)
+                    : static_cast<uint32_t>(
+                          deviceInfo->externalFenceInfo.supportedBinarySemaphoreHandleTypes);
+            flagBits = selectSupportedSemaphoreHandleType(supportedTypes);
+            if (flagBits == 0) {
+                GFXSTREAM_ERROR("VkDevice:%p has no supported external semaphore handle type (%s).",
+                                device, timelineSemaphore ? "timeline" : "binary");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
 
             if (!deviceInfo->virtioGpuContextId) {
@@ -5586,9 +5649,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         VK_EXT_SYNC_HANDLE handle;
-        VkResult result =
-            exportSemaphore(vk, device, semaphore, &handle,
-                            std::make_optional<VkExternalSemaphoreHandleTypeFlagBits>(flagBits));
+        VkResult result = exportSemaphore(vk, device, semaphore, flagBits, &handle);
         if (result != VK_SUCCESS) {
             return result;
         }
@@ -10422,35 +10483,57 @@ class VkDecoderGlobalState::Impl {
             return;
         }
 
-        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
-            // Cannot forward this call to driver because nVidia linux driver crashes on it.
-            switch (pExternalSemaphoreInfo->handleType) {
-                case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT:
-                    pExternalSemaphoreProperties->exportFromImportedHandleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-                    pExternalSemaphoreProperties->compatibleHandleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-                    pExternalSemaphoreProperties->externalSemaphoreFeatures =
-                        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
-                        VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
-                    return;
-                case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT:
-                    pExternalSemaphoreProperties->exportFromImportedHandleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-                    pExternalSemaphoreProperties->compatibleHandleTypes =
-                        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-                    pExternalSemaphoreProperties->externalSemaphoreFeatures =
-                        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
-                        VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
-                    return;
-                default:
-                    break;
-            }
-        }
-
         pExternalSemaphoreProperties->exportFromImportedHandleTypes = 0;
         pExternalSemaphoreProperties->compatibleHandleTypes = 0;
         pExternalSemaphoreProperties->externalSemaphoreFeatures = 0;
+
+        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
+            bool timelineSemaphore = false;
+            for (const VkBaseInStructure* chain = reinterpret_cast<const VkBaseInStructure*>(
+                     pExternalSemaphoreInfo->pNext);
+                 chain != nullptr; chain = chain->pNext) {
+                if (chain->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+                    const auto* semaphoreTypeInfo =
+                        reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(chain);
+                    timelineSemaphore =
+                        semaphoreTypeInfo->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
+                    break;
+                }
+            }
+
+            // Cannot forward the guest's handle type directly to the driver because
+            // nVidia linux driver crashes on it. Instead, query the host's Win32/FD
+            // capabilities for the requested semaphore type and report the guest-visible
+            // FD/SYNC_FD handle types only when a real backing handle type exists.
+            uint32_t supportedHostTypes = 0;
+            auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+            getSupportedSemaphoreHandleTypes(vk, physicalDevice, timelineSemaphore,
+                                             &supportedHostTypes);
+            if (supportedHostTypes != 0) {
+                switch (pExternalSemaphoreInfo->handleType) {
+                    case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT:
+                        pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+                        pExternalSemaphoreProperties->compatibleHandleTypes =
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+                        pExternalSemaphoreProperties->externalSemaphoreFeatures =
+                            VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+                            VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+                        return;
+                    case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT:
+                        pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                        pExternalSemaphoreProperties->compatibleHandleTypes =
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                        pExternalSemaphoreProperties->externalSemaphoreFeatures =
+                            VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+                            VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+                        return;
+                    default:
+                        break;
+                }
+            }
+        }
     }
 
     VkResult on_vkCreateDescriptorUpdateTemplate(
@@ -13267,16 +13350,27 @@ class VkDecoderGlobalState::Impl {
     }
 
     void getSupportedSemaphoreHandleTypes(VulkanDispatch* vk, VkPhysicalDevice physicalDevice,
-                                          uint32_t* supportedBinarySemaphoreHandleTypes) {
+                                          bool timeline,
+                                          uint32_t* supportedSemaphoreHandleTypes) {
         if (!m_vkEmulation->supportsExternalSemaphoreCapabilities()) {
             return;
         }
 
         VkExternalSemaphoreHandleTypeFlagBits handleTypes[] = {
+#ifdef _WIN32
             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
+            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
+#else
             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+#endif
         };
+
+        VkSemaphoreTypeCreateInfo semaphoreTypeCreateInfo = {};
+        semaphoreTypeCreateInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        semaphoreTypeCreateInfo.pNext = nullptr;
+        semaphoreTypeCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        semaphoreTypeCreateInfo.initialValue = 0;
 
         for (auto handleType : handleTypes) {
             VkExternalSemaphoreProperties externalSemaphoreProps;
@@ -13284,7 +13378,10 @@ class VkDecoderGlobalState::Impl {
             externalSemaphoreProps.pNext = nullptr;
 
             VkPhysicalDeviceExternalSemaphoreInfo externalSemaphoreInfo = {
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, nullptr, handleType};
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+                timeline ? &semaphoreTypeCreateInfo : nullptr,
+                handleType,
+            };
 
             vk->vkGetPhysicalDeviceExternalSemaphoreProperties(
                 physicalDevice, &externalSemaphoreInfo, &externalSemaphoreProps);
@@ -13299,7 +13396,7 @@ class VkDecoderGlobalState::Impl {
                 continue;
             }
 
-            *supportedBinarySemaphoreHandleTypes |= handleType;
+            *supportedSemaphoreHandleTypes |= handleType;
         }
     }
 
