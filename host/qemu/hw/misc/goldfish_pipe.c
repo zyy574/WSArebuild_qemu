@@ -1044,8 +1044,12 @@ static void pipeDevice_doCommand_v2(HwPipe* pipe) {
                 assert(buffers[i].size != 0);
             }
 
-#ifndef NDEBUG
-            // Verify that our interpolated mappings are actually correct
+#ifdef P0_VERIFY_PIPE_MAP
+            // Verify that our interpolated mappings are actually correct.
+            // P0: opt-in only. This QEMU build does not define NDEBUG, so the
+            // old #ifndef NDEBUG block mapped/unmapped every page of every
+            // large PIPE_CMD_WRITE (e.g. 152 extra address_space_map calls per
+            // 1MB texture upload -> ~3.3ms per upload, ~80ms load_phase).
             for (i = 1; i < buffers_count; ++i) {
                 void* const mapping = map_guest_buffer(rwPtrs[i], rwSizes[i],
                                                        willModifyData);

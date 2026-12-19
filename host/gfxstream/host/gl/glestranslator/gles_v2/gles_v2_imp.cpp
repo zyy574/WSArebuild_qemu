@@ -47,6 +47,7 @@
 #include "transform_feedback_data.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/common/logging.h"
 
 #ifdef _MSC_VER
 #include "gfxstream/msvc.h"
@@ -3022,6 +3023,11 @@ GL_APICALL void  GL_APIENTRY glGetShaderSource(GLuint shader, GLsizei bufsize, G
 
 
 GL_APICALL const GLubyte* GL_APIENTRY glGetString(GLenum name){
+    static int p0GsCount = 0;
+    if ((name == GL_VENDOR || name == GL_RENDERER || name == GL_VERSION || name == GL_SHADING_LANGUAGE_VERSION) && p0GsCount++ < 80) {
+        GLEScontext* p0ctx = s_eglIface ? s_eglIface->getGLESContext() : nullptr;
+        GFXSTREAM_ERROR("P0-DIAG glGetString name=0x%x ctx=%p tls=%p", name, p0ctx, (void*)&s_eglIface);
+    }
     GET_CTX_RET(NULL)
     static const GLubyte SHADING[] = "OpenGL ES GLSL ES 1.0.17";
     static const GLubyte SHADING30[] = "OpenGL ES GLSL ES 3.00";
@@ -4677,6 +4683,7 @@ GL_APICALL void  GL_APIENTRY glVertexAttribPointer(GLuint index, GLint size, GLe
 
     s_glPrepareVertexAttribPointer(ctx, index, size, type, normalized, stride, ptr, 0, false);
     if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+        ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribPointer(index, size, type, normalized, stride, ptr);
     }
 }
@@ -4688,6 +4695,7 @@ GL_APICALL void  GL_APIENTRY glVertexAttribPointerWithDataSize(GLuint index, GLi
 
     s_glPrepareVertexAttribPointer(ctx, index, size, type, normalized, stride, ptr, dataSize, false);
     if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+        ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribPointer(index, size, type, normalized, stride, ptr);
     }
 }
@@ -4865,9 +4873,10 @@ GL_APICALL void GL_APIENTRY glBindVertexArrayOES(GLuint array) {
 }
 
 GL_APICALL void GL_APIENTRY glDeleteVertexArraysOES(GLsizei n, const GLuint * arrays) {
-    GET_CTX();
+    GET_CTX_V2();
     SET_ERROR_IF(n < 0,GL_INVALID_VALUE);
     ctx->removeVertexArrayObjects(n, arrays);
+    ctx->invalidateClientPointerCache();
     for (GLsizei i = 0; i < n; i++) {
         ctx->deleteVAO(arrays[i]);
     }

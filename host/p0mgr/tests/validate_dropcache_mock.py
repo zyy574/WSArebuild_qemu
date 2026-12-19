@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Phase 1 D (mem-opt branch): user close -> 15s debounce -> drop_caches once.
+"""Phase 1 D (mem-opt branch): user close -> 5s debounce -> drop_caches once.
 
-Mock end-to-end: launch two apps, close alpha, close beta 8s later.
-Expected: alpha's 15s timer is reset by beta; drop_caches runs once about
-15s after beta's force-stop completes, not at alpha's original deadline.
+Mock end-to-end: launch two apps, close alpha, close beta 2.5s later.
+Expected: alpha's 5s timer is reset by beta; drop_caches runs once about
+5s after beta's force-stop completes, not at alpha's original deadline.
 """
 import json
 import os
@@ -150,7 +150,7 @@ def main():
         'P0MGR_IDLE_TIMEOUT_SEC': '0',
         'P0MGR_QMP_PORT': '19999',
     })
-    # Ensure default delay 15s is used (no P0MGR_DROPCACHE_DELAY_MS override).
+    # Ensure default delay 5s is used (no P0MGR_DROPCACHE_DELAY_MS override).
     e.pop('P0MGR_DROPCACHE_DELAY_MS', None)
     e.pop('P0MGR_DROPCACHE', None)
     gui = subprocess.Popen([EXE], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -172,32 +172,32 @@ def main():
         log('RESULT=FAIL alpha_not_closed')
         return 1
     t1 = time.time()
-    if not wait(lambda: log_has(r'DROPCACHE arm pkg=com\.demo\.alpha delay_ms=15000'), 5, 'alpha arm'):
+    if not wait(lambda: log_has(r'DROPCACHE arm pkg=com\.demo\.alpha delay_ms=5000'), 5, 'alpha arm'):
         log('RESULT=FAIL no_arm_log')
         return 1
-    log('alpha closed, timer armed (default 15s)')
+    log('alpha closed, timer armed (default 5s)')
 
-    time.sleep(8.0)
+    time.sleep(2.5)
     r = mockctl('emit', event='CLOSE_REQ', disp=3, pkg='com.demo.beta')
     log('emit CLOSE_REQ beta: %s' % r)
     if not wait(lambda: log_has(r'STATE pkg=com\.demo\.beta state=NotRunning'), 15, 'beta closed'):
         log('RESULT=FAIL beta_not_closed')
         return 1
     t2 = time.time()
-    if not wait(lambda: log_has(r'DROPCACHE reset pkg=com\.demo\.beta delay_ms=15000'), 5, 'beta reset'):
+    if not wait(lambda: log_has(r'DROPCACHE reset pkg=com\.demo\.beta delay_ms=5000'), 5, 'beta reset'):
         log('RESULT=FAIL no_reset_log')
         return 1
     log('beta closed, timer reset')
 
-    # After alpha's original deadline (t1+15s) but before beta's deadline (t2+15s):
-    target = t1 + 16.0
+    # After alpha's original deadline (t1+5s) but before beta's deadline (t2+5s):
+    target = t1 + 5.8
     if target > time.time():
         time.sleep(target - time.time())
     drops_early = trace_drops()
     has_run_early = log_has(r'DROPCACHE run ')
     log('check before beta deadline: drops=%d run_log=%s' % (len(drops_early), has_run_early))
 
-    remaining = max(0.0, t2 + 15.0 - time.time())
+    remaining = max(0.0, t2 + 5.0 - time.time())
     log('waiting %.1fs for beta deadline' % remaining)
     if remaining:
         time.sleep(remaining)
@@ -212,7 +212,7 @@ def main():
     mock.terminate()
     mock.wait(timeout=5)
     if passed:
-        log('RESULT=PASS dropcache_debounce=1 drops=1 delay=15000')
+        log('RESULT=PASS dropcache_debounce=1 drops=1 delay=5000')
         return 0
     log('RESULT=FAIL dropcache_debounce=0 early=%d final=%d run=%s' %
         (len(drops_early), len(drops_final), ok_run))

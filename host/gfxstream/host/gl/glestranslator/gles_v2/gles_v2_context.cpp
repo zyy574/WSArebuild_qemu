@@ -148,12 +148,20 @@ void GLESv2Context::initEmulatedBuffers() {
 
         m_emulatedClientVBOs.resize(neededClientVBOs, 0);
         dispatcher().glGenBuffers(neededClientVBOs, &m_emulatedClientVBOs[0]);
+        m_emulatedClientVBOLastData.resize(neededClientVBOs);
+    }
+    if (m_emulatedClientVBOLastData.size() < m_emulatedClientVBOs.size()) {
+        m_emulatedClientVBOLastData.resize(m_emulatedClientVBOs.size());
     }
 
     if (!m_emulatedClientIBO) {
         // Create emulated IBO
         dispatcher().glGenBuffers(1, &m_emulatedClientIBO);
     }
+}
+
+void GLESv2Context::invalidateClientPointerCache() {
+    m_clientPointerCache.clear();
 }
 
 GLESv2Context::GLESv2Context(int maj, int min, GlobalNameSpace* globalNameSpace,
@@ -256,6 +264,8 @@ void GLESv2Context::postLoadRestoreCtx() {
 
     initEmulatedBuffers();
     initEmulatedVAO();
+    invalidateClientPointerCache();
+    m_emulatedClientVBOLastData.assign(m_emulatedClientVBOs.size(), {});
 
     // vertex attribute pointers
     for (const auto& vaoIte : m_vaoStateMap) {
@@ -512,6 +522,10 @@ void GLESv2Context::validateAtt0PreDraw(unsigned int count)
 
     s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuffer);
 
+    invalidateClientPointerCache();
+    if (!m_emulatedClientVBOLastData.empty()) {
+        m_emulatedClientVBOLastData[0].clear();
+    }
     m_att0NeedsDisable = true;
 }
 
@@ -691,6 +705,23 @@ void GLESv2Context::drawWithEmulations(
 }
 
 void GLESv2Context::setupArraysPointers(GLESConversionArrays& cArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct, bool* needEnablingPostDraw) {
+    GLuint prevArrayBuffer = 0;
+    bool havePrevArrayBuffer = false;
+    GLuint curArrayBuffer = 0;
+    auto ensurePrevArrayBuffer = [&]() {
+        if (!havePrevArrayBuffer) {
+            s_glDispatch.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, (GLint*)&prevArrayBuffer);
+            curArrayBuffer = prevArrayBuffer;
+            havePrevArrayBuffer = true;
+        }
+    };
+
+    GLuint vao = getVertexArrayObject();
+    auto& cacheVec = m_clientPointerCache[vao];
+    if (cacheVec.size() < kMaxVertexAttributes) {
+        cacheVec.resize(kMaxVertexAttributes);
+    }
+
     //going over all clients arrays Pointers
     for (uint32_t i = 0; i < kMaxVertexAttributes; ++i) {
         GLESpointer* p = m_currVaoState.attribInfo().data() + i;
@@ -698,18 +729,100 @@ void GLESv2Context::setupArraysPointers(GLESConversionArrays& cArrs,GLint first,
             continue;
         }
 
-        setupArrWithDataSize(
-            p->getDataSize(),
-            p->getArrayData(),
-            i,
-            p->getType(),
-            p->getSize(),
-            p->getStride(),
-            p->getNormalized(),
-            -1,
-            p->isIntPointer(),
-            p->getBufferName(),
-            needEnablingPostDraw);
+        GLsizei datasize = p->getDataSize();
+        const GLvoid* arr = p->getArrayData();
+        GLuint ptrBufferName = p->getBufferName();
+        if (arr == NULL || datasize <= 0 || ptrBufferName ||
+                i >= m_emulatedClientVBOs.size()) {
+            ensurePrevArrayBuffer();
+            if (curArrayBuffer != prevArrayBuffer) {
+                s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuffer);
+                curArrayBuffer = prevArrayBuffer;
+            }
+            setupArrWithDataSize(
+                datasize,
+                arr,
+                i,
+                p->getType(),
+                p->getSize(),
+                p->getStride(),
+                p->getNormalized(),
+                -1,
+                p->isIntPointer(),
+                ptrBufferName,
+                needEnablingPostDraw);
+            cacheVec[i].valid = false;
+            if (i < m_emulatedClientVBOLastData.size()) {
+                m_emulatedClientVBOLastData[i].clear();
+            }
+            curArrayBuffer = prevArrayBuffer;
+            continue;
+        }
+
+        GLuint buf = m_emulatedClientVBOs[i];
+        GLint size = p->getSize();
+        GLenum dataType = p->getType();
+        GLsizei stride = p->getStride();
+        GLboolean normalized = p->getNormalized();
+        bool isInt = p->isIntPointer();
+        ClientPointerCacheEntry& ce = cacheVec[i];
+        bool needPointer = !ce.valid || ce.buffer != buf || ce.size != size ||
+                ce.type != dataType || ce.stride != stride ||
+                ce.normalized != normalized || ce.isInt != isInt;
+
+        // Small client arrays are often re-sent unchanged on every draw
+        // (e.g. constant quads). Keep a shadow copy to skip both the VBO
+        // upload and the GL binding/pointer churn in that case.
+        bool dataUnchanged = false;
+        std::vector<unsigned char>& lastData = m_emulatedClientVBOLastData[i];
+        if (datasize <= 1024) {
+            if (lastData.size() == static_cast<size_t>(datasize) &&
+                    memcmp(lastData.data(), arr, datasize) == 0) {
+                dataUnchanged = true;
+            }
+        }
+
+        if (dataUnchanged && !needPointer) {
+            continue;
+        }
+
+        ensurePrevArrayBuffer();
+        if (!dataUnchanged) {
+            if (curArrayBuffer != buf) {
+                s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, buf);
+                curArrayBuffer = buf;
+            }
+            s_glDispatch.glBufferData(GL_ARRAY_BUFFER, datasize, arr, GL_STREAM_DRAW);
+            if (datasize <= 1024) {
+                lastData.resize(static_cast<size_t>(datasize));
+                memcpy(lastData.data(), arr, static_cast<size_t>(datasize));
+            } else {
+                lastData.clear();
+            }
+        }
+
+        if (needPointer) {
+            if (curArrayBuffer != buf) {
+                s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, buf);
+                curArrayBuffer = buf;
+            }
+            if (isInt) {
+                s_glDispatch.glVertexAttribIPointer(i, size, dataType, stride, 0);
+            } else {
+                s_glDispatch.glVertexAttribPointer(i, size, dataType, normalized, stride, 0);
+            }
+            ce.buffer = buf;
+            ce.size = size;
+            ce.type = dataType;
+            ce.stride = stride;
+            ce.normalized = normalized;
+            ce.isInt = isInt;
+            ce.valid = true;
+        }
+    }
+
+    if (havePrevArrayBuffer && curArrayBuffer != prevArrayBuffer) {
+        s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuffer);
     }
 }
 

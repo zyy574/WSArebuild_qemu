@@ -8,6 +8,9 @@
 namespace p0 {
 
 static const char* kTail = "__M1END__";
+// 回显文本拆成 "__M1""END__"（shell 拼接后输出仍为 __M1END__），
+// 这样串口终端回显的整条命令里不会出现连续 kTail，避免误判命令已完成。
+static const char* SplitTailEcho() { return "__M1\"\"END__"; }
 
 SerialConsole::~SerialConsole() { Close(); }
 
@@ -104,8 +107,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
         }
         std::string wrapped = "{ " + Trim(cmd) +
                               " ; } </dev/null >/data/local/tmp/m1.out 2>&1; cat /data/local/tmp/m1.out "
-                              "2>/dev/null; echo " +
-                              kTail + "\r\n";
+                              "2>/dev/null; echo " + SplitTailEcho() + "\r\n";
         SOCKET s = conn_.raw();
         if (!SendAll(s, wrapped.data(), wrapped.size())) {
             Logf("SERIAL send failed cmd=%s", cmd.c_str());
@@ -126,7 +128,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
                 if (buf_.size() > base) cur = buf_.substr(base);
             }
             if (!hit) {
-                // 与 m1-console.py 同判据：整行 marker / 出现两次 / 提示符+marker
+                // 回显已被拆开，连续 marker 只会来自命令实际输出（mock 也会回 __M1END__）。
                 int cnt = 0;
                 size_t pos = 0;
                 std::string flat = ReplaceAll(cur, "\r", "");
@@ -134,11 +136,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
                     ++cnt;
                     pos += strlen(kTail);
                 }
-                bool exactLine = false;
-                for (const auto& l : SplitLines(flat))
-                    if (Trim(l) == kTail) exactLine = true;
-                bool promptHit = flat.find("console:/ $") != std::string::npos && cnt >= 1;
-                if (exactLine || cnt >= 2 || promptHit) {
+                if (cnt >= 1) {
                     hit = true;
                     tailAt = NowMs();
                 }
@@ -151,6 +149,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
         std::string flat = ReplaceAll(cur, "\r", "");
         for (const auto& l : SplitLines(flat)) {
             if (StartsWith(l, "console:")) continue;
+            if (l.find("m1.out") != std::string::npos) continue;  // 回显的包装命令行
             if (l.find(kTail) != std::string::npos) continue;
             out += l;
             out += "\n";

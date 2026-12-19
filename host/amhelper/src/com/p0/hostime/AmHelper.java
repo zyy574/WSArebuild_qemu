@@ -395,7 +395,7 @@ public class AmHelper {
         long t0 = SystemClock.uptimeMillis();
         int tid = findTaskId(pkg);
         if (tid < 0) return "ERR MOVETASK task not found for " + pkg;
-        // Try IActivityManager.moveTaskToDisplay(int,int), then IActivityTaskManager.
+        // IActivityManager.moveTaskToDisplay(int,int) on older releases.
         Object am = activityManager();
         try {
             Method m = amInterface().getMethod("moveTaskToDisplay", int.class, int.class);
@@ -404,16 +404,26 @@ public class AmHelper {
                     + (SystemClock.uptimeMillis() - t0) + " via=IAM";
         } catch (NoSuchMethodException ignored) {
         }
+        // API36: IActivityTaskManager.aidl (android16-release) only declares
+        // moveRootTaskToDisplay(int taskId, int displayId) -- there is no
+        // moveTaskToDisplay, which is why the old reflection failed with
+        // NoSuchMethodException. Try the current name first, legacy second.
         Class<?> atmClass = Class.forName("android.app.IActivityTaskManager");
         Class<?> sm = Class.forName("android.os.ServiceManager");
         Object binder = sm.getMethod("getService", String.class).invoke(null, "activity_task");
         Class<?> atmStub = Class.forName("android.app.IActivityTaskManager$Stub");
         Object atm = atmStub.getMethod("asInterface", Class.forName("android.os.IBinder"))
                 .invoke(null, binder);
-        Method m = atmClass.getMethod("moveTaskToDisplay", int.class, int.class);
-        m.invoke(atm, tid, display);
-        return "OK MOVETASK tid=" + tid + " to=" + display + " ms="
-                + (SystemClock.uptimeMillis() - t0) + " via=IATM";
+        for (String name : new String[] { "moveRootTaskToDisplay", "moveTaskToDisplay" }) {
+            try {
+                Method m = atmClass.getMethod(name, int.class, int.class);
+                m.invoke(atm, tid, display);
+                return "OK MOVETASK tid=" + tid + " to=" + display + " ms="
+                        + (SystemClock.uptimeMillis() - t0) + " via=IATM." + name;
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        return "ERR MOVETASK no moveTask method on IActivityTaskManager (expected moveRootTaskToDisplay)";
     }
 
     private static String dumpAtmSignatures() {

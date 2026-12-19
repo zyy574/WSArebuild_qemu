@@ -21,6 +21,7 @@
 #include <string>
 #include <imm.h>
 #include <mutex>
+#include <map>
 #include <deque>
 #include <optional>
 #include <thread>
@@ -42,11 +43,32 @@
 #define P0_GFX_HOST_LOG "p0-gfx-host.txt"
 #endif
 
-/* Crash/log directory: prefer P0_GFX_HOST_LOG's parent directory (so packaged
- * runs outside the build tree still write p0-crash.txt next to the host log),
- * falling back to WSAREBUILD_LOG_DIR or relative "log". */
-static const char* p0LogDir() {
-    static char dir[1024] = {0};
+static FILE *s_p0log;
+/* P0_GFX_LOG env enables hot-path diagnostics. Default OFF: every LOGF call
+ * used to fopen/fprintf/fflush synchronously (and every guest GL send logged
+ * send-enter/send-exit), which dominated guest sys time and stalled present.
+ * Set P0_GFX_LOG=1 explicitly for debug runs. */
+static bool p0_gfx_log_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("P0_GFX_LOG");
+        on = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+#define P0_GFX_LOG_OPEN() do { if (!s_p0log) { const char* _lp = getenv("P0_GFX_HOST_LOG"); char _path[1024]; if (!_lp || !*_lp) { const char* _ld = getenv("WSAREBUILD_LOG_DIR"); snprintf(_path, sizeof(_path), "%s/%s", (_ld && *_ld) ? _ld : "log", P0_GFX_HOST_LOG); _lp = _path; } s_p0log = fopen(_lp, "w"); } } while (0)
+/* Low-volume lines that callers/verification rely on even when hot logging is off. */
+#define LOGF_ALWAYS(...) do { P0_GFX_LOG_OPEN(); if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } while (0)
+/* P0_GFX_HOST_LOG env overrides the compile-time path (ARM64 package runs
+ * from D:\NewWSA_test where the F: path does not exist). Default unchanged. */
+#define LOGF(...) do { if (p0_gfx_log_on()) { P0_GFX_LOG_OPEN(); if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } } while (0)
+
+/* 崩溃日志与 p0-gfx-host.txt 放同一目录：ARM 包在 D: 下运行时 F: 路径不存在，
+ * 否则 VEH 拿不到任何崩溃现场。目录取 P0_GFX_HOST_LOG 的父目录。 */
+static const char* p0_log_dir(void)
+{
+    static char dir[MAX_PATH] = {0};
     static bool inited = false;
     if (!inited) {
         inited = true;
@@ -65,9 +87,6 @@ static const char* p0LogDir() {
     }
     return dir;
 }
-static FILE *s_p0log;
-/* P0_GFX_HOST_LOG overrides the default log file; WSAREBUILD_LOG_DIR selects its directory. */
-#define LOGF(...) do { if (!s_p0log) { const char* _lp = getenv("P0_GFX_HOST_LOG"); char _path[1024]; if (!_lp || !*_lp) { snprintf(_path, sizeof(_path), "%s/%s", p0LogDir(), P0_GFX_HOST_LOG); _lp = _path; } s_p0log = fopen(_lp, "w"); } if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } while (0)
 
 /* P0_PERF：最后一次"回复已可读"的 QPC 时刻（host 记录的），用于算 guest 唤醒延迟 */
 static std::atomic<uint64_t> g_perfEvtQpc{0};
@@ -114,7 +133,9 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
         static int s_n = 0;
         if (s_n++ < 4) {
             void* addr = ep->ExceptionRecord->ExceptionAddress;
-            char crashlog[1024]; snprintf(crashlog, sizeof(crashlog), "%s/p0-crash.txt", p0LogDir()); FILE* f = fopen(crashlog, "a");
+            char crashPath[MAX_PATH];
+            snprintf(crashPath, sizeof(crashPath), "%s/p0-crash.txt", p0_log_dir());
+            FILE* f = fopen(crashPath, "a");
             if (f) {
                 HMODULE mod = nullptr;
                 char path[MAX_PATH] = {0};
@@ -177,7 +198,9 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
                                                     PMINIDUMP_CALLBACK_INFORMATION);
                     PFN_MDWD mdwd = (PFN_MDWD)GetProcAddress(dbg, "MiniDumpWriteDump");
                     if (mdwd) {
-                        char dumppath[1024]; snprintf(dumppath, sizeof(dumppath), "%s/p0-crash.dmp", p0LogDir()); HANDLE hf = CreateFileA(dumppath,
+                        char dmpPath[MAX_PATH];
+                        snprintf(dmpPath, sizeof(dmpPath), "%s/p0-crash.dmp", p0_log_dir());
+                        HANDLE hf = CreateFileA(dmpPath,
                                                 GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                                 FILE_ATTRIBUTE_NORMAL, nullptr);
                         if (hf != INVALID_HANDLE_VALUE) {
@@ -488,6 +511,7 @@ struct P0AppFrame {
     int slot = -1;            /* bound/frozen screen slot (caption metrics) */
     int dispGuest = -1;
     bool frozen = false;
+    bool minimized = false;   /* last reported WM_SIZE iconic state */
     bool hasApp = false;
     wchar_t title[128] = {};
     HICON icon = nullptr;
@@ -790,9 +814,10 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
                 }
                 char abuf[512];
                 snprintf(abuf, sizeof(abuf),
-                         "%s{\"pkg\":\"%s\",\"hwnd\":\"0x%llx\",\"dispGuest\":%d,\"frozen\":%s,\"visible\":%s}",
+                         "%s{\"pkg\":\"%s\",\"hwnd\":\"0x%llx\",\"dispGuest\":%d,\"frozen\":%s,\"visible\":%s,\"minimized\":%s}",
                          afirst ? "" : ",", safe.c_str(), (unsigned long long)(uintptr_t)af->frame, af->dispGuest,
-                         af->frozen ? "true" : "false", IsWindowVisible(af->frame) ? "true" : "false");
+                         af->frozen ? "true" : "false", IsWindowVisible(af->frame) ? "true" : "false",
+                         IsIconic(af->frame) ? "true" : "false");
                 r += abuf;
                 afirst = false;
             }
@@ -2871,14 +2896,35 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_GETMINMAXINFO: {
         if (h == g_hwnd) {
-            RECT wr = {};
-            if (GetWindowRect(h, &wr) && wr.right > wr.left) {
-                auto* mmi = (MINMAXINFO*)lp;
-                /* TODO(resize round): drop this clamp when maximize/resize land. */
-                mmi->ptMaxSize.x = mmi->ptMaxTrackSize.x = wr.right - wr.left;
-                mmi->ptMaxSize.y = mmi->ptMaxTrackSize.y = wr.bottom - wr.top;
-                mmi->ptMinTrackSize.x = wr.right - wr.left;
-                mmi->ptMinTrackSize.y = wr.bottom - wr.top;
+            auto* mmi = (MINMAXINFO*)lp;
+            /* 固定窗口尺寸必须来自建窗时的内容尺寸，不能读当前 GetWindowRect：
+             * 最小化时当前 rect 是 iconic 小矩形（约 158x26），若据此夹 min/max，
+             * 从任务栏恢复后整个主窗口会被缩成 caption 细条（单屏测试没有副屏
+             * 窗可看，表现就是“最小化把屏幕弄没了”）。app frame 已按此修复，
+             * 主窗此前漏掉同一处。 */
+            int ww = g_clientW > 0 ? g_clientW : (g_dispW > 0 ? g_dispW : 1280);
+            int wh = (g_clientH > 0 ? g_clientH : (g_dispH > 0 ? g_dispH : 720)) + g_capH[0];
+            mmi->ptMaxSize.x = mmi->ptMaxTrackSize.x = ww;
+            mmi->ptMaxSize.y = mmi->ptMaxTrackSize.y = wh;
+            mmi->ptMinTrackSize.x = ww;
+            mmi->ptMinTrackSize.y = wh;
+        }
+        break;
+    }
+    case WM_SIZE: {
+        /* 从最小化恢复时 Windows 可能拿 iconic rect 走 WM_NCCALCSIZE，把 client
+         * 压成 caption 细条；与 app frame 同样按存档内容尺寸修复一次。 */
+        if (h == g_hwnd && !IsIconic(h) && g_clientW > 0 && g_clientH > 0) {
+            RECT cr{};
+            GetClientRect(h, &cr);
+            const int cw = cr.right - cr.left;
+            const int chh = cr.bottom - cr.top;
+            const int ww = g_clientW;
+            const int wh = g_clientH + g_capH[0];
+            if (cw != ww || chh != wh) {
+                LOGF("[p0-gfx] main WM_SIZE repair %dx%d -> %dx%d\n", cw, chh, ww, wh);
+                SetWindowPos(h, nullptr, 0, 0, ww, wh,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
             }
         }
         break;
@@ -4448,6 +4494,10 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         POINT pt = {(int)(short)LOWORD((uintptr_t)lp), (int)(short)HIWORD((uintptr_t)lp)};
         if (pt.y >= 0 && pt.y < capH) {
             p0_caption_button_down_ex(h, capH, btnW, af->ui, af->hasApp, pt);
+            /* Back button: down_ex already sent evdev KEY_BACK to the guest;
+             * also tell the manager (p0ctl event BACK_KEY) so reconcile can
+             * tell "user pressed back to exit" from a transient top gap. */
+            if (af->ui.pressed == 1 && af->hasApp) p0ctl_notify_app_event(af, "BACK_KEY");
         } else if (af->frozen) {
             /* Frozen window body click = thaw request (the gesture the old
              * manager snapshot windows had). Manager relaunches the app;
@@ -4563,6 +4613,17 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         }
         break;
     case WM_SIZE:
+        /* Report iconify/restore so the manager can power the guest display
+         * off while minimized (no compositor/GPU/present work for a hidden
+         * window) and power it back on immediately on restore. */
+        {
+            const bool nowMin = IsIconic(h) != FALSE;
+            if (nowMin != af->minimized) {
+                af->minimized = nowMin;
+                if (af->hasApp && af->dispGuest >= 0)
+                    p0ctl_notify_app_event(af, nowMin ? "APP_MINIMIZED" : "APP_RESTORED");
+            }
+        }
         /* Repair a poisoned client rect: restoring from minimized sends
          * WM_NCCALCSIZE with the iconic rect as the proposed window rect,
          * and rgrc[0]=rgrc[1] then shrinks the client to caption size
@@ -4704,6 +4765,106 @@ static HWND p0_multi_lookup_or_queue(uint32_t displayId, uint32_t poseW, uint32_
     return nullptr;
 }
 
+/* P0 actual on-screen present accounting for external displays (P0_PRESENT_LOG).
+ * DisplayGl::post logs disp=0 itself; external displays are painted here via
+ * g_p0PaintMulti -> eglSwapBuffers, so counting only DisplayGl::post misses
+ * (or mixes) external screens.  One line per active display per second:
+ *   [p0-present] disp=6 guest=2 presents/s=120.0 gap_avg=8.33ms ...
+ * `presents/s` is real host swaps completed (ok != 0 and window visible),
+ * not guest-side frame counts. */
+struct P0PresDisp {
+    uint64_t total = 0;
+    uint64_t prev = 0;
+    long long gapSumNs = 0;
+    uint64_t gapCnt = 0;
+    long long lastNs = 0;
+    long long paintSumUs = 0;
+    long long paintMaxUs = 0;
+    uint64_t paintCnt = 0;
+};
+static std::mutex g_p0PresMx;
+static std::map<uint32_t, P0PresDisp> g_p0Pres;
+static std::atomic<bool> g_p0PresThreadStarted{false};
+
+static bool p0_present_log_on()
+{
+    static const bool on = getenv("P0_PRESENT_LOG") != nullptr;
+    return on;
+}
+
+static uint32_t p0_present_guest_disp(uint32_t hostDisp)
+{
+    const int slot = p0_slot_of_gfx((int)hostDisp);
+    if (p0_slot_valid(slot)) return (uint32_t)kP0SlotGuest[slot];
+    return hostDisp;
+}
+
+static void p0_present_disp_thread()
+{
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        struct Row {
+            uint32_t disp, guest;
+            double rate, gapMs, paintAvgUs;
+            long long paintMaxUs;
+            uint64_t total;
+        };
+        std::vector<Row> rows;
+        {
+            std::lock_guard<std::mutex> lk(g_p0PresMx);
+            for (auto& kv : g_p0Pres) {
+                P0PresDisp& s = kv.second;
+                Row r{};
+                r.disp = kv.first;
+                r.guest = p0_present_guest_disp(kv.first);
+                r.rate = (double)(s.total - s.prev);
+                s.prev = s.total;
+                r.gapMs = s.gapCnt ? (double)s.gapSumNs / (double)s.gapCnt / 1e6 : 0.0;
+                r.paintAvgUs = s.paintCnt ? (double)s.paintSumUs / (double)s.paintCnt : 0.0;
+                r.paintMaxUs = s.paintMaxUs;
+                r.total = s.total;
+                s.gapSumNs = 0;
+                s.gapCnt = 0;
+                s.paintSumUs = 0;
+                s.paintMaxUs = 0;
+                s.paintCnt = 0;
+                rows.push_back(r);
+            }
+        }
+        for (const Row& r : rows) {
+            fprintf(stderr,
+                    "[p0-present] disp=%u guest=%u presents/s=%.1f gap_avg=%.2fms "
+                    "swap_avg=%.1fus swap_max=%lldus total=%llu\n",
+                    r.disp, r.guest, r.rate, r.gapMs, r.paintAvgUs, r.paintMaxUs, r.total);
+        }
+        if (!rows.empty()) fflush(stderr);
+    }
+}
+
+static void p0_present_disp_tick(uint32_t displayId, long long paintUs)
+{
+    if (!p0_present_log_on()) return;
+    auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
+    {
+        std::lock_guard<std::mutex> lk(g_p0PresMx);
+        P0PresDisp& s = g_p0Pres[displayId];
+        s.total++;
+        if (s.lastNs && nowNs > s.lastNs && (nowNs - s.lastNs) < 100 * 1000LL * 1000LL) {
+            s.gapSumNs += (nowNs - s.lastNs);
+            s.gapCnt++;
+        }
+        s.lastNs = nowNs;
+        s.paintSumUs += paintUs;
+        s.paintCnt++;
+        if (paintUs > s.paintMaxUs) s.paintMaxUs = paintUs;
+    }
+    if (!g_p0PresThreadStarted.exchange(true)) {
+        std::thread(p0_present_disp_thread).detach();
+    }
+}
+
 static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
 {
     auto p0t0 = std::chrono::steady_clock::now();
@@ -4769,9 +4930,24 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
         }
         return false;
     }
+    /* Never paint an iconified/hidden app frame: the swap would be thrown
+     * away by DWM while still costing a full guest-texture draw + swap. */
+    {
+        HWND parent = GetParent(hwnd);
+        if (parent && GetParent(parent) == nullptr && (IsIconic(parent) || !IsWindowVisible(parent))) {
+            return false;
+        }
+    }
     auto p0t1 = std::chrono::steady_clock::now();
     const int ok = g_p0PaintMulti((void*)hwnd, cbHandle, hostRot, (int)hostW, (int)hostH);
     auto p0t2 = std::chrono::steady_clock::now();
+    /* Actual on-screen accounting: only successful visible-window swaps count. */
+    if (ok != 0 && IsWindowVisible(hwnd)) {
+        long long paintUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                                p0t2 - p0t1)
+                                .count();
+        p0_present_disp_tick(displayId, paintUs);
+    }
     uint64_t n = 0;
     {
         std::lock_guard<std::mutex> lk(g_multiMx);
@@ -4950,7 +5126,7 @@ static void p0_on_post(void* ctx, uint32_t displayId, int width, int height,
     if (n > 8 && !getenv("P0_POST_ALL")) return;
     const char* dir = getenv("P0_POST_DIR");
     char dirbuf[1024];
-    if (!dir || !*dir) { snprintf(dirbuf, sizeof(dirbuf), "%s/frames", p0LogDir()); dir = dirbuf; }
+    if (!dir || !*dir) { snprintf(dirbuf, sizeof(dirbuf), "%s/frames", p0_log_dir()); dir = dirbuf; }
     CreateDirectoryA(dir, nullptr);
     char path[600];
     snprintf(path, sizeof(path), "%s/frame-%04d.ppm", dir, n);
@@ -5186,6 +5362,7 @@ public:
         : android::AndroidPipe(hwPipe, service) {
         mFlags = flags;
         mIsWorking = true;
+        mSendPending.reserve(65536);
         LOGF("[p0-gfx] opengles pipe flags=0x%x hwpipe=%p (0x1=VIRTIO_GPU_BIT)\n",
              (unsigned)(int)flags, hwPipe);
         if (!getenv("P0_GFX_LAZY")) {
@@ -5245,6 +5422,7 @@ public:
     void onGuestClose(PipeCloseReason reason) override {
         LOGF("[p0-gfx t=%llu] pipe closed reason=%d\n", (unsigned long long)p0NowMs(), (int)reason);
         mIsWorking = false;
+        mSendPending.clear();
         if (mChannel) mChannel->stop();
         delete this;
     }
@@ -5265,6 +5443,9 @@ public:
 
     int onGuestRecv(AndroidPipeBuffer* buffers, int numBuffers) override {
         if (!mChannel) return PIPE_ERROR_AGAIN;
+        /* Fallback safety: a guest that waits for a reply while some bytes are
+         * still held incomplete must not deadlock -- flush them as old code did. */
+        if (!mSendPending.empty()) flushPendingSend(true);
         /* 照官方 OpenglEsPipe::onGuestRecv（RecvMode::VirtioGpu 分支）：
          * 没有数据时用 readBefore(now + 10ms) 等一小会儿，而不是自旋或
          * 提前 arm wantedEvents。是否被唤醒由 onGuestWantWakeOn 负责。 */
@@ -5359,14 +5540,41 @@ public:
         static std::atomic<int> s_sendSeqE{0};
         const int sendSeq = s_sendSeqE.fetch_add(1);
         LOGF("[p0-gfx] send-enter #%d bytes=%d\n", sendSeq, count);
-        ChannelBuffer outBuffer;
-        outBuffer.resize_noinit(count);
-        auto ptr = outBuffer.data();
-        for (int n = 0; n < numBuffers; ++n) {
-            memcpy(ptr, buffers[n].data, buffers[n].size);
-            ptr += buffers[n].size;
+        IoResult result = IoResult::Ok;
+        if (getenv("P0_NO_COALESCE")) {
+            ChannelBuffer outBuffer;
+            outBuffer.resize_noinit(count);
+            auto ptr = outBuffer.data();
+            for (int n = 0; n < numBuffers; ++n) {
+                memcpy(ptr, buffers[n].data, buffers[n].size);
+                ptr += buffers[n].size;
+            }
+            result = mChannel->tryWrite(std::move(outBuffer));
+        } else {
+            /* P0: the guest stream encoder splits some commands across several
+             * pipe writes (glTexSubImage2D/BufferSubData: flush(header), 4-byte
+             * payload size, pixels). Forwarding each tiny write separately wakes
+             * the host render thread 3x per upload and feeds it partial records;
+             * the stream bench (96 uploads + 32 buffer updates/frame) spent ~10ms
+             * per frame in that path. Accumulate bytes here and forward only
+             * whole gfxstream records (8-byte op,size header; size includes the
+             * header), so each command reaches RenderChannel once. If the header
+             * is not a plausible record, force-flush unchanged as a safe fallback. */
+            const size_t oldSize = mSendPending.size();
+            /* resize_noinit: std::vector::resize would zero-fill every pixel
+             * upload before we immediately overwrite it (1MB memset per
+             * glTexImage2D, measured as a large part of load_phase texture). */
+            mSendPending.resize_noinit(oldSize + (size_t)count);
+            uint8_t* dst = (uint8_t*)mSendPending.data() + oldSize;
+            for (int n = 0; n < numBuffers; ++n) {
+                memcpy(dst, buffers[n].data, buffers[n].size);
+                dst += buffers[n].size;
+            }
+            result = flushPendingSend(false);
+            if (result == IoResult::Ok && mSendPending.size() > (16u << 20)) {
+                result = flushPendingSend(true);
+            }
         }
-        auto result = mChannel->tryWrite(std::move(outBuffer));
         LOGF("[p0-gfx] send-exit #%d result=%d\n", sendSeq, (int)result);
         if (getenv("P0_PERF")) {
             /* 1) 上次"回复可读"事件 → 本次 guest 命令到达 的延迟（guest 唤醒延迟）
@@ -5400,6 +5608,7 @@ public:
             }
         }
         if (result != IoResult::Ok) {
+            mSendPending.clear();
             LOGF("[p0-gfx] tryWrite FAILED result=%d count=%d state=%d\n", (int)result, count, (int)mChannel->state());
             return result == IoResult::Error ? PIPE_ERROR_IO : PIPE_ERROR_AGAIN;
         }
@@ -5489,10 +5698,64 @@ private:
         signalState(state);
     }
 
+    /* Forward the longest prefix of mSendPending that consists of complete
+     * gfxstream records (4-byte op, 4-byte total size including header). When
+     * forceAll is true (recv wait / oversized backlog / disable path), send all
+     * bytes even if the tail looks incomplete. */
+    IoResult flushPendingSend(bool forceAll) {
+        if (!mChannel) return IoResult::Error;
+        if (mSendPending.empty()) return IoResult::Ok;
+        const size_t n = mSendPending.size();
+        const uint8_t* base = (const uint8_t*)mSendPending.data();
+        size_t off = 0;
+        if (forceAll) {
+            off = n;
+        } else {
+            while (off + 8 <= n) {
+                uint32_t recSize = 0;
+                memcpy(&recSize, base + off + 4, 4);
+                if (recSize < 8 || recSize > (1024u << 20)) {
+                    /* Not a recognizable record header: keep old passthrough
+                     * behavior instead of stalling the guest forever. */
+                    off = n;
+                    break;
+                }
+                if (n - off < recSize) break;
+                off += recSize;
+            }
+        }
+        if (off == 0) return IoResult::Ok;
+        if (off == n) {
+            /* Whole pending buffer is complete records (the common case for
+             * large texture/buffer uploads). Move it into the channel instead
+             * of allocating a second 1MB+ buffer and memcpy'ing it again. */
+            ChannelBuffer out = std::move(mSendPending);
+            auto result = mChannel->tryWrite(std::move(out));
+            if (result != IoResult::Ok) {
+                /* Preserve bytes if tryWrite did not consume the buffer. */
+                if (!out.empty()) mSendPending = std::move(out);
+            } else {
+                mSendPending.clear();
+            }
+            return result;
+        }
+        ChannelBuffer out;
+        out.resize_noinit((int)off);
+        memcpy(out.data(), base, off);
+        auto result = mChannel->tryWrite(std::move(out));
+        if (result == IoResult::Ok) {
+            const size_t left = n - off;
+            memmove(mSendPending.data(), base + off, left);
+            mSendPending.resize(left);
+        }
+        return result;
+    }
+
     RenderChannelPtr mChannel;
     bool mIsWorking = false;
     uint32_t mDataForReadingLeft = 0;
     ChannelBuffer mDataForReading;
+    ChannelBuffer mSendPending;
 
     DISALLOW_COPY_ASSIGN_AND_MOVE(EmuglPipe);
 };
@@ -6021,7 +6284,7 @@ extern "C" int p0_gfx_host_init(void)
             bool ok = sRenderer->showOpenGLSubwindow(h, 0, g_capH[0], a->w, a->h,
                                                      g_dispW, g_dispH, 1.0f, 0.0f,
                                                      true, hideSub);
-            LOGF("[p0-gfx] showOpenGLSubwindow -> %d (client %dx%d, fb %dx%d)\n", (int)ok,
+            LOGF_ALWAYS("[p0-gfx] showOpenGLSubwindow -> %d (client %dx%d, fb %dx%d)\n", (int)ok,
                  a->w, a->h, g_dispW, g_dispH);
             /* 刷新率真正的设置点：RenderWindow 已在 showOpenGLSubwindow 内建好，
              * 此时 RendererImpl::setVsyncHz 才能穿过 `if (mRenderWindow)` 守卫，
@@ -6182,9 +6445,8 @@ extern "C" void p0_gfx_process_cleanup(unsigned long long id)
 }
 
 /* P0 media host -> gfxstream color buffer bridge.
- * Called from aemu-host-common MediaH264DecoderWin/MediaHevcDecoderWin/MediaVpxDecoderWin
- * getImage (hostColorBuffer path). Pixel data is packed according to `order`:
- * 0=i420(Y,U,V), 1=yv12(Y,V,U), 2=nv12. */
+ * Called from aemu-host-common MediaH264DecoderWin getImage (hostColorBuffer path).
+ * Pixel data is packed according to `order`: 0=i420(Y,U,V), 1=yv12(Y,V,U), 2=nv12. */
 extern "C" int p0_media_update_color_buffer(uint32_t handle, int x, int y, int width, int height,
                                             const void* pixels, int order)
 {

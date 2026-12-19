@@ -121,6 +121,17 @@ InstallState g_installSeenState = InstallState::None;
 std::string g_toast;
 double g_toastUntil = 0.0;
 
+// 列表行的“双击打开”：自己按抬起事件计时，不用 ImGui 的 IsMouseDoubleClicked
+// （后者以按下事件计数，触摸滑动会被误判成双击）。
+struct RowTapState {
+    std::string pkg;
+    uint64_t ms = 0;
+    ImVec2 pos{0.0f, 0.0f};
+};
+RowTapState g_rowTap;
+constexpr uint64_t kRowDoubleTapMs = 420;      // 两次抬起的最长间隔
+constexpr float kRowDoubleTapTolPx = 24.0f;    // 两次点击允许的偏移（逻辑 px）
+
 // ---------------- 基础工具 ----------------
 ImVec4 WithA(const ImVec4& c, float a) { return ImVec4(c.x, c.y, c.z, a); }
 ImU32 ToU32(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
@@ -201,6 +212,7 @@ struct TouchState {
     bool moved = false;     // 已超过拖动阈值（本次触摸不再是点击）
     bool dragging = false;  // 正在拖动可滚动列表
     bool inertia = false;   // 松手后的惯性滚动中
+    bool suppressTap = false;  // 本次触摸不产生点击（落指用于刹停惯性滚动）
     DWORD pointerId = 0;
     float startX = 0, startY = 0;
     float curX = 0, curY = 0;
@@ -238,15 +250,20 @@ ImGuiWindow* FindTouchScrollTarget(float x, float y) {
 void TouchQueue(int kind, float x = 0.0f, float y = 0.0f) { g_touchSynth.push_back({kind, x, y}); }
 
 void TouchCancelPendingClick() {
+    if (g_touch.suppressTap) return;  // 本来就没按下过，不用取消
     TouchQueue(1);  // FarPos
     TouchQueue(3);  // ButtonUp
 }
 
 void TouchDown(DWORD id, float x, float y) {
     if (g_touch.active) return;  // 忽略第二触点
+    /* 惯性滚动中落指 = 想刹停列表，不是点击：本次手势只用于继续拖动，
+     * 不向 ImGui 注入按下（否则松手就成了点击/双击，正是滑动点开应用的来源）。 */
+    const bool stopFling = g_touch.inertia;
     g_touch = TouchState{};
     g_touch.inertia = false;
     g_touch.active = true;
+    g_touch.suppressTap = stopFling;
     g_touch.pointerId = id;
     g_touch.startX = g_touch.curX = x;
     g_touch.startY = g_touch.curY = g_touch.lastY = y;
@@ -255,13 +272,15 @@ void TouchDown(DWORD id, float x, float y) {
     g_touch.targetId = g_touch.target ? g_touch.target->ID : 0;
     g_touch.baseScroll = g_touch.target ? g_touch.target->Scroll.y : 0.0f;
     g_touch.scrollPos = g_touch.baseScroll;
-    TouchQueue(0, x, y);
-    TouchQueue(2);  // ButtonDown
+    if (!stopFling) {
+        TouchQueue(0, x, y);
+        TouchQueue(2);  // ButtonDown
+    }
     g_uiDirty = true;
     if (TouchLogEnabled())
-        Logf("TOUCH down id=%lu x=%.1f y=%.1f target=%s maxScroll=%.1f scroll=%.1f", (unsigned long)id, x, y,
+        Logf("TOUCH down id=%lu x=%.1f y=%.1f target=%s maxScroll=%.1f scroll=%.1f%s", (unsigned long)id, x, y,
              g_touch.target ? g_touch.target->Name : "(none)", g_touch.target ? g_touch.target->ScrollMax.y : 0.0f,
-             g_touch.baseScroll);
+             g_touch.baseScroll, stopFling ? " (stop-fling, no click)" : "");
 }
 
 void TouchMove(DWORD id, float x, float y) {
@@ -328,7 +347,7 @@ void TouchUp(DWORD id) {
             if (TouchLogEnabled()) Logf("TOUCH drag end scroll=%.1f v=%.0f", g_touch.scrollPos, v);
         }
         g_uiDirty = true;
-    } else if (!g_touch.moved) {
+    } else if (!g_touch.moved && !g_touch.suppressTap) {
         TouchQueue(0, g_touch.curX, g_touch.curY);
         TouchQueue(3);
         if (TouchLogEnabled()) Logf("TOUCH tap x=%.1f y=%.1f", g_touch.curX, g_touch.curY);
@@ -959,12 +978,30 @@ void RenderHome() {
             const ImVec2 rmin = ImGui::GetCursorScreenPos();
             const ImVec2 rsz(ImGui::GetContentRegionAvail().x, rowH);
             ImGui::PushID(i);
-            ImGui::InvisibleButton("##row", rsz);
+            /* 行点击只认“抬起”：InvisibleButton 默认 PressedOnClickRelease，松手时
+             * 光标还在本行才算点击。旧代码用 IsItemClicked（按下即算）叠 ImGui 的
+             * IsMouseDoubleClicked（也是按下计数），触摸滑动时会被判成点击/双击，
+             * 滑动就点开了应用。 */
+            const bool rowClicked = ImGui::InvisibleButton("##row", rsz);
             const bool hovered = ImGui::IsItemHovered();
-            const bool lclick = ImGui::IsItemClicked(ImGuiMouseButton_Left);
             const bool rclick = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-            const bool dbl = hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-            if (lclick || dbl) g_selectedPkg = a.pkg;
+            bool dbl = false;
+            if (rowClicked) {
+                const uint64_t now = NowMs();
+                const ImVec2 mp = ImGui::GetIO().MousePos;
+                const float tol = kRowDoubleTapTolPx * s;
+                dbl = !g_rowTap.pkg.empty() && g_rowTap.pkg == a.pkg && now >= g_rowTap.ms &&
+                      now - g_rowTap.ms <= kRowDoubleTapMs && fabsf(mp.x - g_rowTap.pos.x) <= tol &&
+                      fabsf(mp.y - g_rowTap.pos.y) <= tol;
+                g_selectedPkg = a.pkg;
+                if (dbl) {
+                    g_rowTap = RowTapState{};  // 双击已消费，连点三次不再重复打开
+                } else {
+                    g_rowTap.pkg = a.pkg;
+                    g_rowTap.ms = now;
+                    g_rowTap.pos = mp;
+                }
+            }
             if (rclick) {
                 g_selectedPkg = a.pkg;
                 g_ctxPkg = a.pkg;
@@ -1049,6 +1086,9 @@ void RenderOptions() {
         bool loaded = false;
         bool freeze = false;
         int mem = 3072, cpu = 4, idle = 300, mode = 0, dataMax = 64;
+        std::string zram = "lz4";
+        int policy = 1;  // 0=最小化内存占用, 1=智能管理
+        bool vulkan = true;
     };
     static OptionsDraft d;
     auto reloadFromEngine = [&]() {
@@ -1060,6 +1100,9 @@ void RenderOptions() {
         d.idle = c.idleTimeoutSec;
         d.dataMax = c.dataMaxGb;
         d.mode = (c.runMode == RunMode::Always) ? 1 : 0;
+        d.zram = c.zramAlg;
+        d.policy = (c.memPolicy == MemPolicy::Minimize) ? 0 : 1;
+        d.vulkan = c.vulkanEnabled;
         d.loaded = true;
     };
     if (!d.loaded && g_eng) reloadFromEngine();
@@ -1068,9 +1111,11 @@ void RenderOptions() {
     bool dirty = false;
     if (g_eng && d.loaded) {
         VmConfig c = g_eng->GetVmConfig();
+        MemPolicy draftPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
         dirty = (d.freeze != g_eng->FreezeMask() || d.mem != c.memMb || d.cpu != c.cpuCores ||
                  d.idle != c.idleTimeoutSec || d.dataMax != c.dataMaxGb ||
-                 d.mode != (int)c.runMode);
+                 d.mode != (int)c.runMode || d.zram != c.zramAlg || draftPolicy != c.memPolicy ||
+                 d.vulkan != c.vulkanEnabled);
     }
 
     // 冻结画面
@@ -1087,7 +1132,7 @@ void RenderOptions() {
     ImGui::Spacing();
     ImGui::Separator();
 
-    // 虚拟机配置（内存上限 / CPU 核心数 / 运行模式 / 空闲超时）
+    // 虚拟机配置（最大内存 / CPU 核心数 / ZRAM 算法 / 内存管理偏好 / data 上限 / 运行模式 / 空闲超时）
     SectionHeader("虚拟机配置");
     {
         if (!g_eng) {
@@ -1100,13 +1145,39 @@ void RenderOptions() {
             ImGui::RadioButton("始终运行（自启，无窗口不关闭）", &d.mode, 1);
 
             // 每个数值项独占一行并加宽，避免同排挤压导致输入框难以编辑。
-            ImGui::TextUnformatted("内存上限 (MB)");
+            ImGui::TextUnformatted("最大内存 (MB)");
             ImGui::SetNextItemWidth(180 * s);
             ImGui::InputInt("##vmMem", &d.mem, 256, 0);
+            DimWrapped("作为 guest 最大内存与 balloon 上限；下次启动实例时生效。");
 
             ImGui::TextUnformatted("CPU 核心数");
             ImGui::SetNextItemWidth(180 * s);
             ImGui::InputInt("##vmCpu", &d.cpu, 1, 0);
+
+            ImGui::TextUnformatted("ZRAM 压缩算法");
+            ImGui::SetNextItemWidth(260 * s);
+            {
+                const char* zramItems[] = { "LZ4（压缩/解压更快）", "ZSTD（压缩比更高）" };
+                const char* zramVals[] = { "lz4", "zstd" };
+                int zramIdx = (d.zram == "zstd") ? 1 : 0;
+                if (ImGui::BeginCombo("##vmZramAlg", zramItems[zramIdx])) {
+                    for (int i = 0; i < 2; ++i) {
+                        bool sel = (i == zramIdx);
+                        if (ImGui::Selectable(zramItems[i], sel)) d.zram = zramVals[i];
+                        if (sel) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            DimWrapped("guest 内压缩换出匿名页所用算法；需内核支持 zram，管理器在冷启完成后按此重配 zram，下次启动实例时生效。");
+
+            ImGui::TextUnformatted("内存管理偏好");
+            ImGui::RadioButton("最小化内存占用（每次关闭应用后都压缩回收）", &d.policy, 0);
+            ImGui::RadioButton("智能管理（无窗口启动/空闲 3 分钟/内存紧张时压缩回收）", &d.policy, 1);
+            DimWrapped("立即生效。两种模式都在用户关窗 5 秒去抖后执行 drop_caches；完整回收按动态反馈逐步压 balloon，"
+                       "试探到不再释放即停并回满，保留 MemAvailable 安全下限。"
+                       "智能管理仅在启动完成无窗口、连续 3 分钟无窗口或关窗后 MemAvailable 低于阈值时执行完整回收；"
+                       "最小化内存占用在每次关窗后都执行完整回收。");
 
             ImGui::TextUnformatted("data 分区容量上限 (GiB)");
             ImGui::SetNextItemWidth(180 * s);
@@ -1120,8 +1191,13 @@ void RenderOptions() {
             ImGui::SameLine(0, 8 * s);
             DimWrapped("0 = 禁用自动关闭");
 
-            DimWrapped("内存上限、CPU 核心数与 data 容量上限在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
-            DimWrapped("运行模式与空闲超时立即生效。");
+            ImGui::Spacing();
+            ImGui::Checkbox("启用 Vulkan 加速", &d.vulkan);
+            DimWrapped("全局开关：关闭后启动 QEMU 时传入 P0_GFX_VULKAN=0，guest 不使用 gfxstream Vulkan；"
+                       "下次启动实例时生效。用于对比排查应用是否依赖 Vulkan 或兼容性异常。");
+
+            DimWrapped("最大内存、CPU 核心数、ZRAM 算法、data 容量上限与 Vulkan 开关在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
+            DimWrapped("运行模式、空闲超时与内存管理偏好立即生效。");
             DimWrapped("始终运行：管理器启动即拉起 QEMU，无窗口也不自动关闭。");
             DimWrapped("按需：管理器启动不自启；所有应用窗口关闭并持续超过空闲超时后自动关闭实例。");
         }
@@ -1161,8 +1237,13 @@ void RenderOptions() {
                 c.idleTimeoutSec = idle;
                 c.dataMaxGb = dataMax;
                 c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
-                Logf("UI options apply freeze=%d mem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d",
-                     d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb);
+                c.zramAlg = (d.zram == "zstd") ? "zstd" : "lz4";
+                c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
+                c.vulkanEnabled = d.vulkan;
+                Logf("UI options apply freeze=%d maxMem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
+                     d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
+                     c.zramAlg.c_str(), c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
+                     c.vulkanEnabled ? 1 : 0);
                 g_eng->PostSetFreezeMask(d.freeze);
                 g_eng->PostSetVmConfig(c);
             }
@@ -1228,9 +1309,9 @@ void RenderUi() {
             const ImVec2 p(x0 + i * (tabW + gap), y0);
             ImGui::SetCursorScreenPos(p);
             ImGui::PushID(i);
-            ImGui::InvisibleButton("##tab", ImVec2(tabW, tabH));
+            const bool tabClicked = ImGui::InvisibleButton("##tab", ImVec2(tabW, tabH));  // 抬起才算
             const bool hov = ImGui::IsItemHovered();
-            if (ImGui::IsItemClicked()) g_tab = i;
+            if (tabClicked) g_tab = i;
             ImGui::PopID();
             const bool sel = (g_tab == i);
             if (sel) {

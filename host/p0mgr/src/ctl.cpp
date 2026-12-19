@@ -50,6 +50,9 @@ void CtlClient::ReaderLoop() {
             Logf("CTL event %s disp=%d", ev.c_str(), disp);
             if (ev == "CLOSE_REQ" && onClose_ && disp >= 0) onClose_(disp, j["pkg"].asStr());
             if (ev == "SNAPSHOT_CLICK" && onSnap_) onSnap_(disp, j["pkg"].asStr());
+            if (ev == "BACK_KEY" && onBack_ && disp >= 0) onBack_(disp, j["pkg"].asStr());
+            if (ev == "APP_MINIMIZED" && onMin_ && disp >= 0) onMin_(disp, true, j["pkg"].asStr());
+            if (ev == "APP_RESTORED" && onMin_ && disp >= 0) onMin_(disp, false, j["pkg"].asStr());
             continue;
         }
         {
@@ -112,6 +115,7 @@ bool CtlClient::Enum(std::vector<CtlWindow>& wins, int timeoutMs, std::vector<Ct
             ca.dispGuest = a["dispGuest"].asInt(-1);
             ca.frozen = a["frozen"].asBool(false);
             ca.visible = a["visible"].asBool(false);
+            ca.minimized = a["minimized"].asBool(false);
             if (!ca.pkg.empty()) apps->push_back(ca);
         }
     }

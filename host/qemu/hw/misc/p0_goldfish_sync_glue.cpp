@@ -85,9 +85,23 @@ static void p0_inc_direct(uint64_t tl) {
 
 /* P0_FPS 读数：trigger_host_wait 每完成一个 guest fence 调一次，而 composition fence
  * 基本是"每个上屏 buffer 一次"，所以它的**调用速率**≈ guest 侧呈现帧率。
- * 每秒打一行 [p0-fps]（写 stderr → log\p0-s1-err.txt），并把数字写到窗口标题
- * （P0_FPS_TITLE=1 时），这样滑动时可以肉眼对照"手感"和真实帧率。 */
+ *
+ * 重要（2026-12-18 修复）：这里默认不启动线程、不写任何 stderr。
+ * 旧实现无条件每秒在持有 g_p0TlMutex 时 fprintf(stderr) 约 20 行（[p0-fps] + 16 条
+ * [p0-tl]），而 p0_fps_tick 在每个 fence 上都要取同一把锁；stderr 重定向到文件时
+ * 一次写阻塞约 40ms，会把 present 线程一起卡住，实测表现为每 ~1.04s 一次
+ * 36–52ms 的 eglSwapBuffers 尖峰（前台/隐藏窗口都会出现）。
+ * 现在：只有 P0_FPS_TITLE=1 才启动线程（仅更新窗口标题），只有 P0_FPS_STATS=1 才输出
+ * [p0-fps]/[p0-tl]；并且统计快照在锁内拷贝后释放锁，fprintf 全部在锁外执行。 */
 extern "C" void p0_update_title_fps(double fps);
+static bool p0_fps_stats_enabled() {
+    static const bool v = getenv("P0_FPS_STATS") != nullptr;
+    return v;
+}
+static bool p0_fps_title_enabled() {
+    static const bool v = getenv("P0_FPS_TITLE") != nullptr;
+    return v;
+}
 static std::atomic<unsigned long long> g_p0FenceCount{0};
 /* 宿主侧 fence 到达间隔统计：用来判定"宿主的帧节奏到底是 60 还是 120"。
  * 若是 120Hz 节奏，相邻 fence 平均间隔应≈8.3ms；若被钉在 60Hz 则≈16.7ms。 */
@@ -109,7 +123,7 @@ static const int kMaxTl = 16;
 static P0TlStat g_p0Tl[kMaxTl] = {};
 static int g_p0TlUsed = 0;
 static std::mutex g_p0TlMutex;
-static bool g_p0FpsThreadStarted = false;
+static std::atomic<bool> g_p0FpsThreadStarted{false};
 static void p0_fps_thread(void) {
     unsigned long long prev = 0;
     for (;;) {
@@ -117,34 +131,43 @@ static void p0_fps_thread(void) {
         unsigned long long cur = g_p0FenceCount.load();
         double fps = (double)(cur - prev);
         prev = cur;
-        long long gapSum = g_p0GapSumNs.exchange(0);
-        unsigned long long gapCnt = g_p0GapCount.exchange(0);
-        double gapMs = gapCnt ? (double)gapSum / (double)gapCnt / 1e6 : 0.0;
-        fprintf(stderr, "[p0-fps] fences/s=%.1f gap_avg=%.2fms n=%llu total=%llu\n",
-                fps, gapMs, gapCnt, cur);
-        /* 每条 timeline 的每秒计数 + 平均间隔 */
-        {
-            std::lock_guard<std::mutex> lk(g_p0TlMutex);
-            for (int i = 0; i < g_p0TlUsed; i++) {
-                P0TlStat& s = g_p0Tl[i];
+        if (p0_fps_stats_enabled()) {
+            long long gapSum = g_p0GapSumNs.exchange(0);
+            unsigned long long gapCnt = g_p0GapCount.exchange(0);
+            double gapMs = gapCnt ? (double)gapSum / (double)gapCnt / 1e6 : 0.0;
+            fprintf(stderr, "[p0-fps] fences/s=%.1f gap_avg=%.2fms n=%llu total=%llu\n",
+                    fps, gapMs, gapCnt, cur);
+            /* 先持锁快照并清零，释放锁后再做文件 I/O，绝不把锁带进 fprintf。 */
+            P0TlStat snap[kMaxTl];
+            int used = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_p0TlMutex);
+                used = g_p0TlUsed;
+                for (int i = 0; i < used; i++) {
+                    snap[i] = g_p0Tl[i];
+                    g_p0Tl[i].n = 0;
+                    g_p0Tl[i].gapSumNs = 0;
+                    g_p0Tl[i].gapCnt = 0;
+                }
+            }
+            for (int i = 0; i < used; i++) {
+                const P0TlStat& s = snap[i];
                 double tlGap = s.gapCnt ? (double)s.gapSumNs / (double)s.gapCnt / 1e6 : 0.0;
                 fprintf(stderr, "[p0-tl] tl=%llx n=%llu gap_avg=%.2fms\n",
                         s.tl, s.n, tlGap);
-                s.n = 0;
-                s.gapSumNs = 0;
-                s.gapCnt = 0;
             }
         }
-        p0_update_title_fps(fps);
+        if (p0_fps_title_enabled()) p0_update_title_fps(fps);
     }
 }
 
 static void p0_fps_tick(unsigned long long tl) {
+    if (!p0_fps_stats_enabled() && !p0_fps_title_enabled()) return;
     g_p0FenceCount.fetch_add(1);
-    /* 记录相邻 fence 的间隔（只在相邻两次都有效时累加） */
-    {
+    if (p0_fps_stats_enabled()) {
         auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now().time_since_epoch()).count();
+        /* 记录相邻 fence 的间隔（只在相邻两次都有效时累加） */
         long long last = g_p0LastFenceNs.exchange(nowNs);
         if (last && nowNs > last && (nowNs - last) < 100 * 1000LL * 1000LL) {
             g_p0GapSumNs.fetch_add(nowNs - last);
@@ -170,8 +193,7 @@ static void p0_fps_tick(unsigned long long tl) {
             s.lastNs = nowNs;
         }
     }
-    if (!g_p0FpsThreadStarted) {
-        g_p0FpsThreadStarted = true;
+    if (!g_p0FpsThreadStarted.exchange(true)) {
         std::thread(p0_fps_thread).detach();
     }
 }

@@ -64,9 +64,14 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 
 界面：Dear ImGui 多标签页。主页「应用」：实例状态卡片（启动/停止/重启实例）+ 工具栏（打开/停止/刷新列表/安装 APK）+ 应用列表（图标/名称/包名/状态胶囊；单击选中、双击打开、右键菜单）；「选项」：虚拟机配置、冻结画面固定遮罩、创建快捷方式、刷新应用目录、数据/日志目录。
 
-「选项 → 虚拟机配置」（持久化到 `data\settings.json`，字段 `memMb`/`cpuCores`/`runMode`/`idleTimeoutSec`，读-改-写保留其它字段）：
+「选项 → 虚拟机配置」（持久化到 `data\settings.json`，字段 `memMb`/`cpuCores`/`runMode`/`idleTimeoutSec`/`dataMaxGb`/`zramAlg`/`memPolicy`/`vulkanEnabled`，读-改-写保留其它字段）：
 - **运行模式**：`ondemand`（默认，管理器启动**不**自启实例；所有受管屏无 Live/Snapshot 应用持续 `idleTimeoutSec` 后自动优雅关实例）／`always`（管理器启动即拉起实例，无窗口**也不**自动关闭；运行中从按需切到始终运行会立即拉起）。
-- **内存上限 (MB)** / **CPU 核心数**：写入进程环境 `P0_QEMU_MEM_MB` / `P0_QEMU_SMP_CORES`，`SpawnLauncher()` 冷启时由 `launch-36-s3f.ps1` → `run-p0-lc2-36-s3f.ps1` 继承，落到 QEMU `-m` / `-smp cores`（**下次启动实例时生效**；被改名的 `P0_QEMU_*` 不被 launch 脚本的 `Remove-Item Env:P0_SMP_CORES` 清掉，run 脚本仍兼容旧 `P0_SMP_CORES`）。默认 3072MB / 4 核，越界由引擎夹到 512–16384 / 1–64。
+- **最大内存 (MB)**：原“内存上限”，语义为 guest 最大内存与 balloon 上限（QEMU `-m`），默认 3072 MB、夹到 512–16384 MB。写入进程环境 `P0_QEMU_MEM_MB`（兼容启动脚本）和 `P0_BALLOON_MAX_MB`（显式 balloon 上限语义），`SpawnLauncher()` 冷启时由启动脚本继承（**下次启动实例时生效**）。
+- **CPU 核心数**：写入 `P0_QEMU_SMP_CORES`，落到 QEMU `-smp cores`（**下次启动实例时生效**；被改名的 `P0_QEMU_*` 不被启动脚本的 `Remove-Item Env:P0_SMP_CORES` 清掉，run 脚本仍兼容旧 `P0_SMP_CORES`）。默认 4 核，夹到 1–64。
+- **ZRAM 压缩算法**：`lz4`（默认，压缩/解压更快）／`zstd`（压缩比更高）；持久化到 `zramAlg` 并注入环境 `P0_ZRAM_ALG`。因 Android init 会忽略内核 cmdline 的 `zram.comp_algorithm`（固定写 lz4），管理器在每次冷启 `boot_completed` 并 attach 完成后通过串口以 root 运行时重配 guest zram：`swapoff` → `reset` → 设置目标算法 → `disksize=1024MiB` → `mkswap` → `swapon`（默认 1 GiB，`P0MGR_ZRAM_SIZE_MB` 可覆盖）。**下次冷启实例时生效**；attach 已有实例不重配。
+- **内存管理偏好**（两档，已启用）：`smart`（默认，智能管理：无窗口启动完成后、连续 `P0MGR_SMART_IDLE_SEC` 秒（默认 180）无任何窗口时，以及关窗后 guest `MemAvailable` 低于 `P0MGR_RECLAIM_PRESSURE_MB`（默认 512）时，触发 `drop_caches` + balloon/zram 完整回收）／`minimize`（最小化内存占用：每次用户关窗后 5s 去抖执行 `drop_caches`，随后无条件触发完整回收，另同样保留无窗口启动和 3 分钟空闲触发）；持久化到 `memPolicy` 并注入环境 `P0_MEM_POLICY`，即时生效（无需重启实例）。
+- **完整回收策略（动态反馈）**：先 `echo 1 > /proc/sys/vm/drop_caches`，再通过 QMP `balloon` inflate 加压（上限默认内存的 75% 且不超过 `memMb-512`，`P0MGR_RECLAIM_MAX_INFLATE_MB` 可覆盖）：每步 128 MiB 粗压直到 guest `MemAvailable <= 300` MiB；之后改为 32 MiB 小步试探，按宿主 QEMU WS 与 guest Cached+Mapped 下降量判断是否有效释放；弱释放则步长减半（最小 16 MiB），有释放恢复 32 MiB；连续 2 次弱释放 / `MemAvailable < 40` MiB / 达到最大压入 / 不再产生净释放时停止，无论何种停止原因都 deflate 回满 `memMb`；回收前先检查冷却（`P0MGR_RECLAIM_COOLDOWN_SEC` 默认 15s），过程中每 80ms 检查一次，若有新的用户任务（打开/关闭应用等）立即中止并 deflate。`P0MGR_RECLAIM=0` 可全局关闭完整回收。**注意：管理器当前不注入 `P0_BALLOON=1`（并会清掉父进程继承值），启动脚本默认不挂 `virtio-balloon`；WoA/ARM64 WHPX 上启用 balloon/free-page-reporting 会在启动约 16 秒触发 `whpx-all.c:520` data abort 断言导致 QEMU 退出，因此 balloon inflate 步骤仅在显式开启 `P0_BALLOON=1` 时可用。**
+- **全局 Vulkan 开关**：复选框「启用 Vulkan 加速」，持久化到 `vulkanEnabled` 并写入进程环境 `P0_GFX_VULKAN=1/0`；**下次启动实例时生效**。关闭时启动脚本继承 `P0_GFX_VULKAN=0`，同时 host gfxstream 关闭 Vulkan feature，且 ARM64 启动脚本把 guest 的 `androidboot.hardware.vulkan` 设为 `none`、`androidboot.qemu.cpuvulkan.version` 设为 `0`，避免 guest 仍暴露 `vulkan.ranchu.so` 但调用到空的 Vulkan 后端（会出现应用/Vulkan 初始化异常）；此时 `ro.hardware.vulkan=none`，应用看到零个 Vulkan 设备并回退 GLES。**ARM64 构建默认关闭（Vulkan 适配暂时挂起），x64 默认开启**；已有 `data\settings.json` 中的显式 `vulkanEnabled` 字段仍优先。测试/部署可用环境变量 `P0MGR_VULKAN=0/1` 覆盖。
 - **空闲超时 (秒)**：按需模式无窗口多久自动关实例，`0`=禁用自动关闭；即时生效。空闲判定不发呆于冷启/attach/启动命令期间（`launching_` 非空时不计时）。
 
 「选项」页所有设置项（冻结画面遮罩 + 虚拟机配置）统一走**页尾「设置操作」**：改动先进本地草稿，编辑期间**不做逐帧夹取**（否则会干扰 `InputInt` 逐字输入，CPU 核心数框曾因此无法键入），草稿与引擎值不一致时页尾出现「应用设置 / 放弃修改」两个按钮——「应用设置」一次性提交整页所有字段（夹取仅在提交时做：内存 512–16384 / CPU 1–64 / 超时 0–86400）并落盘，「放弃修改」从引擎重载草稿丢弃全部未提交改动；无差异时显示「已应用（无待提交的修改）」。
@@ -85,10 +90,15 @@ X = `force-stop` + 删快照窗。
    读线程阻塞在 `ReadFile` 时，另一线程写事件会卡住（实测 5s 后 ERROR_NO_DATA）。管理器客户端与 mock 服务端
    都改成 overlapped + 每次操作独立事件（**不能共用一个事件**，否则写完成会唤醒读等待，`GetOverlappedResult`
    报 996/ERROR_IO_INCOMPLETE）。
-2. **帧格式统一**：4 字节 LE 长度 + UTF-8 JSON；事件（CLOSE_REQ）与响应共用同一管道，靠是否含 `event` 键区分。
+2. **帧格式统一**：4 字节 LE 长度 + UTF-8 JSON；事件（CLOSE_REQ / SNAPSHOT_CLICK / BACK_KEY）与响应共用同一管道，靠是否含 `event` 键区分。
 3. **对账**：每 2s 一条组合命令 `su 0 dumpsys activity activities | grep -E "Display #|topResumedActivity"`，
    按 `Display #<id>` 分段取 `topResumedActivity=ActivityRecord{… <pkg>/<cls> …}` 的包名；guest 事实覆盖账面：
    Live 屏 top 不是账面 app 且该包无他屏 task → 走 close 收尾（根返回退出）；Snapshot 包顶到屏 → 转 Live。
+   **退出判定分两档**：QEMU appframe 标题栏左上角返回键按下时，QEMU 除给 guest 发 evdev KEY_BACK 外还经 p0ctl 上报
+   `BACK_KEY` 事件，管理器记 `backKey_[disp]=(pkg, 时刻)`。有返回键证据（同屏、同 pkg、5s 内）→ 短确认
+   （`kExitStableMs=1200` + 下一轮 + 临关强制重扫）就关；无返回键证据（真机上跑分软件切 Activity/启动瞬间 tops 常整块缺屏）
+   → 必须连续做退出候选满 `P0MGR_EXIT_SILENT_MS`（默认 8000）+ 临关重扫仍无 top 才关。另外刚绑定、还没在本屏
+   见过 owner 为 top 的窗口（`topSeen_` 未记录）不参与退出判定（交给启动路径）。
 4. **单飞**：所有串口/管道命令由唯一 worker 线程排队执行（用户命令与对账共用），保证 SET_APP → SHOW → am start 的序。
 5. **启动校验 ≤2s**：`am start` 后轮询对账，2s 内该屏 top==pkg 才置 Live；否则 HIDE + force-stop + CLEAR_APP + 状态回滚。
 6. **池满**：选 LRU 活屏 victim → `CAPTURE` 成功才换入（失败中止、账面不动）→ victim 转 Snapshot 并开快照窗。
@@ -102,6 +112,8 @@ X = `force-stop` + 删快照窗。
    每个 app 在任务栏是独立按钮、互不堆叠。
 10. **按需渲染（低 GPU 占用）**：旧主循环每轮无条件下 `NewFrame → Render → Present(1,0)`，管理器闲置也按屏幕刷新率持续整窗渲染，弱 GPU 上长期占用 20–30%。现改为事件驱动：仅窗口消息/引擎状态变化（1s 轮询兜底）/输入后的短时连帧（250ms）/触摸惯性/停止实例加载圈/文本输入/按住控件时出帧；静止且未连接实例时完全不出帧，已连接时仅 1s 刷一次“已运行时间”；最小化时阻塞等消息（CPU/GPU 均为 0）。退出日志 `UI exit frames=<n> elapsedMs=<ms>` 可量化；`P0MGR_FRAME_DEBUG=1` 打印出帧原因。
 11. **触控支持（WM_TOUCH）**：主窗 `RegisterTouchWindow(..., TWF_WANTPALM)` 后由 `WM_TOUCH` 接管触摸（不再依赖系统提升的鼠标消息）。单指按下/拖动起点所在的可滚动 ImGui 窗口（含祖先，如 `##applist`/选项页）：超过 8×DPI 阈值即取消待点击（注入 FarPos+ButtonUp）并 1:1 拖动 `ScrollTarget.y`，松手按速度惯性衰减（`exp(-4.5t)`，<30px/s 停）；轻点/双击则向 ImGui 注入 `TouchScreen` 源的鼠标按下/抬起事件，复用原按钮/行选中/双击打开逻辑；仅跟踪第一触点。`P0MGR_TOUCH_LOG=1` 可观察 `TOUCH down/drag/fling/tap`。
+12. **关窗后 drop_caches + 策略回收**：用户关闭应用窗口后，等该应用的 `force-stop` 完成并静默 5s（去抖，期间再关窗会重置 5s），向 guest 执行一次 `echo 1 > /proc/sys/vm/drop_caches`；`P0MGR_DROPCACHE=0` 可关闭，`P0MGR_DROPCACHE_DELAY_MS` 可覆盖延迟（默认 5000ms）；停止/断链时取消待办定时器。5s 去抖 `drop_caches` 完成后：`minimize` 策略无条件继续完整回收（balloon/zram，见上）；`smart` 策略仅在 guest `MemAvailable < P0MGR_RECLAIM_PRESSURE_MB`（默认 512）时继续完整回收，否则记录 `RECLAIM skip`。`smart` 另在无窗口冷启完成、连续 3 分钟（`P0MGR_SMART_IDLE_SEC`）无窗口时触发 `drop_caches` + 完整回收（每个无窗口 episode 一次，出现任意 app 窗口即取消启动触发并重置计时）。
+13. **串口命令完成标记同步**：命令包装末尾用 `echo __M1""END__`（回显本身不含连续 marker），完成判定改为回显/输出中 marker 行计数，并过滤包装命令行本身；避免旧版因回显里的 marker + 提示符导致长命令提前返回、后续响应串位（曾表现为 zram 配置 ok=0、drop_caches 读到 zram 输出）。
 
 ## 测试（mock 离线验收）
 
@@ -122,7 +134,7 @@ python tests\run_acceptance.py          # 退出码 0 = 全绿；报告同时写
 3. 三应用占三块不同副屏
 4. 重复打开已 Live → 只 SHOW、不重发 am start
 5. CLOSE_REQ 事件 → `am force-stop → HIDE → CLEAR_APP`，状态回 NotRunning
-6. 根返回退出（对账 top 变化）→ 同 close 收尾
+6. 根返回退出：有 `BACK_KEY` 返回键证据 → 短确认 close 收尾；无返回键证据（top 缺失）→ 静默期（`P0MGR_EXIT_SILENT_MS`）满后才 close，短窗口内不误杀
 7. 池满 → LRU victim + `CAPTURE` 先于 SET_APP，快照 BMP 生成、快照窗创建、新 app 置 Live
 8. `CAPTURE` 返回 ERR → SWAP_ABORT，不下发 am start（账面不动）
 9. 冷启编排：GUI 本体冷启闲置不拉实例（无 spawn）；`--launch` 起 APP 才 spawn 启动脚本（替身记录）、`boot_completed` 轮询（0→1 至少 2 次）、boot 后启动目标 app
@@ -131,7 +143,7 @@ python tests\run_acceptance.py          # 退出码 0 = 全绿；报告同时写
 
 测试期允许的环境变量覆盖（**只为让 mock 与真实链路共存**，默认值即冻结值）：
 `P0MGR_AGENT_HOST/PORT`、`P0MGR_SERIAL_PORT`、`P0MGR_CTL_PIPE`、`P0MGR_SELF_PIPE`、
-`P0MGR_FORCE_ATTACH`（强制 attach，mock 用）、`P0MGR_FORCE_COLD`（已弃用：不再影响启动行为）、`P0MGR_LAUNCH_SCRIPT`、`P0MGR_BOOT_TIMEOUT_SEC`、`P0MGR_QMP_PORT`（停止实例的 QMP 端口，默认 14466）、`P0MGR_TEST`（关掉模态弹窗）、`P0MGR_FREEZE_MASK`（1/0 覆盖冻结画面模式：1=固定遮罩空白底+图标不抓帧，0=真实冻帧；默认读 data\settings.json 的 freezeMask，false）、`P0MGR_QEMU_MEM_MB`（覆盖内存上限 MB）、`P0MGR_QEMU_CPU_CORES`（覆盖 CPU 核心数）、`P0MGR_RUN_MODE`（`always`/`ondemand` 覆盖运行模式）、`P0MGR_IDLE_TIMEOUT_SEC`（覆盖空闲超时秒数，0=禁用；便于缩短超时做自动关验证）。以上四个 VM 覆盖优先级高于 `data\settings.json`。
+`P0MGR_FORCE_ATTACH`（强制 attach，mock 用）、`P0MGR_FORCE_COLD`（已弃用：不再影响启动行为）、`P0MGR_LAUNCH_SCRIPT`、`P0MGR_BOOT_TIMEOUT_SEC`、`P0MGR_QMP_PORT`（停止实例的 QMP 端口，默认 14466）、`P0MGR_TEST`（关掉模态弹窗）、`P0MGR_FREEZE_MASK`（1/0 覆盖冻结画面模式：1=固定遮罩空白底+图标不抓帧，0=真实冻帧；默认读 data\settings.json 的 freezeMask，false）、`P0MGR_QEMU_MEM_MB`（覆盖最大内存 MB）、`P0MGR_QEMU_CPU_CORES`（覆盖 CPU 核心数）、`P0MGR_RUN_MODE`（`always`/`ondemand` 覆盖运行模式）、`P0MGR_IDLE_TIMEOUT_SEC`（覆盖空闲超时秒数，0=禁用；便于缩短超时做自动关验证）、`P0MGR_ZRAM_ALG`（`lz4`/`zstd` 覆盖 ZRAM 算法）、`P0MGR_MEM_POLICY`（`smart`/`minimize` 覆盖内存管理偏好）、`P0MGR_VULKAN`（`1`/`0` 覆盖全局 Vulkan 开关）、`P0MGR_RECLAIM=0`（禁用完整回收）、`P0MGR_RECLAIM_MAX_INFLATE_MB`、`P0MGR_RECLAIM_COARSE_MB`（默认 128）、`P0MGR_RECLAIM_PROBE_MB`（默认 32）、`P0MGR_RECLAIM_COARSE_AVAIL_MB`（默认 300）、`P0MGR_RECLAIM_FLOOR_MB`（默认 40）、`P0MGR_RECLAIM_SETTLE_MS`（默认 1200）、`P0MGR_RECLAIM_COOLDOWN_SEC`（默认 15）、`P0MGR_RECLAIM_PRESSURE_MB`（默认 512，smart 关窗阈值）、`P0MGR_SMART_IDLE_SEC`（默认 180，smart 无窗口空闲触发秒数）、`P0MGR_ZRAM_SIZE_MB`（默认 1024）、`P0MGR_EXIT_SILENT_MS`（无返回键证据的退出静默确认时长，默认 8000；测试用 3500）。以上 VM/策略覆盖优先级高于 `data\settings.json`。
 
 分支本地默认值：可在 exe 同目录 `data\env.txt` 写 `KEY=VALUE`（每行一条，`#` 注释），
 启动时由 `LoadEnvDefaults()` 读入并设置对应环境变量；**外部已显式设置的同名环境变量优先**。

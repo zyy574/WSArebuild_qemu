@@ -5,8 +5,10 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <psapi.h>
 
 #include "apk_error.h"
 #include "common.h"
@@ -28,6 +30,227 @@ static bool IsManagedScreen(int disp) {
 static std::wstring SettingsPath() { return DataDir() + L"\\settings.json"; }
 
 static int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static std::string NormalizeZramAlg(const std::string& v) {
+    std::string s = LowerAscii(v);
+    return s == "zstd" ? "zstd" : "lz4";
+}
+static MemPolicy NormalizeMemPolicy(const std::string& v) {
+    return LowerAscii(v) == "minimize" ? MemPolicy::Minimize : MemPolicy::Smart;
+}
+static const char* MemPolicyName(MemPolicy p) { return p == MemPolicy::Minimize ? "minimize" : "smart"; }
+
+// ---------------- 完整内存回收辅助（QMP balloon + guest meminfo + host WS） ----------------
+static bool MemKbFromText(const std::string& text, const char* key, long long& outKb) {
+    std::string want = std::string(key) + ":";
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t b = 0;
+        while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
+        if (line.compare(b, want.size(), want) == 0) {
+            const char* p = line.c_str() + b + want.size();
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p >= '0' && *p <= '9') {
+                outKb = strtoll(p, nullptr, 10);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct GuestMemInfo {
+    bool ok = false;
+    double totalMb = 0, availMb = 0, cachedMb = 0, mappedMb = 0, swapTotalMb = 0;
+};
+static GuestMemInfo ParseGuestMemInfo(const std::string& text) {
+    GuestMemInfo m;
+    long long total = 0, avail = 0, cached = 0, mapped = 0, swapTotal = 0;
+    bool t = MemKbFromText(text, "MemTotal", total);
+    bool a = MemKbFromText(text, "MemAvailable", avail);
+    bool c = MemKbFromText(text, "Cached", cached);
+    bool p = MemKbFromText(text, "Mapped", mapped);
+    bool sw = MemKbFromText(text, "SwapTotal", swapTotal);
+    if (t && a && c && p) {
+        m.ok = true;
+        m.totalMb = total / 1024.0;
+        m.availMb = avail / 1024.0;
+        m.cachedMb = cached / 1024.0;
+        m.mappedMb = mapped / 1024.0;
+        m.swapTotalMb = sw ? swapTotal / 1024.0 : 0.0;
+    }
+    return m;
+}
+
+static bool ReadHostQemuWsMb(DWORD pid, double& wsMb) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    BOOL ok = GetProcessMemoryInfo(h, &pmc, sizeof(pmc));
+    CloseHandle(h);
+    if (!ok) return false;
+    wsMb = pmc.WorkingSetSize / 1048576.0;
+    return true;
+}
+
+static void ParseZramStats(const std::string& text, long long& origB, long long& comprB, long long& usedB) {
+    origB = comprB = usedB = -1;
+    // 找第一行至少含 3 个数字的行（mm_stat 第一行：orig compr mem_used ...）
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        long long a = -1, b = -1, c = -1;
+        const char* p = line.c_str();
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p >= '0' && *p <= '9') {
+            char* end = nullptr;
+            a = strtoll(p, &end, 10);
+            p = end;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p >= '0' && *p <= '9') {
+                b = strtoll(p, &end, 10);
+                p = end;
+                while (*p == ' ' || *p == '\t') ++p;
+                if (*p >= '0' && *p <= '9') {
+                    c = strtoll(p, &end, 10);
+                    origB = a; comprB = b; usedB = c;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+class QmpBalloonClient {
+public:
+    ~QmpBalloonClient() { Close(); }
+    void Close() {
+        if (s_ != INVALID_SOCKET) {
+            closesocket(s_);
+            s_ = INVALID_SOCKET;
+        }
+        connected_ = false;
+    }
+    bool Connect(int port) {
+        Close();
+        NetInit();
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return false;
+        DWORD timeoutMs = 2500;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)port);
+        a.sin_addr.s_addr = inet_addr("127.0.0.1");
+        if (connect(s, (sockaddr*)&a, sizeof(a)) != 0) {
+            closesocket(s);
+            return false;
+        }
+        s_ = s;
+        std::string line;
+        if (!ReadLine(line) || line.find("QMP") == std::string::npos) {
+            Close();
+            return false;
+        }
+        if (!Cmd("qmp_capabilities", "")) {
+            Close();
+            return false;
+        }
+        connected_ = true;
+        return true;
+    }
+    bool BalloonSetAvailableMb(double availMb) {
+        if (availMb < 0) availMb = 0;
+        long long bytes = (long long)(availMb * 1048576.0 + 0.5);
+        char args[96];
+        snprintf(args, sizeof(args), "{\"value\":%lld}", bytes);
+        return Cmd("balloon", args);
+    }
+    bool QueryBalloonMb(double& availMb) {
+        availMb = -1.0;
+        std::string resp;
+        if (!CmdRaw("query-balloon", "", resp, true)) return false;
+        Json j;
+        if (!Json::parse(resp, j)) return false;
+        const Json& r = j["return"];
+        if (!r.isObj()) return false;
+        double actual = r["actual"].asNum(-1);
+        if (actual < 0) return false;
+        availMb = actual / 1048576.0;
+        return true;
+    }
+    bool BalloonSetAvailableMbWait(double availMb, int timeoutMs, double& actualMb) {
+        if (!BalloonSetAvailableMb(availMb)) return false;
+        uint64_t end = NowMs() + (uint64_t)timeoutMs;
+        actualMb = -1.0;
+        do {
+            if (QueryBalloonMb(actualMb) && actualMb >= 0) {
+                double d = actualMb - availMb;
+                if (d < 0) d = -d;
+                if (d <= 8.0) return true;
+            }
+            Sleep(120);
+        } while (NowMs() < end);
+        return actualMb >= 0;
+    }
+
+private:
+    SOCKET s_ = INVALID_SOCKET;
+    int id_ = 0;
+    bool connected_ = false;
+
+    bool ReadLine(std::string& line) {
+        line.clear();
+        if (s_ == INVALID_SOCKET) return false;
+        for (int i = 0; i < 65536; ++i) {
+            char c = 0;
+            int n = recv(s_, &c, 1, 0);
+            if (n <= 0) return false;
+            if (c == '\n') {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                return true;
+            }
+            line.push_back(c);
+        }
+        return false;
+    }
+    bool CmdRaw(const char* name, const char* argsJson, std::string& resp, bool wantResp = false) {
+        if (s_ == INVALID_SOCKET) return false;
+        ++id_;
+        char buf[512];
+        if (argsJson && *argsJson)
+            snprintf(buf, sizeof(buf), "{\"execute\":\"%s\",\"arguments\":%s,\"id\":%d}\n", name, argsJson, id_);
+        else
+            snprintf(buf, sizeof(buf), "{\"execute\":\"%s\",\"id\":%d}\n", name, id_);
+        if (!SendAll(s_, buf, strlen(buf))) return false;
+        for (int lines = 0; lines < 64; ++lines) {
+            if (!ReadLine(resp)) return false;
+            if (resp.find("\"return\"") != std::string::npos) {
+                (void)wantResp;
+                return true;
+            }
+            if (resp.find("\"error\"") != std::string::npos) return false;
+            // 忽略异步事件行（如 BALLOON_CHANGE）
+        }
+        return false;
+    }
+    bool Cmd(const char* name, const char* argsJson) {
+        std::string resp;
+        return CmdRaw(name, argsJson, resp, false);
+    }
+};
 
 static bool LoadFreezeMaskSetting() {
     std::string env = EnvStr("P0MGR_FREEZE_MASK", "");
@@ -60,6 +283,9 @@ static VmConfig LoadVmConfig() {
         c.cpuCores = j["cpuCores"].asInt(c.cpuCores);
         c.idleTimeoutSec = j["idleTimeoutSec"].asInt(c.idleTimeoutSec);
         c.dataMaxGb = j["dataMaxGb"].asInt(c.dataMaxGb);
+        c.zramAlg = NormalizeZramAlg(j["zramAlg"].asStr(c.zramAlg));
+        c.memPolicy = NormalizeMemPolicy(j["memPolicy"].asStr(MemPolicyName(c.memPolicy)));
+        c.vulkanEnabled = j["vulkanEnabled"].asBool(c.vulkanEnabled);
         std::string rm = j["runMode"].asStr("");
         c.runMode = (rm == "always") ? RunMode::Always : RunMode::OnDemand;
     }
@@ -72,6 +298,12 @@ static VmConfig LoadVmConfig() {
     if (!(e = EnvStr("P0MGR_DATA_MAX_GB", "")).empty()) c.dataMaxGb = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_RUN_MODE", "")).empty())
         c.runMode = (LowerAscii(e) == "always") ? RunMode::Always : RunMode::OnDemand;
+    if (!(e = EnvStr("P0MGR_ZRAM_ALG", "")).empty()) c.zramAlg = NormalizeZramAlg(e);
+    if (!(e = EnvStr("P0MGR_MEM_POLICY", "")).empty()) c.memPolicy = NormalizeMemPolicy(e);
+    if (!(e = EnvStr("P0MGR_VULKAN", "")).empty()) {
+        std::string v = LowerAscii(e);
+        c.vulkanEnabled = !(v == "0" || v == "false" || v == "off" || v == "no");
+    }
     c.memMb = ClampInt(c.memMb, 512, 16384);
     c.cpuCores = ClampInt(c.cpuCores, 1, 64);
     c.idleTimeoutSec = ClampInt(c.idleTimeoutSec, 0, 86400);
@@ -85,6 +317,9 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("idleTimeoutSec", Json::Num(c.idleTimeoutSec));
     StoreSettingField("dataMaxGb", Json::Num(c.dataMaxGb));
     StoreSettingField("runMode", Json::Str(c.runMode == RunMode::Always ? "always" : "ondemand"));
+    StoreSettingField("zramAlg", Json::Str(c.zramAlg));
+    StoreSettingField("memPolicy", Json::Str(MemPolicyName(c.memPolicy)));
+    StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
 }
 
 Engine::~Engine() { Stop(); }
@@ -99,8 +334,10 @@ bool Engine::Start(HWND ui) {
     vmConfig_ = LoadVmConfig();
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
     Logf("SETTINGS freezeMask=%d (env=%s)", freezeMask_ ? 1 : 0, EnvStr("P0MGR_FREEZE_MASK", "").c_str());
-    Logf("SETTINGS vm memMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d", vmConfig_.memMb, vmConfig_.cpuCores,
-         vmConfig_.runMode == RunMode::Always ? "always" : "ondemand", vmConfig_.idleTimeoutSec);
+    Logf("SETTINGS vm maxMemMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
+         vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
+         vmConfig_.idleTimeoutSec, vmConfig_.dataMaxGb, vmConfig_.zramAlg.c_str(), MemPolicyName(vmConfig_.memPolicy),
+         vmConfig_.vulkanEnabled ? 1 : 0);
     Logf("ENV launchScript=%s serialPort=%d qmpPort=%d selfPipe=%s", WideToUtf8(ResolveLaunchScript()).c_str(),
          EnvInt("P0MGR_SERIAL_PORT", 7002), EnvInt("P0MGR_QMP_PORT", 14466),
          EnvStr("P0MGR_SELF_PIPE", "(default)").c_str());
@@ -223,10 +460,13 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
     n.cpuCores = ClampInt(n.cpuCores, 1, 64);
     n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
     n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
-    // 用简单文本载荷传递：memMb,cpuCores,mode(0/1),idleSec,dataMaxGb
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d", n.memMb, n.cpuCores,
-             n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb);
+    n.zramAlg = NormalizeZramAlg(n.zramAlg);
+    n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
+    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan
+    char buf[192];
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d", n.memMb, n.cpuCores,
+             n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb,
+             n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0);
     Enqueue(TaskKind::SetVmConfig, buf);
 }
 
@@ -244,10 +484,18 @@ void Engine::ApplyVmConfigAtBoot() {
     // 故能可靠地从管理器继承到 run-p0 脚本（run 脚本同时兼容旧的 P0_SMP_CORES）。
     snprintf(buf, sizeof(buf), "%d", c.memMb);
     SetEnvironmentVariableW(L"P0_QEMU_MEM_MB", Utf8ToWide(buf).c_str());
+    SetEnvironmentVariableW(L"P0_BALLOON_MAX_MB", Utf8ToWide(buf).c_str());
     snprintf(buf, sizeof(buf), "%d", c.cpuCores);
     SetEnvironmentVariableW(L"P0_QEMU_SMP_CORES", Utf8ToWide(buf).c_str());
     snprintf(buf, sizeof(buf), "%d", c.dataMaxGb);
     SetEnvironmentVariableW(L"P0_DATA_MAX_GB", Utf8ToWide(buf).c_str());
+    SetEnvironmentVariableW(L"P0_ZRAM_ALG", Utf8ToWide(c.zramAlg).c_str());
+    SetEnvironmentVariableW(L"P0_MEM_POLICY", Utf8ToWide(MemPolicyName(c.memPolicy)).c_str());
+    SetEnvironmentVariableW(L"P0_GFX_VULKAN", c.vulkanEnabled ? L"1" : L"0");
+    /* 内存优化默认关闭：virtio-balloon/free-page-reporting 在 WoA WHPX 上会触发
+       whpx-all.c data abort 断言（启动约 16 秒即崩），且此前已决定关闭内存优化。
+       这里显式清掉继承环境里的 P0_BALLOON，避免父进程残留导致重新启用。 */
+    SetEnvironmentVariableW(L"P0_BALLOON", nullptr);
 }
 
 InstanceSnapshot Engine::GetInstanceSnapshot() {
@@ -303,6 +551,8 @@ void Engine::ClearAppStates() {
         snaps_.clear();
         owner_.clear();
         lru_.clear();
+        dispPowerOn_.clear();  /* guest restarted: displays power up ON by default */
+        winMin_.clear();
         for (auto& kv : state_) kv.second = AppRuntime{};
     }
     for (const auto& p : pkgs) Logf("STATE pkg=%s state=NotRunning disp=-1 (instance gone)", p.c_str());
@@ -316,6 +566,9 @@ void Engine::OnInstanceLost(const char* reason) {
     instState_ = InstanceState::Stopped;
     qemuPid_ = 0;
     instSinceMs_ = 0;
+    bootReclaimPending_ = false;
+    noWindowSinceMs_ = 0;
+    idleReclaimDone_ = false;
     ClearAppStates();
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
@@ -403,6 +656,7 @@ void Engine::WorkerLoop() {
     LogLine("WORKER start");
     while (!stop_) {
         MaybeRunScheduledDropCache();
+        MaybeMemoryPolicyTriggers();
         MaybeResizeData();
         Task t{TaskKind::Reconcile, ""};
         bool got = false;
@@ -543,11 +797,17 @@ void Engine::Handle(const Task& t) {
             break;
         }
         case TaskKind::SetVmConfig: {
-            VmConfig n;
-            int mode = 0;
-            if (sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d", &n.memMb, &n.cpuCores, &mode,
-                         &n.idleTimeoutSec, &n.dataMaxGb) == 5) {
+            VmConfig n = GetVmConfig();
+            int mode = 0, vk = n.vulkanEnabled ? 1 : 0;
+            char alg[16] = {0}, pol[16] = {0};
+            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d",
+                               &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec, &n.dataMaxGb,
+                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk);
+            if (got >= 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
+                if (got >= 6) n.zramAlg = NormalizeZramAlg(alg);
+                if (got >= 7) n.memPolicy = NormalizeMemPolicy(pol);
+                if (got >= 8) n.vulkanEnabled = vk != 0;
             } else {
                 n = GetVmConfig();
             }
@@ -555,6 +815,8 @@ void Engine::Handle(const Task& t) {
             n.cpuCores = ClampInt(n.cpuCores, 1, 64);
             n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
             n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
+            n.zramAlg = NormalizeZramAlg(n.zramAlg);
+            n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
             {
                 std::lock_guard<std::mutex> g(mu_);
                 vmConfig_ = n;
@@ -562,9 +824,10 @@ void Engine::Handle(const Task& t) {
             StoreVmConfig(n);
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted memMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d (下次冷启生效)",
+            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d (下次冷启生效)",
                  n.memMb, n.cpuCores, n.runMode == RunMode::Always ? "always" : "ondemand",
-                 n.idleTimeoutSec, n.dataMaxGb);
+                 n.idleTimeoutSec, n.dataMaxGb, n.zramAlg.c_str(), MemPolicyName(n.memPolicy),
+                 n.vulkanEnabled ? 1 : 0);
             /* 切到“始终运行”且实例未起：立即拉起；切到“按需”且当前空闲：重置计时即可。 */
             if (n.runMode == RunMode::Always && !ready_ && instState_ == InstanceState::Stopped) {
                 LogLine("SETTINGS runMode=always: auto-starting instance");
@@ -612,6 +875,28 @@ void Engine::Handle(const Task& t) {
         case TaskKind::Reconcile:
             Reconcile();
             break;
+        case TaskKind::WindowVis: {
+            /* arg = "disp|on|pkg"; on=1 restore, 0 minimize. */
+            int disp = -1, on = 0;
+            char pkg[256] = {0};
+            if (!ready_ || sscanf_s(t.arg.c_str(), "%d|%d|%255[^\r\n]", &disp, &on, pkg,
+                                    (unsigned)sizeof(pkg)) < 2)
+                break;
+            if (disp != 0 && !IsManagedScreen(disp)) break;
+            bool match = false;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                auto oit = owner_.find(disp);
+                if (oit != owner_.end() && (pkg[0] == 0 || oit->second == pkg)) {
+                    auto sit = state_.find(oit->second);
+                    match = sit != state_.end() && sit->second.st == RunState::Live && sit->second.disp == disp;
+                }
+            }
+            if (!match) break;
+            Logf("WINDOW %s disp=%d pkg=%s", on ? "RESTORED" : "MINIMIZED", disp, pkg);
+            SetWindowMinimized(disp, on == 0);
+            break;
+        }
         default:
             break;
     }
@@ -827,6 +1112,10 @@ bool Engine::EnsureInstance(const std::string& loadingPkg) {
         if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
         return false;
     }
+    ConfigureGuestZram();
+    bootReclaimPending_ = true;
+    noWindowSinceMs_ = 0;
+    idleReclaimDone_ = false;
     instState_ = InstanceState::Ready;
     return true;
 }
@@ -1188,6 +1477,9 @@ void Engine::StopQemu(const char* reason, int graceMs) {
     instSinceMs_ = 0;
     stopping_ = false;
     ClearAppStates();
+    bootReclaimPending_ = false;
+    noWindowSinceMs_ = 0;
+    idleReclaimDone_ = false;
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
 
@@ -1292,6 +1584,27 @@ bool Engine::AttachAll() {
             Logf("EVENT SNAPSHOT_CLICK disp=%d (no app)", disp);
         }
     });
+    /* 宿主窗口标题栏左上角返回键：QEMU 已把 KEY_BACK 发给 guest，同时经
+     * p0ctl 上报 BACK_KEY。这里只记录证据，退出/不退出由对账 Phase 2 判。 */
+    ctl_.SetBackKeyHandler([this](int disp, const std::string& pkgIn) {
+        std::string pkg = pkgIn;
+        if (pkg.empty()) {
+            std::lock_guard<std::mutex> g(mu_);
+            auto it = owner_.find(disp);
+            if (it != owner_.end()) pkg = it->second;
+        }
+        Logf("EVENT BACK_KEY disp=%d pkg=%s", disp, pkg.empty() ? "(no app)" : pkg.c_str());
+        if (pkg.empty()) return;
+        std::lock_guard<std::mutex> g(mu_);
+        backKey_[disp] = BackKey{pkg, NowMs()};
+    });
+    ctl_.SetAppMinimizedHandler([this](int disp, bool minimized, const std::string& pkg) {
+        if (disp != 0 && !IsManagedScreen(disp)) return;
+        Logf("EVENT %s disp=%d pkg=%s", minimized ? "APP_MINIMIZED" : "APP_RESTORED", disp,
+             pkg.empty() ? "(no app)" : pkg.c_str());
+        Enqueue(TaskKind::WindowVis,
+                std::to_string(disp) + "|" + (minimized ? "0" : "1") + "|" + pkg);
+    });
 
     std::vector<CtlWindow> wins;
     if (!ctl_.Enum(wins)) {
@@ -1323,6 +1636,20 @@ bool Engine::AttachAll() {
      * baud-agnostic. Best-effort: probe already validated semantics. */
     serial_.Run("stty -F /dev/ttyS0 115200", 10000, false, 0);
     Logf("ATTACH serial baud -> 115200");
+    /* API36 clean userdata has peak_refresh_rate/min_refresh_rate unset, so
+     * the framework picks renderFrameRate=60 for the primary display even
+     * though guest vsync/HWC already run at 120Hz. Persist 120 once per
+     * attach over the same exclusive serial link (settings DB survives
+     * reboot; re-applying is idempotent). */
+    {
+        const std::string su = SuPrefix();
+        const std::string rateCmd = su +
+            " sh -c \"exec 0</dev/null >/dev/null 2>&1; "
+            "settings put system peak_refresh_rate 120; "
+            "settings put system min_refresh_rate 120\"";
+        serial_.Run(rateCmd, 15000, false, 0);
+        Logf("ATTACH refresh-rate peak/min -> 120");
+    }
     /* WiFi prep (ported from api36/wifi-prep.ps1): p0mgr is the sole client
      * of serial 7002, so the standalone script is skipped when p0mgr manages
      * the instance. Stop the vendor dhcpclient (which takes a no-gateway
@@ -1354,6 +1681,40 @@ bool Engine::AttachAll() {
     // HIDE 全池窗（隐藏启动基线）
     for (const auto& w : wins) ctl_.Hide(w.dispGuest);
     Logf("ATTACH hid %zu pool windows", wins.size());
+    /* P2-3: SurfaceFlinger renders every powered display each refresh, even with
+     * no activity (guest composer ~66% CPU and external enq/paint ~140/s per
+     * idle display, stealing the shared post worker from the active screen).
+     * Fresh managed pool displays start empty, so power them OFF until an app is
+     * actually bound there; SetDisplayPower(true) happens right before binding.
+     * IMPORTANT: scan guest tops BEFORE powering anything off. A display with a
+     * live app must stay ON (powering it off removes its topResumedActivity from
+     * dumpsys and Reconcile would orphan the app on re-attach). */
+    {
+        std::map<int, std::string> initTops;
+        ScanTops(initTops, true);
+        std::set<int> keepOn;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            dispPowerOn_.clear();
+            winMin_.clear();
+            for (int s : kScreens) {
+                auto it = initTops.find(s);
+                bool hasTop = (it != initTops.end() && !it->second.empty() &&
+                               it->second.find("launcher") == std::string::npos);
+                if (hasTop) {
+                    dispPowerOn_[s] = true; /* already ON; do NOT send power command */
+                    keepOn.insert(s);
+                    Logf("ATTACH keep disp=%d ON (top=%s)", s, it->second.c_str());
+                }
+            }
+        }
+        for (int s : kScreens)
+            if (!keepOn.count(s)) SetDisplayPower(s, false);
+        /* Main pool screen is never used by p0mgr; power it OFF too. Verified
+         * all displays OFF -> power-reset target -> am start still works. */
+        SetDisplayPower(0, false);
+    }
+    Logf("ATTACH display power synced (main 0 + empty managed displays OFF)");
 
     std::vector<CatalogApp> apps;
     std::string err;
@@ -1405,6 +1766,24 @@ int Engine::PickFreeScreen() {
     return -1;
 }
 
+/* 找一块“不是 exceptDisp”的空闲池屏（跨应用跳转要给新应用另开窗口，
+ * 不能抢当前这块）。-1 = 池满。 */
+int Engine::PickFreeScreenExcept(int exceptDisp) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (int i = 0; i < 3; ++i) {
+        int idx = (rr_ + i) % 3;
+        int disp = kScreens[idx];
+        if (disp == exceptDisp) continue;
+        auto it = owner_.find(disp);
+        bool free = (it == owner_.end()) || (state_[it->second].st == RunState::NotRunning);
+        if (free) {
+            rr_ = (idx + 1) % 3;
+            return disp;
+        }
+    }
+    return -1;
+}
+
 std::string Engine::PickLruVictim(const std::string& exclude) {
     std::lock_guard<std::mutex> g(mu_);
     std::string best;
@@ -1441,23 +1820,28 @@ void Engine::ActivateApp(const std::string& pkg) {
                 if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
+            if (a.dispGuest >= 0) {
+                SetWindowMinimized(a.dispGuest, false);
+                SetDisplayPower(a.dispGuest, true);
+            }
             break;
         }
     }
 }
 
 /* Phase 1 D: after a user-initiated close's force-stop has completed, wait
- * 15s with debounce. Another user close inside the window resets the 15s;
- * once the last close has been quiet for 15s, run guest drop_caches once. */
+ * 5s with debounce. Another user close inside the window resets the 5s;
+ * once the last close has been quiet for 5s, run guest drop_caches once. */
 void Engine::ScheduleDropCache(const std::string& pkg) {
     if (EnvStr("P0MGR_DROPCACHE", "1") == "0") {
         Logf("DROPCACHE disabled pkg=%s", pkg.c_str());
         return;
     }
     bool resetting = dropCacheDueMs_ != 0;
-    int delayMs = EnvInt("P0MGR_DROPCACHE_DELAY_MS", 15000);
+    int delayMs = EnvInt("P0MGR_DROPCACHE_DELAY_MS", 5000);
     if (delayMs < 0) delayMs = 0;
     dropCacheDueMs_ = NowMs() + (uint64_t)delayMs;
+    dropCachePkg_ = pkg;
     Logf("DROPCACHE %s pkg=%s delay_ms=%d (force-stop done)",
          resetting ? "reset" : "arm", pkg.c_str(), delayMs);
 }
@@ -1465,6 +1849,7 @@ void Engine::ScheduleDropCache(const std::string& pkg) {
 void Engine::CancelDropCache(const char* reason) {
     if (dropCacheDueMs_) {
         dropCacheDueMs_ = 0;
+        dropCachePkg_.clear();
         Logf("DROPCACHE cancel reason=%s", reason);
     }
 }
@@ -1479,15 +1864,337 @@ void Engine::RunDropCache() {
          (unsigned long long)(NowMs() - t0), out.c_str());
 }
 
+bool Engine::HasPendingWork() {
+    std::lock_guard<std::mutex> lk(qmu_);
+    return !q_.empty();
+}
+
+bool Engine::AnyAppWindow() {
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto& kv : state_) {
+        if (kv.second.st != RunState::NotRunning) return true;
+    }
+    return false;
+}
+
+bool Engine::InterruptibleSleep(int ms) {
+    uint64_t end = NowMs() + (uint64_t)(ms > 0 ? ms : 0);
+    while (NowMs() < end) {
+        if (stop_ || stopping_ || !ready_ || HasPendingWork()) return false;
+        uint64_t left = end - NowMs();
+        Sleep((DWORD)(left > 80 ? 80 : left));
+    }
+    return !(stop_ || stopping_ || !ready_ || HasPendingWork());
+}
+
+void Engine::ConfigureGuestZram() {
+    VmConfig c = GetVmConfig();
+    std::string alg = NormalizeZramAlg(c.zramAlg);
+    int sizeMb = EnvInt("P0MGR_ZRAM_SIZE_MB", 1024);
+    if (sizeMb < 128) sizeMb = 128;
+    if (sizeMb > c.memMb / 2) sizeMb = c.memMb / 2;
+    if (sizeMb < 128) sizeMb = 128;
+    uint64_t t0 = NowMs();
+    std::string cmd = SuPrefix() + " sh -c \""
+        "if [ -b /dev/block/zram0 ]; then "
+        "swapoff /dev/block/zram0 2>/dev/null; "
+        "echo 1 > /sys/block/zram0/reset; "
+        "echo " + alg + " > /sys/block/zram0/comp_algorithm; "
+        "echo " + std::to_string((long long)sizeMb * 1048576LL) + " > /sys/block/zram0/disksize; "
+        "mkswap /dev/block/zram0 >/dev/null 2>&1; "
+        "swapon /dev/block/zram0; "
+        "echo __P0_ZRAM_OK__; cat /sys/block/zram0/comp_algorithm; "
+        "else echo __P0_ZRAM_MISSING__; fi\"";
+    std::string out = serial_.Run(cmd, 25000, false, 0);
+    bool ok = out.find("__P0_ZRAM_OK__") != std::string::npos;
+    Logf("ZRAM configure alg=%s size_mb=%d ok=%d elapsed_ms=%llu out=[%s]",
+         alg.c_str(), sizeMb, ok ? 1 : 0,
+         (unsigned long long)(NowMs() - t0), out.c_str());
+}
+
+/* 完整内存回收：按早期验证过的动态反馈算法压 balloon。
+ * 1) 粗压：每步 CoarseStepMb，直到 guest MemAvailable <= coarseStopAvail；
+ * 2) 试探：每步 ProbeStepMb；若本步释放不足（max(dWS,dCM) < max(8, step*0.4)）
+ *    则步长减半并计数，连续 2 次弱释放 / 触及 MemAvailable 下限 / 收回量不足
+ *    即停；有释放则恢复 ProbeStepMb 并更新 lastGoodInflate；
+ * 3) 无论何种停止原因都 deflate 回满内存；期间若用户有新操作则提前中止并 deflate。 */
+bool Engine::RunMemoryReclaim(const char* reason) {
+    if (EnvStr("P0MGR_RECLAIM", "1") == "0") {
+        Logf("RECLAIM skip reason=%s disabled", reason);
+        return false;
+    }
+    if (!ready_ || stopping_ || !serial_.alive()) {
+        Logf("RECLAIM skip reason=%s ready=%d stopping=%d serial=%d", reason,
+             ready_ ? 1 : 0, stopping_ ? 1 : 0, serial_.alive() ? 1 : 0);
+        return false;
+    }
+    int cooldownMs = EnvInt("P0MGR_RECLAIM_COOLDOWN_SEC", 15) * 1000;
+    if (lastReclaimEndMs_ && NowMs() - lastReclaimEndMs_ < (uint64_t)cooldownMs) {
+        Logf("RECLAIM skip reason=%s cooldown_left_ms=%llu", reason,
+             (unsigned long long)((uint64_t)cooldownMs - (NowMs() - lastReclaimEndMs_)));
+        return false;
+    }
+    if (HasPendingWork() || !launching_.empty()) {
+        Logf("RECLAIM skip reason=%s pending_user_task=1", reason);
+        return false;
+    }
+    VmConfig vc = GetVmConfig();
+    int ramMb = vc.memMb;
+    if (ramMb < 512) ramMb = 512;
+    int defMax = ramMb * 3 / 4;  // 3072 -> 2304，与早期动态脚本一致
+    int maxInflate = EnvInt("P0MGR_RECLAIM_MAX_INFLATE_MB", defMax);
+    int maxAllowed = ramMb > 768 ? ramMb - 512 : ramMb / 2;
+    if (maxInflate > maxAllowed) maxInflate = maxAllowed;
+    if (maxInflate < 128) maxInflate = 128;
+    int coarseStep = EnvInt("P0MGR_RECLAIM_COARSE_MB", 128);
+    int probeStep = EnvInt("P0MGR_RECLAIM_PROBE_MB", 32);
+    int coarseStopAvail = EnvInt("P0MGR_RECLAIM_COARSE_AVAIL_MB", 300);
+    int minAvailFloor = EnvInt("P0MGR_RECLAIM_FLOOR_MB", 40);
+    int settleMs = EnvInt("P0MGR_RECLAIM_SETTLE_MS", 1200);
+    if (coarseStep < 8) coarseStep = 8;
+    if (probeStep < 8) probeStep = 8;
+    if (settleMs < 200) settleMs = 200;
+
+    uint64_t t0 = NowMs();
+    std::string memout = serial_.Run("cat /proc/meminfo", 8000, false, 0);
+    GuestMemInfo gm = ParseGuestMemInfo(memout);
+    if (!gm.ok) {
+        Logf("RECLAIM skip reason=%s guest_meminfo_unavailable", reason);
+        return false;
+    }
+    if (gm.swapTotalMb < 32.0) {
+        Logf("RECLAIM skip reason=%s no_swap swap_total_mb=%.1f", reason, gm.swapTotalMb);
+        return false;
+    }
+    int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+    QmpBalloonClient qmp;
+    if (!qmp.Connect(qmpPort)) {
+        Logf("RECLAIM skip reason=%s qmp_connect_failed port=%d", reason, qmpPort);
+        return false;
+    }
+    double actual0 = -1.0;
+    if (!qmp.QueryBalloonMb(actual0)) {
+        Logf("RECLAIM skip reason=%s qmp_query_failed port=%d", reason, qmpPort);
+        return false;
+    }
+    double prevWS = 0.0;
+    bool haveWS = ReadHostQemuWsMb(qemuPid_, prevWS);
+    double prevCM = gm.cachedMb + gm.mappedMb;
+    double wsStart = haveWS ? prevWS : -1.0;
+    GuestMemInfo lastMem = gm;
+    Logf("RECLAIM start reason=%s policy=%s ram_mb=%d max_inflate=%d coarse=%d probe=%d coarse_avail=%.0f floor=%d settle_ms=%d balloon_mb=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f swapTotal=%.1f",
+         reason, MemPolicyName(vc.memPolicy), ramMb, maxInflate, coarseStep, probeStep,
+         (double)coarseStopAvail, minAvailFloor, settleMs, actual0, wsStart,
+         gm.availMb, gm.cachedMb, gm.mappedMb, gm.swapTotalMb);
+
+    std::string zs0 = serial_.Run(SuPrefix() + " sh -c \"cat /sys/block/zram0/mm_stat\"", 8000, false, 0);
+    long long zOrig0 = -1, zCompr0 = -1, zUsed0 = -1;
+    ParseZramStats(zs0, zOrig0, zCompr0, zUsed0);
+
+    int inflate = 0;
+    int lastGoodInflate = 0;
+    int noRelease = 0;
+    int curProbeStep = probeStep;
+    std::string stopReason;
+    bool haveLastMem = true;
+
+    // Phase 1: coarse inflation until guest MemAvailable <= coarseStopAvail.
+    while (stopReason.empty()) {
+        if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
+        int next = std::min(inflate + coarseStep, maxInflate);
+        double actualAvail = -1.0;
+        if (!qmp.BalloonSetAvailableMbWait((double)(ramMb - next), 1800, actualAvail)) {
+            stopReason = "qmp_set_failed";
+            break;
+        }
+        if (!InterruptibleSleep(settleMs)) { stopReason = "interrupted"; break; }
+        double actualMb = -1.0;
+        if (!qmp.QueryBalloonMb(actualMb)) { stopReason = "qmp_query_failed"; break; }
+        double actualInflate = ramMb - actualMb;
+        gm = ParseGuestMemInfo(serial_.Run("cat /proc/meminfo", 8000, false, 0));
+        double ws = 0.0;
+        haveWS = ReadHostQemuWsMb(qemuPid_, ws);
+        if (!gm.ok) { stopReason = "guest_meminfo_unavailable"; break; }
+        double dWS = haveWS ? (prevWS - ws) : 0.0;
+        double dCM = prevCM - (gm.cachedMb + gm.mappedMb);
+        Logf("RECLAIM coarse inflate=%d avail=%.1f actual=%.1f dWS=%.1f dCM=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f",
+             next, (double)(ramMb - next), actualMb, dWS, dCM, haveWS ? ws : -1.0,
+             gm.availMb, gm.cachedMb, gm.mappedMb);
+        lastMem = gm;
+        haveLastMem = true;
+        if (actualMb >= 0 && actualInflate < next - 8) {
+            stopReason = "inflate_incomplete";
+            break;
+        }
+        if (haveWS) prevWS = ws;
+        prevCM = gm.cachedMb + gm.mappedMb;
+        lastGoodInflate = next;
+        inflate = next;
+        if (gm.availMb <= coarseStopAvail) {
+            Logf("RECLAIM switch_to_probe memAvail=%.1f <= %.0f", gm.availMb, (double)coarseStopAvail);
+            break;
+        }
+    }
+
+    // Phase 2: small probes; shrink step after a weak release and stop after 2 weak releases.
+    while (stopReason.empty()) {
+        if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
+        if (haveLastMem && lastMem.availMb < minAvailFloor) {
+            stopReason = "memavailable_floor";
+            break;
+        }
+        if (noRelease >= 2) { stopReason = "no_release_plateau"; break; }
+        int next = std::min(inflate + curProbeStep, maxInflate);
+        double actualAvail = -1.0;
+        if (!qmp.BalloonSetAvailableMbWait((double)(ramMb - next), 1800, actualAvail)) {
+            stopReason = "qmp_set_failed";
+            break;
+        }
+        if (!InterruptibleSleep(settleMs)) { stopReason = "interrupted"; break; }
+        double actualMb = -1.0;
+        if (!qmp.QueryBalloonMb(actualMb)) { stopReason = "qmp_query_failed"; break; }
+        double actualInflate = ramMb - actualMb;
+        gm = ParseGuestMemInfo(serial_.Run("cat /proc/meminfo", 8000, false, 0));
+        double ws = 0.0;
+        haveWS = ReadHostQemuWsMb(qemuPid_, ws);
+        if (!gm.ok) { stopReason = "guest_meminfo_unavailable"; break; }
+        double dWS = haveWS ? (prevWS - ws) : 0.0;
+        double dCM = prevCM - (gm.cachedMb + gm.mappedMb);
+        double minRelease = std::max(8.0, curProbeStep * 0.4);
+        double release = std::max(dWS, dCM);
+        std::string note;
+        if (actualMb >= 0 && actualInflate < next - 8) {
+            noRelease = 2;
+            note = "inflate_incomplete";
+            stopReason = "inflate_incomplete";
+        } else if (release < minRelease) {
+            ++noRelease;
+            char b[128];
+            snprintf(b, sizeof(b), "weak_release(score=%.1f<thr=%.1f,noRelease=%d)", release, minRelease, noRelease);
+            note = b;
+            curProbeStep = std::max(16, curProbeStep / 2);
+        } else {
+            noRelease = 0;
+            char b[128];
+            snprintf(b, sizeof(b), "released(score=%.1f>=thr=%.1f)", release, minRelease);
+            note = b;
+            lastGoodInflate = next;
+            curProbeStep = probeStep;
+        }
+        Logf("RECLAIM probe inflate=%d step=%d avail=%.1f actual=%.1f note=%s dWS=%.1f dCM=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f",
+             next, curProbeStep, (double)(ramMb - next), actualMb, note.c_str(), dWS, dCM,
+             haveWS ? ws : -1.0, gm.availMb, gm.cachedMb, gm.mappedMb);
+        if (haveWS) prevWS = ws;
+        prevCM = gm.cachedMb + gm.mappedMb;
+        lastMem = gm;
+        inflate = next;
+    }
+
+    double wsEnd = haveLastMem && haveWS ? prevWS : -1.0;
+    Logf("RECLAIM stop reason=%s stop_inflate=%d last_good_inflate=%d elapsed_ms=%llu ws_start=%.1f ws_end=%.1f memAvail=%.1f",
+         stopReason.empty() ? "unknown" : stopReason.c_str(), inflate, lastGoodInflate,
+         (unsigned long long)(NowMs() - t0), wsStart, wsEnd, lastMem.availMb);
+
+    // Always deflate back to full memory.
+    uint64_t td = NowMs();
+    double defActual = -1.0;
+    bool defOk = qmp.BalloonSetAvailableMbWait((double)ramMb, 5000, defActual);
+    Logf("RECLAIM deflate ok=%d actual_mb=%.1f elapsed_ms=%llu", defOk ? 1 : 0, defActual,
+         (unsigned long long)(NowMs() - td));
+    std::string zs1 = serial_.Run(SuPrefix() + " sh -c \"cat /sys/block/zram0/mm_stat\"", 8000, false, 0);
+    long long zOrig1 = -1, zCompr1 = -1, zUsed1 = -1;
+    ParseZramStats(zs1, zOrig1, zCompr1, zUsed1);
+    Logf("RECLAIM zram orig_mb=%.1f compr_mb=%.1f used_mb=%.1f (d_orig_mb=%.1f d_used_mb=%.1f)",
+         zOrig1 / 1048576.0, zCompr1 / 1048576.0, zUsed1 / 1048576.0,
+         (zOrig1 - zOrig0) / 1048576.0, (zUsed1 - zUsed0) / 1048576.0);
+    lastReclaimEndMs_ = NowMs();
+    return true;
+}
+
+void Engine::MaybeMemoryPolicyTriggers() {
+    if (!ready_ || !startupDone_ || stopping_ || !serial_.alive()) return;
+    if (EnvStr("P0MGR_RECLAIM", "1") == "0") return;
+    VmConfig vc = GetVmConfig();
+    bool pending = HasPendingWork();
+    bool launching = !launching_.empty();
+    if (bootReclaimPending_) {
+        if (AnyAppWindow() || launching) {
+            bootReclaimPending_ = false;
+            Logf("RECLAIM cancel reason=boot-no-window (window_or_launch present)");
+        } else if (!pending) {
+            bootReclaimPending_ = false;
+            Logf("RECLAIM trigger reason=boot-no-window policy=%s", MemPolicyName(vc.memPolicy));
+            RunDropCache();
+            RunMemoryReclaim("boot-no-window");
+        }
+        return;
+    }
+    if (pending || launching) return;
+    bool anyWindow = AnyAppWindow();
+    if (anyWindow) {
+        if (noWindowSinceMs_) {
+            Logf("MEM_IDLE reset (window present)");
+            noWindowSinceMs_ = 0;
+        }
+        idleReclaimDone_ = false;
+        return;
+    }
+    int idleSec = EnvInt("P0MGR_SMART_IDLE_SEC", 180);
+    if (idleSec <= 0) return;
+    if (noWindowSinceMs_ == 0) {
+        noWindowSinceMs_ = NowMs();
+        Logf("MEM_IDLE start idle_sec=%d policy=%s", idleSec, MemPolicyName(vc.memPolicy));
+        return;
+    }
+    if (!idleReclaimDone_ && NowMs() - noWindowSinceMs_ >= (uint64_t)idleSec * 1000) {
+        idleReclaimDone_ = true;
+        Logf("RECLAIM trigger reason=idle-no-window idle_sec=%d policy=%s", idleSec,
+             MemPolicyName(vc.memPolicy));
+        RunDropCache();
+        RunMemoryReclaim("idle-no-window");
+    }
+}
+
 void Engine::MaybeRunScheduledDropCache() {
     if (!dropCacheDueMs_ || NowMs() < dropCacheDueMs_) return;
     dropCacheDueMs_ = 0;
+    std::string pkg = dropCachePkg_;
+    dropCachePkg_.clear();
     if (!ready_ || stopping_ || !serial_.alive()) {
         Logf("DROPCACHE skip ready=%d stopping=%d serial=%d", ready_ ? 1 : 0,
              stopping_ ? 1 : 0, serial_.alive() ? 1 : 0);
         return;
     }
     RunDropCache();
+    VmConfig vc = GetVmConfig();
+    if (EnvStr("P0MGR_RECLAIM", "1") == "0") return;
+    if (vc.memPolicy == MemPolicy::Minimize) {
+        if (HasPendingWork() || !launching_.empty()) {
+            Logf("RECLAIM skip reason=close-minimize pending_user_task=1 pkg=%s", pkg.c_str());
+            return;
+        }
+        Logf("RECLAIM trigger reason=close-minimize policy=minimize pkg=%s", pkg.c_str());
+        RunMemoryReclaim("close-minimize");
+    } else {
+        GuestMemInfo gm = ParseGuestMemInfo(serial_.Run("cat /proc/meminfo", 8000, false, 0));
+        int threshold = EnvInt("P0MGR_RECLAIM_PRESSURE_MB", 512);
+        if (!gm.ok) {
+            Logf("RECLAIM skip reason=close-smart guest_meminfo_unavailable pkg=%s", pkg.c_str());
+            return;
+        }
+        if (gm.availMb < threshold) {
+            Logf("RECLAIM trigger reason=close-pressure policy=smart pkg=%s memAvail=%.1f threshold=%d",
+                 pkg.c_str(), gm.availMb, threshold);
+            if (HasPendingWork() || !launching_.empty()) {
+                Logf("RECLAIM skip reason=close-pressure pending_user_task=1 pkg=%s", pkg.c_str());
+                return;
+            }
+            RunMemoryReclaim("close-pressure");
+        } else {
+            Logf("RECLAIM skip reason=close-smart memAvail=%.1f threshold=%d pkg=%s",
+                 gm.availMb, threshold, pkg.c_str());
+        }
+    }
 }
 
 /* Scheme 1 guest-side one-shot ext4 grow: after sys.boot_completed=1, resolve
@@ -1554,6 +2261,43 @@ static bool IsPermissionDialogPkg(const std::string& pkg) {
     return LowerAscii(pkg).find("permissioncontroller") != std::string::npos;
 }
 
+/* 包名前缀匹配（要求 "." 边界）：com.android.settings 匹配自身与子包，
+ * 不会误匹配 com.android.settingssomething。 */
+static bool PkgHasPrefix(const std::string& pkg, const char* prefix) {
+    const size_t n = strlen(prefix);
+    if (pkg.size() < n || strncmp(pkg.c_str(), prefix, n) != 0) return false;
+    return pkg.size() == n || pkg[n] == '.';
+}
+
+/* 用户流程里的“系统中转界面”：从应用内点进设置、装 APK、选文件、分享面板、
+ * 证书/VPN 确认、打印、系统权限面板等。它们应当像手机上一样在当前窗口里出现，
+ * 而不是把当前应用打成快照、再抢走这块 display 换成一个新窗口。 */
+static bool IsTransientTopPkg(const std::string& pkg) {
+    static const char* const kPrefixes[] = {
+        "com.android.settings",
+        "com.google.android.settings",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.android.documentsui",
+        "com.google.android.documentsui",
+        "com.android.intentresolver",
+        "com.google.android.intentresolver",
+        "com.android.systemui",
+        "com.android.certinstaller",
+        "com.android.vpndialogs",
+        "com.android.printspooler",
+        "com.android.providers.media.module",
+        "com.google.android.providers.media.module",
+        "com.android.credentialmanager",
+        "android",  /* android/com.android.internal.app.ChooserActivity 等系统组件 */
+    };
+    for (const char* p : kPrefixes)
+        if (PkgHasPrefix(pkg, p)) return true;
+    return false;
+}
+
 Engine::TopWait Engine::WaitStartTop(int disp, const std::string& pkg,
                                      const std::function<bool()>& issueStart, int timeoutMs,
                                      int& elsewhereDisp) {
@@ -1578,11 +2322,12 @@ Engine::TopWait Engine::WaitStartTop(int disp, const std::string& pkg,
         if (ScanTops(tops)) {
             auto it = tops.find(disp);
             if (it != tops.end() && it->second == pkg) return TopWait::Ok;
-            if (it != tops.end() && IsPermissionDialogPkg(it->second)) {
-                /* App started but the system permission dialog is on top:
-                 * the launch itself succeeded -- do NOT roll back (the
-                 * old code force-stopped the app here). */
-                Logf("WAITTOP permission dialog disp=%d top=%s (app started behind it)", disp,
+            if (it != tops.end() && IsTransientTopPkg(it->second)) {
+                /* App started but a system transient (permission dialog,
+                 * settings/installer page...) is on top: the launch itself
+                 * succeeded -- do NOT roll back (the old code force-stopped
+                 * the app here). */
+                Logf("WAITTOP transient-top disp=%d top=%s (app started behind it)", disp,
                      it->second.c_str());
                 return TopWait::Ok;
             }
@@ -1747,6 +2492,45 @@ void Engine::PollRotationWatch() {
     for (int s : kScreens) SyncRotation(s);
 }
 
+bool Engine::SetDisplayPower(int disp, bool on) {
+    /* disp 0 (guest primary) is not a pool screen, but p0mgr keeps the main
+     * pool window hidden and runs every app on disp 2/3/4.  If display 0 stays
+     * powered ON Android SurfaceFlinger composes+posts it every frame at the
+     * same cadence as the active external display (measured 122/s alongside a
+     * single active external display), doubling composition and host post
+     * work and causing multi-screen stutter.  Allow power control for 0 too. */
+    if (disp != 0 && !IsManagedScreen(disp)) return true;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = dispPowerOn_.find(disp);
+        if (it != dispPowerOn_.end() && it->second == on) return true;
+    }
+    const std::string cmd = SuPrefix() +
+        " sh -c \"exec 0</dev/null >/dev/null 2>&1; cmd display " +
+        (on ? "power-reset " : "power-off ") + std::to_string(disp) + "\"";
+    std::string r = serial_.Run(cmd, 10000, false, 0);
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        dispPowerOn_[disp] = on;
+    }
+    Logf("POWER disp=%d -> %s out=[%s]", disp, on ? "ON" : "OFF", r.c_str());
+    return true;
+}
+
+bool Engine::SetWindowMinimized(int disp, bool minimized) {
+    if (disp != 0 && !IsManagedScreen(disp)) return true;
+    if (minimized) {
+        if (winMin_.count(disp)) return true;
+        winMin_.insert(disp);
+        Logf("WINDOW MINIMIZED disp=%d: host paint skipped (guest activity kept resumed)", disp);
+        return true;
+    }
+    if (winMin_.erase(disp)) {
+        Logf("WINDOW RESTORED disp=%d: host paint resumed", disp);
+    }
+    return true;
+}
+
 bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail) {
     std::string label;
     std::string component;
@@ -1762,6 +2546,11 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
     std::string ico = WideToUtf8(CatalogStore::IcoPath(pkg));
     std::string title = label.empty() ? pkg : label;
     Logf("ACT start pkg=%s disp=%d component=%s", pkg.c_str(), disp, component.c_str());
+
+    /* Must be ON before the bind/am start: SF skips OFF displays and a guest
+     * launched onto a powered-off display would not present until reset. */
+    SetDisplayPower(disp, true);
+    SetWindowMinimized(disp, false);
 
     /* §36: hold the slot input gate from before the bind until the
      * guest top is confirmed and revealed -- clicks in between would
@@ -1854,6 +2643,7 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
     ctl_.ClearApp(pkg, disp);
     ForceStopPkg(pkg);
     SetState(pkg, RunState::NotRunning, -1);
+    SetDisplayPower(disp, false);
     Logf("ROLLBACK pkg=%s disp=%d", pkg.c_str(), disp);
     return false;
 }
@@ -1944,6 +2734,7 @@ void Engine::PromoteSnapshot(const std::string& pkg) {
     }
     if (disp < 0) return;
     Logf("ACT snapshot->live pkg=%s disp=%d", pkg.c_str(), disp);
+    SetDisplayPower(disp, true);
     /* Rebind the GL surface into this app's own frame (it became top in
      * the guest by itself, e.g. the occupant above it exited). */
     ctl_.InputGate(disp, true); /* §36: gate across the rebind */
@@ -2046,6 +2837,7 @@ void Engine::DoLaunch(const std::string& pkg) {
 void Engine::DoClose(const std::string& pkg, const char* reason) {
     int disp = StateOf(pkg).disp;
     Logf("ACT close pkg=%s disp=%d reason=%s", pkg.c_str(), disp, reason);
+    if (disp >= 0) SetWindowMinimized(disp, false);
     ForceStopPkg(pkg);
     /* D is triggered only by a user-closed app window (TaskKind::Close
      * passes reason="user"), timed after force-stop has completed. */
@@ -2060,6 +2852,167 @@ void Engine::DoClose(const std::string& pkg, const char* reason) {
         }
     }
     SetState(pkg, RunState::NotRunning, -1);
+    bool dispFree = false;
+    if (disp >= 0) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto oit = owner_.find(disp);
+        dispFree = (oit == owner_.end() || oit->second.empty());
+    }
+    if (dispFree) SetDisplayPower(disp, false);
+}
+
+/* 跨应用跳转确认窗口：候选新应用要连续两轮对账（≈2s）都是它，才认为这是一次
+ * 真正的应用跳转，而不是跑分软件那种一秒钟连跳几个 Activity 的抖动。 */
+static const uint64_t kSwitchStableMs = 1200;
+/* 退出判定确认窗口：两轮对账（≈2s）都判退才关，滤掉 Activity 切换空窗。
+ * 有宿主返回键证据（BACK_KEY）时走这个短确认；没有返回键证据时走下面的
+ * kExitSilentMs 长确认（跑分软件切 Activity/启动瞬间 tops 缺屏是常态，不能秒杀）。 */
+static const uint64_t kExitStableMs = 1200;
+/* 返回键证据窗口：返回键按下后这么久之内的退出候选才算“用户按返回退出”。 */
+static const uint64_t kBackExitWindowMs = 5000;
+/* 无返回键证据时的静默退出确认时长（默认 8s，测试可用 P0MGR_EXIT_SILENT_MS 收短）。 */
+static uint64_t ExitSilentMs() {
+    static int cached = -1;
+    if (cached < 0) cached = EnvInt("P0MGR_EXIT_SILENT_MS", 8000);
+    if (cached < 0) cached = 0;
+    return (uint64_t)cached;
+}
+
+static bool MoveTaskFake() {
+    static int cached = -1;
+    if (cached < 0) cached = (EnvStr("P0MGR_MOVETASK_FAKE", "0") == "1") ? 1 : 0;
+    return cached == 1;
+}
+
+/* 把某个应用的任务挪到指定 display。跟 StartOnScreen 用的是同一个 guest RPC
+ * (AmHelper MOVETASK)；没有 helper 时直接失败，让调用方退回旧策略。 */
+bool Engine::MoveTaskTo(const std::string& pkg, int disp) {
+    if (pkg.empty() || disp < 0) return false;
+    if (MoveTaskFake()) {
+        Logf("MOVETASK pkg=%s toDisp=%d ok=1 (fake)", pkg.c_str(), disp);
+        return true;
+    }
+    if (!helperUsable_) {
+        Logf("MOVETASK pkg=%s toDisp=%d skip=no-helper", pkg.c_str(), disp);
+        return false;
+    }
+    bool ok = helper_.MoveTask(pkg, disp);
+    Logf("MOVETASK pkg=%s toDisp=%d ok=%d", pkg.c_str(), disp, ok ? 1 : 0);
+    return ok;
+}
+
+/* 真正的跨应用跳转（A 里点开 B）：窗口不搬家，只搬 task。
+ *   1) B 已有自己的窗口（Live/Snapshot）：把 B 的 task 挪回它自己的屏，
+ *      本屏的窗口继续留在 A 上（这就是“原窗口保留”）；
+ *   2) B 还没有窗口：找一块别的空闲池屏，把 task 挪过去再绑新窗口；
+ *   3) 池满 / 没有 guest helper：返回 false，让调用方走旧的“换 owner”策略。
+ * 返回 true 表示本轮已按新语义处理完，本屏 owner 不需要动。 */
+bool Engine::SwitchKeepOwner(int disp, const std::string& owner, const std::string& topPkg,
+                             std::set<int>& skipExit) {
+    if (owner.empty() || topPkg.empty()) return false;
+    if (StateOf(owner).st != RunState::Live) return false;
+    if (!helperUsable_ && !MoveTaskFake()) return false;
+
+    /* 同一个 (本屏, 新应用) 最多搬 3 次：guest 侧真的搬不动时（helper 缺能力 /
+     * task 还没起来），别每轮对账都试，直接退回旧的“换 owner”策略。 */
+    const std::string budgetKey = std::to_string(disp) + "|" + topPkg;
+    auto moveOnce = [&](int target) -> bool {
+        int& n = moveTries_[budgetKey];
+        if (n >= 3) return false;
+        ++n;
+        return MoveTaskTo(topPkg, target);
+    };
+    auto overBudget = [&]() { return moveTries_[budgetKey] >= 3; };
+
+    AppRuntime top = StateOf(topPkg);
+    if (top.st == RunState::Live && top.disp >= 0 && top.disp != disp) {
+        bool ok = moveOnce(top.disp);
+        Logf("RECON keep-owner disp=%d owner=%s：%s 已有窗口 disp=%d，task 挪回 ok=%d", disp,
+             owner.c_str(), topPkg.c_str(), top.disp, ok ? 1 : 0);
+        skipExit.insert(top.disp); /* 它的 task 刚被挪回来，别用上一轮的 tops 判它退出 */
+        if (!ok && overBudget()) {
+            Logf("RECON keep-owner disp=%d：%s 搬不动（已试 %d 次），退回旧策略", disp,
+                 topPkg.c_str(), moveTries_[budgetKey]);
+            return false;
+        }
+        return true;
+    }
+    if (top.st == RunState::Snapshot && top.disp >= 0) {
+        bool ok = moveOnce(top.disp);
+        if (ok) PromoteSnapshot(topPkg);
+        Logf("RECON keep-owner disp=%d owner=%s：%s 有快照窗口 disp=%d，挪回并提升 ok=%d", disp,
+             owner.c_str(), topPkg.c_str(), top.disp, ok ? 1 : 0);
+        skipExit.insert(top.disp);
+        if (!ok && overBudget()) {
+            Logf("RECON keep-owner disp=%d：%s 搬不动（已试 %d 次），退回旧策略", disp,
+                 topPkg.c_str(), moveTries_[budgetKey]);
+            return false;
+        }
+        return true;
+    }
+
+    /* 没有窗口：先挂起一轮，滤掉跳转抖动。 */
+    auto it = switchAt_.find(disp);
+    if (it == switchAt_.end() || it->second.first != topPkg) {
+        switchAt_[disp] = std::make_pair(topPkg, NowMs());
+        Logf("RECON switch-pending disp=%d %s -> %s（等下一轮确认再开新窗）", disp, owner.c_str(),
+             topPkg.c_str());
+        return true;
+    }
+    if (NowMs() - it->second.second < kSwitchStableMs) return true;
+    switchAt_.erase(disp);
+
+    int free = PickFreeScreenExcept(disp);
+    if (free < 0) {
+        Logf("RECON switch disp=%d %s -> %s：池满，无空闲窗口，退回旧策略", disp, owner.c_str(),
+             topPkg.c_str());
+        return false;
+    }
+    SetDisplayPower(free, true);
+    if (!moveOnce(free)) {
+        Logf("RECON switch disp=%d %s -> %s：MoveTask 失败（已试 %d 次）%s", disp, owner.c_str(),
+             topPkg.c_str(), moveTries_[budgetKey],
+             overBudget() ? "，退回旧策略" : "，下轮重试");
+        return !overBudget();
+    }
+    std::string label = TitleOf(topPkg);
+    if (!ctl_.SetApp(free, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
+                     topPkg)) {
+        /* task 已经挪走，下一轮 phase 3 会把它接管到这块屏上；别再抢原窗口。 */
+        Logf("RECON switch new-window bind failed pkg=%s disp=%d（下轮 adopt 重试）", topPkg.c_str(),
+             free);
+        skipExit.insert(free);
+        return true;
+    }
+    SetState(topPkg, RunState::Live, free);
+    skipExit.insert(free); /* 本轮的 tops 是搬 task 之前拍的，别拿它判新窗口退出 */
+    ActivateApp(topPkg);
+    Logf("RECON switch new-window disp=%d %s -> %s(newDisp=%d)（原窗口保留，新窗口打开）", disp,
+         owner.c_str(), topPkg.c_str(), free);
+    return true;
+}
+
+/* 主屏（disp0，平时屏蔽不用）被应用占用时的兜底：跑分/连跳软件有时会把 task
+ * 甩到主屏，原本隐藏的主屏窗口就冒出来了。这里把那个 task 挪回它自己的窗口
+ * （或空闲池屏），主屏回到“只有桌面/系统栏”的状态。限频，避免每轮对账都搬。 */
+void Engine::MaybeRescueMainScreen(const std::string& pkg) {
+    if (pkg.empty()) return;
+    if (pkg.find("launcher") != std::string::npos) return;
+    if (IsTransientTopPkg(pkg)) return;
+    if (!HasApp(pkg)) return; /* 商店/系统组件不管，别乱搬主屏上的东西 */
+    if (!helperUsable_ && !MoveTaskFake()) return;
+    uint64_t& last = mainRescueAt_[pkg];
+    if (last && NowMs() - last < 6000) return;
+    last = NowMs();
+    AppRuntime st = StateOf(pkg);
+    int target = (st.st != RunState::NotRunning && st.disp >= 0) ? st.disp : PickFreeScreen();
+    if (target < 0) {
+        Logf("RECON mainscreen pkg=%s（没有可用窗口，先不动主屏）", pkg.c_str());
+        return;
+    }
+    SetDisplayPower(target, true);
+    bool ok = MoveTaskTo(pkg, target);
+    Logf("RECON mainscreen-rescue pkg=%s toDisp=%d ok=%d", pkg.c_str(), target, ok ? 1 : 0);
 }
 
 bool Engine::Reconcile() {
@@ -2073,10 +3026,16 @@ bool Engine::Reconcile() {
      * snapshot in its own frame -- never force-stopped -- and the new
      * top app takes its own frame live on that display. Home/launcher
      * tops are exits and fall through to phase 2. */
+    std::set<int> keepOwnerDisp; /* 本轮“窗口继续归原应用 / 刚绑定新窗口”的 display（phase 2 不能当退出） */
     for (auto& kv : tops) {
         const int disp = kv.first;
         const std::string& topPkg = kv.second;
-        if (!IsManagedScreen(disp)) continue;  /* task 2: disp0 shielded (desktop/system bars stay there) */
+        if (!IsManagedScreen(disp)) {
+            /* task 2: disp0 shielded（桌面/系统栏留在那里）。兜底：应用被甩到
+             * 主屏上时把它挪回受管池屏，否则那块平时不用的窗口会突然冒出来。 */
+            if (disp == 0) MaybeRescueMainScreen(topPkg);
+            continue;
+        }
         if (topPkg.empty() || IsPermissionDialogPkg(topPkg)) continue;
         if (topPkg.find("launcher") != std::string::npos) continue;
         std::string curOwner;
@@ -2085,7 +3044,39 @@ bool Engine::Reconcile() {
             auto oit = owner_.find(disp);
             if (oit != owner_.end()) curOwner = oit->second;
         }
-        if (curOwner == topPkg) continue;
+        if (curOwner == topPkg) {
+            switchAt_.erase(disp);
+            moveTries_.erase(std::to_string(disp) + "|" + topPkg);
+            topSeen_[disp] = topPkg; /* 亮过相：允许参与 Phase 2 退出判定 */
+            continue;
+        }
+        /* 系统中的转界面（设置/安装器/选文件/分享/权限框…）沿用当前窗口：
+         * 不把原应用打成快照，也不给它另开新窗口 —— guest 内容在原窗口里
+         * 变化即可，和手机上“从 app 里点进设置”一致。 */
+        if (IsTransientTopPkg(topPkg)) {
+            switchAt_.erase(disp);
+            if (!curOwner.empty()) {
+                Logf("RECON transient disp=%d top=%s（沿用 %s 的窗口，不换窗）", disp, topPkg.c_str(),
+                     curOwner.c_str());
+                keepOwnerDisp.insert(disp);
+                continue;
+            }
+            if (!HasApp(topPkg)) continue;  /* 没有原窗口可沿用的系统 transient：不单独开窗 */
+        }
+        /* 目录外的顶层（商店、系统组件、别的未管理应用）：当前窗口仍归原应用，
+         * 避免每跳一次就抢窗口/换标题/抓帧，跑分软件这类连跳场景尤其明显。 */
+        if (!HasApp(topPkg) && !curOwner.empty()) {
+            switchAt_.erase(disp);
+            Logf("RECON unknown-top disp=%d top=%s（沿用 %s 的窗口，不换窗）", disp, topPkg.c_str(),
+                 curOwner.c_str());
+            keepOwnerDisp.insert(disp);
+            continue;
+        }
+        /* 真正的应用间跳转：原窗口保留原应用，新应用在自己的窗口里打开。 */
+        if (SwitchKeepOwner(disp, curOwner, topPkg, keepOwnerDisp)) {
+            keepOwnerDisp.insert(disp);
+            continue;
+        }
         AppRuntime topSt = StateOf(topPkg);
         if (!curOwner.empty() && StateOf(curOwner).st == RunState::Live) {
             Logf("RECON switch disp=%d %s -> %s (preserve %s as snapshot)", disp, curOwner.c_str(),
@@ -2097,6 +3088,7 @@ bool Engine::Reconcile() {
         } else if (topSt.st == RunState::Live) {
             /* Guest moved this live task across displays: rebind here;
              * SetState's owner cleanup drops its old display entry. */
+            SetDisplayPower(disp, true);
             if (!ctl_.SetApp(disp, TitleOf(topPkg), WideToUtf8(IcoOf(topPkg)), topPkg)) {
                 Logf("RECON rebind failed pkg=%s disp=%d（下轮对账重试）", topPkg.c_str(), disp);
                 continue;
@@ -2105,6 +3097,7 @@ bool Engine::Reconcile() {
         } else {
             std::string label = TitleOf(topPkg);
             Logf("ADOPT pkg=%s disp=%d（guest 已在跑，接管）", topPkg.c_str(), disp);
+            SetDisplayPower(disp, true);
             if (!ctl_.SetApp(disp, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
                              topPkg)) {
                 Logf("ADOPT SetApp failed pkg=%s disp=%d（下轮对账重试）", topPkg.c_str(), disp);
@@ -2125,19 +3118,95 @@ bool Engine::Reconcile() {
     }
     for (auto& lv : live) {
         auto it = tops.find(lv.first);
-        bool sameTop = (it != tops.end() && it->second == lv.second);
-        if (sameTop) continue;
+        bool topKnown = (it != tops.end());
+        bool sameTop = (topKnown && it->second == lv.second);
+        if (sameTop) {
+            topSeen_[lv.first] = lv.second; /* 亮过相：允许参与退出判定 */
+            exitAt_.erase(lv.first);
+            continue;
+        }
+        /* 本轮 phase 1 已判定“窗口继续归原应用”（transient 盖顶 / 目录外顶层 /
+         * 跳转确认期 / 新应用开新窗）：不是退出，别 close。 */
+        if (keepOwnerDisp.count(lv.first)) {
+            exitAt_.erase(lv.first);
+            continue;
+        }
+        if (winMin_.count(lv.first)) {
+            exitAt_.erase(lv.first);
+            continue;
+        }
         /* Permission dialog over the app: still foreground-behind-dialog,
          * not an exit. Closing here force-stops apps like Contacts the
-         * moment their first-run dialog appears. */
-        if (it != tops.end() && IsPermissionDialogPkg(it->second)) continue;
+         * moment their first-run dialog appears. Same for every system
+         * transient screen (settings/installer/picker/share sheet): the
+         * app is only covered for a moment, its window must survive. */
+        if (topKnown && IsTransientTopPkg(it->second)) {
+            exitAt_.erase(lv.first);
+            continue;
+        }
         bool elsewhere = false;
         for (auto& t : tops)
             if (t.second == lv.second) elsewhere = true;
-        if (!elsewhere) {
-            Logf("RECON exit pkg=%s disp=%d（top 已变，走 close 收尾）", lv.second.c_str(), lv.first);
-            DoClose(lv.second, "reconcile-exit");
+        if (elsewhere) {
+            exitAt_.erase(lv.first);
+            continue;
         }
+        /* 刚绑定、还没在这块屏见过 top 的窗口（启动瞬间 tops 里可能根本没这块屏）
+         * 不判退出：那是启动路径的事，Phase 2 只管“已经在屏上亮过相、后来消失”。 */
+        auto ts = topSeen_.find(lv.first);
+        if (ts == topSeen_.end() || ts->second != lv.second) {
+            exitAt_.erase(lv.first);
+            continue;
+        }
+        /* 退出判定分两档（防误杀跑分软件连跳/切 Activity 空窗 —— 真机上那种
+         * 时候 tops 里常常整块屏都没有条目，或者顶上是桌面）：
+         *  - 有宿主返回键证据（BACK_KEY：本屏、同一 pkg、5s 内）：用户确实按了
+         *    窗口左上角的返回键 → 短确认（下一轮 + 临关强制重扫）就关；
+         *  - 没有返回键证据：必须连续做退出候选满 ExitSilentMs（默认 8s）且临关
+         *    重扫仍不在任何屏的 top 上才关。 */
+        bool backEvidence = false;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            auto bit = backKey_.find(lv.first);
+            if (bit != backKey_.end() && bit->second.pkg == lv.second &&
+                NowMs() - bit->second.ms <= kBackExitWindowMs)
+                backEvidence = true;
+        }
+        auto ea = exitAt_.find(lv.first);
+        if (ea == exitAt_.end() || ea->second.first != lv.second) {
+            exitAt_[lv.first] = std::make_pair(lv.second, NowMs());
+            Logf("RECON exit-pending pkg=%s disp=%d top=%s back=%d（等确认，不立即关）", lv.second.c_str(),
+                 lv.first, topKnown ? it->second.c_str() : "(none)", backEvidence ? 1 : 0);
+            continue;
+        }
+        const uint64_t waitMs = backEvidence ? kExitStableMs : ExitSilentMs();
+        if (NowMs() - ea->second.second < waitMs) continue;
+        /* 临关重扫：不信任这一轮可能 600ms 内的缓存快照。 */
+        std::map<int, std::string> fresh;
+        if (!ScanTops(fresh, true)) {
+            Logf("RECON exit defer pkg=%s disp=%d（重扫失败，下轮再判）", lv.second.c_str(), lv.first);
+            continue;
+        }
+        auto fit = fresh.find(lv.first);
+        if (fit != fresh.end() && (fit->second == lv.second || IsTransientTopPkg(fit->second))) {
+            Logf("RECON exit cancel pkg=%s disp=%d（重扫发现 top=%s，判退撤销）", lv.second.c_str(),
+                 lv.first, fit->second.c_str());
+            exitAt_.erase(lv.first);
+            continue;
+        }
+        bool stillElsewhere = false;
+        for (auto& t : fresh)
+            if (t.second == lv.second) stillElsewhere = true;
+        if (stillElsewhere) {
+            Logf("RECON exit cancel pkg=%s disp=%d（重扫发现它在别的屏仍是 top）", lv.second.c_str(),
+                 lv.first);
+            exitAt_.erase(lv.first);
+            continue;
+        }
+        exitAt_.erase(lv.first);
+        Logf("RECON exit pkg=%s disp=%d（%s，判定退出）", lv.second.c_str(), lv.first,
+             backEvidence ? "返回键证据+重扫复核" : "静默确认+重扫复核");
+        DoClose(lv.second, "reconcile-exit");
     }
     /* Assembly fix: adopt apps already running on a display that this
      * manager instance did not launch (e.g. after a manager restart
@@ -2165,6 +3234,7 @@ bool Engine::Reconcile() {
                 if (a.pkg == pkg) label = a.label;
         }
         Logf("ADOPT pkg=%s disp=%d（guest 已在跑，接管）", pkg.c_str(), disp);
+        SetDisplayPower(disp, true);
         if (!ctl_.SetApp(disp, label.empty() ? pkg : label, WideToUtf8(CatalogStore::IcoPath(pkg)), pkg)) {
             Logf("ADOPT SetApp failed pkg=%s disp=%d（下轮对账重试）", pkg.c_str(), disp);
             continue;
@@ -2175,6 +3245,28 @@ bool Engine::Reconcile() {
      * sync (covers in-app orientation changes and guest-driven switches). */
     if (rotsSource_) {
         for (int s : kScreens) SyncRotation(s);
+    }
+    /* Minimized host window: its display is still logically ON in Android so
+     * the activity stays resumed, but SF/HWC must not compose/present it.
+     * Never use DMS power-off here -- that stops/removes the activity from
+     * the display and restoring cannot resume it in place. */
+    {
+        std::vector<CtlWindow> wins;
+        std::vector<CtlApp> apps;
+        if (ctl_.Enum(wins, 3000, &apps)) {
+            std::set<int> minDisp;
+            for (const auto& a : apps)
+                if (a.dispGuest >= 0 && a.minimized) minDisp.insert(a.dispGuest);
+            std::vector<std::pair<int, std::string>> lives;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                for (const auto& kv : state_)
+                    if (kv.second.st == RunState::Live && IsManagedScreen(kv.second.disp))
+                        lives.emplace_back(kv.second.disp, kv.first);
+            }
+            for (const auto& lv : lives)
+                SetWindowMinimized(lv.first, minDisp.count(lv.first) != 0);
+        }
     }
     return true;
 }

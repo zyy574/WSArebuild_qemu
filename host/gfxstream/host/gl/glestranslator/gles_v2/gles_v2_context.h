@@ -101,6 +101,7 @@ public:
 
     void initEmulatedBuffers();
     void initEmulatedVAO();
+    void invalidateClientPointerCache();
 
     unsigned int getTransformFeedbackGlobalName(ObjectLocalName p_localName);
     ObjectLocalName genTransformFeedbackName(ObjectLocalName p_localName = 0,
@@ -147,7 +148,18 @@ private:
     ObjectDataPtr m_useProgramData = {};
     std::unordered_map<GLuint, GLuint> m_bindSampler;
 
+    struct ClientPointerCacheEntry {
+        GLuint buffer = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        GLsizei stride = 0;
+        GLboolean normalized = GL_FALSE;
+        bool isInt = false;
+        bool valid = false;
+    };
     std::vector<GLuint> m_emulatedClientVBOs;
+    std::vector<std::vector<unsigned char>> m_emulatedClientVBOLastData;
+    std::unordered_map<GLuint, std::vector<ClientPointerCacheEntry>> m_clientPointerCache;
     GLuint m_emulatedClientIBO = 0;
 
     NameSpace* m_transformFeedbackNameSpace = nullptr;

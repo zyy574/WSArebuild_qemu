@@ -204,6 +204,11 @@ def base_env(cold=False):
         'P0MGR_CTL_PIPE': CTL_PIPE,
         'P0MGR_LAUNCH_SCRIPT': LAUNCH_SCRIPT,
         'P0MGR_DISABLE_AMHELPER': '1',  # §44: mock has no guest helper; serial paths under test
+        # 跨应用跳转要搬 guest task（AmHelper MOVETASK）；mock 没有 guest helper，
+        # 用 fake 让对账侧的“保留原窗口 + 开新窗口”逻辑可测（见 6c）。
+        'P0MGR_MOVETASK_FAKE': '1',
+        # 无返回键证据的退出静默确认时长（默认 8000；测试收短以控时长）
+        'P0MGR_EXIT_SILENT_MS': '3500',
     })
     if cold:
         e['P0MGR_FORCE_COLD'] = '1'
@@ -412,18 +417,129 @@ def main():
               'close 时序 force-stop → CLEAR_APP（按包关框，无 HIDE）', order[:2])
         check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.beta state=NotRunning'), 8), 'beta 状态回 NotRunning')
 
-        # ---------- 6. 根返回退出（对账） ----------
-        log('== 6. 根返回退出：对账发现 top 变化 → close 收尾')
+        # ---------- 6. 根返回退出（对账 + 返回键证据） ----------
+        log('== 6. 根返回退出：宿主返回键证据（BACK_KEY）→ 短确认 close 收尾')
         dG = disp['com.demo.gamma']
         m = trace_mark()
-        mockctl('settop', disp=dG, pkg='com.android.launcher3')
-        ok = wait_for(lambda: log_has(r'RECON exit pkg=com\.demo\.gamma'), 12, 'reconcile exit')
-        check(ok, '对账检出 gamma 已不在该屏 top（根返回退出）')
+        lm = len(read_log())
+        # 真实场景里 app 退出后这块屏 tops 整块缺失（不是变桌面），按这个形态模拟
+        mockctl('cleartop', disp=dG)
+        r = mockctl('emit', event='BACK_KEY', disp=dG, pkg='com.demo.gamma')
+        check(r.get('ok'), 'BACK_KEY 事件已投递', r)
+        check(wait_for(lambda: log_has(r'EVENT BACK_KEY disp=%d pkg=com\.demo\.gamma' % dG, since=lm), 8),
+              '管理器收到 BACK_KEY（disp=%d）' % dG)
+        ok = wait_for(lambda: log_has(r'RECON exit pkg=com\.demo\.gamma.*返回键证据', since=lm), 10,
+                      'reconcile exit (back)')
+        check(ok, '有返回键证据 + top 缺失：对账快速判退（返回键证据+重扫复核）')
         wait_for(lambda: any(e['cmd'] == 'AM_FORCE_STOP' and e['args'].get('pkg') == 'com.demo.gamma'
                              for e in trace_since(m)), 10, 'force-stop gamma')
         check(any(e['cmd'] == 'AM_FORCE_STOP' and e['args'].get('pkg') == 'com.demo.gamma' for e in trace_since(m)),
               '退出后执行 force-stop')
-        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.gamma state=NotRunning'), 8), 'gamma 状态回 NotRunning')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.gamma state=NotRunning', since=lm), 8),
+              'gamma 状态回 NotRunning')
+
+        # ---------- 6a. 无返回键证据：静默确认（长）才退出，短窗不误杀 ----------
+        log('== 6a. 无 BACK_KEY：top 缺失持续满静默期才退出，短确认窗口不误杀')
+        m = trace_mark()
+        lm = len(read_log())
+        rc, _ = run_cli(['--launch', 'com.demo.gamma'], base_env())
+        ok = wait_for(lambda: log_has(r'STATE pkg=com\.demo\.gamma state=Live', since=lm), 15, 'gamma relaunch')
+        dG2 = None
+        for e in trace_since(m):
+            if e['cmd'] == 'AM_START' and e['args'].get('pkg') == 'com.demo.gamma':
+                dG2 = e['args'].get('disp')
+        check(ok and dG2 in (2, 3, 4), 'gamma 重新打开拿到池屏', dG2)
+        time.sleep(2.5)  # 让一个对账周期看到 gamma top（topSeen_）
+        mockctl('cleartop', disp=dG2)
+        time.sleep(2.3)
+        check(not log_has(r'RECON exit pkg=com\.demo\.gamma', since=lm),
+              'top 缺失但无返回键证据：短确认窗口内不判退出（不误杀）')
+        check(log_has(r'STATE pkg=com\.demo\.gamma state=Live', since=lm), 'gamma 仍是 Live（未误杀）')
+        ok = wait_for(lambda: log_has(r'RECON exit pkg=com\.demo\.gamma.*静默确认', since=lm), 12,
+                      'reconcile exit (silent)')
+        check(ok, '静默期（P0MGR_EXIT_SILENT_MS=3500）满后判退（静默确认+重扫复核）')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.gamma state=NotRunning', since=lm), 8),
+              'gamma 状态回 NotRunning')
+
+        # ---------- 6b. 跨应用跳转：系统 transient 沿用原窗口 ----------
+        log('== 6b. 跳转设置/安装器：沿用原窗口（不换窗、不判退出）')
+        mA = disp['com.demo.alpha']
+        m = trace_mark()
+        lm = len(read_log())
+        mockctl('settop', disp=mA, pkg='com.android.packageinstaller')
+        ok = wait_for(lambda: log_has(r'RECON transient disp=%d' % mA, since=lm), 14, 'transient keep')
+        check(ok, '安装器盖顶：对账沿用原窗口（RECON transient）')
+        mockctl('settop', disp=mA, pkg='com.android.settings')
+        time.sleep(4.5)
+        ev = trace_since(m)
+        check(not [e for e in ev if e['cmd'] in ('AM_FORCE_STOP', 'CLEAR_APP')],
+              '设置/安装器顶层不触发 force-stop / CLEAR_APP', [e['cmd'] for e in ev])
+        check(not log_has(r'RECON exit pkg=com\.demo\.alpha', since=lm), 'alpha 未被判退出')
+        check(not log_has(r'STATE pkg=com\.demo\.alpha state=Snapshot', since=lm), 'alpha 未被压成快照')
+        check(log_has(r'STATE pkg=com\.demo\.alpha state=Live'), 'alpha 仍为 Live（窗口归它）')
+        check(not any(e['cmd'] == 'SET_APP' for e in ev), '没有重新 SET_APP（窗口身份不变）',
+              [e['cmd'] for e in ev])
+        # 目录外的顶层（商店/系统组件等）同样沿用窗口，避免连跳时抢窗换标题
+        mockctl('settop', disp=mA, pkg='com.vendor.unknownapp')
+        ok = wait_for(lambda: log_has(r'RECON unknown-top disp=%d' % mA, since=lm), 14, 'unknown-top keep')
+        check(ok, '目录外应用盖顶：同样沿用原窗口（RECON unknown-top）')
+        mockctl('settop', disp=mA, pkg='com.demo.alpha')
+        time.sleep(2.5)
+
+        # ---------- 6c. 真正的跨应用跳转：原窗口保留 + 新窗口打开 ----------
+        log('== 6c. A 里打开 B：alpha 原窗口保留，beta 在另一块屏开新窗')
+        m = trace_mark()
+        lm = len(read_log())
+        mockctl('settop', disp=mA, pkg='com.demo.beta')
+        ok = wait_for(lambda: log_has(r'RECON switch new-window disp=%d' % mA, since=lm), 25, 'new-window')
+        check(ok, '跳转：给 beta 开了新窗口（RECON switch new-window）')
+        check(log_has(r'RECON switch-pending disp=%d' % mA, since=lm),
+              '跳转先挂起一轮确认（滤掉跑分软件连跳抖动）')
+        ev = trace_since(m)
+        setapp = [e for e in ev if e['cmd'] == 'SET_APP' and e['args'].get('pkg') == 'com.demo.beta']
+        check(len(setapp) == 1, 'beta 只被绑定一次（新窗口）', [e['args'] for e in setapp])
+        newdisp = setapp[0]['args'].get('dispGuest') if setapp else None
+        check(newdisp in (2, 3, 4) and newdisp != mA, 'beta 的新窗口落在另一块池屏上', (newdisp, mA))
+        check(not any(e['cmd'] == 'SET_APP' and e['args'].get('dispGuest') == mA for e in ev),
+              'alpha 的原窗口没有被重绑（保留原窗口）')
+        check(not any(e['cmd'] in ('AM_FORCE_STOP', 'CLEAR_APP') for e in ev),
+              '跳转不 force-stop / 不清窗口', [e['cmd'] for e in ev])
+        check(not log_has(r'STATE pkg=com\.demo\.alpha state=Snapshot', since=lm), 'alpha 没有被压成快照')
+        check(log_has(r'MOVETASK pkg=com\.demo\.beta toDisp=%s' % newdisp),
+              '先搬 task 到新屏，再绑窗口')
+        check(wait_for(lambda: log_has(r'STATE pkg=com\.demo\.beta state=Live'), 10), 'beta 转 Live（新窗口）')
+        # guest 侧任务已经在新屏：把 mock 的 top 跟上去，模拟真实跳转后的状态
+        mockctl('settop', disp=newdisp, pkg='com.demo.beta')
+        time.sleep(2.5)
+        ev2 = trace_since(m)
+        check(not [e for e in ev2 if e['cmd'] in ('AM_FORCE_STOP', 'CLEAR_APP')],
+              '跳转落定后一个对账周期内两窗都活着', [e['cmd'] for e in ev2])
+        check(log_has(r'STATE pkg=com\.demo\.alpha state=Live'),
+              'alpha 仍是 Live（自己的窗口）')
+        # 清理：guest 那边 task 已挪走 → 原屏回到 alpha；再关掉 beta 的新窗口
+        mockctl('settop', disp=mA, pkg='com.demo.alpha')
+        time.sleep(2.2)
+        lm2 = len(read_log())
+        r = mockctl('emit', event='CLOSE_REQ', disp=newdisp)
+        check(r.get('ok'), '关闭 beta 新窗口事件已投递', r)
+        ok = wait_for(lambda: log_has(r'STATE pkg=com\.demo\.beta state=NotRunning', since=lm2), 15,
+                      'beta closed')
+        check(ok, 'beta 新窗口关闭后回 NotRunning')
+        check(not log_has(r'RECON exit pkg=com\.demo\.alpha', since=lm2), 'alpha 全程未被判退出')
+        mockctl('settop', disp=newdisp, pkg='com.android.launcher3')
+        time.sleep(1.5)
+
+        # ---------- 6d. 主屏（disp0）被应用占用：兜底搬回受管屏 ----------
+        log('== 6d. 主屏被应用占用：兜底把 task 搬回受管池屏')
+        lm3 = len(read_log())
+        mockctl('settop', disp=0, pkg='com.demo.alpha')
+        ok = wait_for(lambda: log_has(r'RECON mainscreen-rescue pkg=com\.demo\.alpha toDisp=%d' % mA,
+                                      since=lm3), 15, 'mainscreen rescue')
+        check(ok, '主屏上的应用被搬回它自己的屏（RECON mainscreen-rescue）')
+        check(not any(e['cmd'] == 'SET_APP' and e['args'].get('dispGuest') == 0 for e in trace_since(m)),
+              '主屏仍然没有被绑定任何窗口')
+        mockctl('settop', disp=0, pkg='com.android.launcher3')
+        time.sleep(2.0)
 
         # ---------- 7. 池满 LRU + FREEZE_APP（§42 进程内冻帧）----------
         log('== 7. 池满：LRU victim + FREEZE_APP 换入')

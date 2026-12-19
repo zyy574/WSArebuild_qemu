@@ -29,13 +29,27 @@ enum class RunState { NotRunning, Live, Snapshot };
 //   Always  ：管理器启动即拉起实例；无窗口也不自动关闭
 enum class RunMode { OnDemand, Always };
 
+// 内存管理偏好（UI 可选项，立即生效；持久化到 data\settings.json 的 memPolicy）
+//   Smart   ：智能管理，无窗口启动完成 / 三分钟无窗口 / 关窗后内存压力高时执行完整压缩回收（默认）
+//   Minimize：最小化内存占用，每次用户关闭应用后都执行完整压缩回收
+enum class MemPolicy { Smart, Minimize };
+
 // 实例/VM 配置（选项页编辑，写入 data\settings.json）
 struct VmConfig {
-    int memMb = 3072;          // QEMU -m（guest 内存上限 MB）
+    int memMb = 3072;          // 最大内存（guest 最大内存 / balloon 上限 MB，QEMU -m）
     int cpuCores = 4;          // QEMU -smp cores
     RunMode runMode = RunMode::OnDemand;
     int idleTimeoutSec = 300;  // 按需模式无窗口多久自动关实例；0=禁用
     int dataMaxGb = 64;        // data 分区虚拟容量上限 GiB（稀疏 qcow2；下次启动生效，缩小需重置）
+    std::string zramAlg = "lz4"; // guest zram 压缩算法："lz4" / "zstd"（下次启动生效）
+    MemPolicy memPolicy = MemPolicy::Smart; // 内存管理偏好（立即生效）
+    // 全局 Vulkan 开关（P0_GFX_VULKAN=1/0；下次启动实例生效）
+    // ARM64 上 Vulkan 适配暂时挂起，默认关闭；x64 默认开启。
+#if defined(_M_ARM64)
+    bool vulkanEnabled = false;
+#else
+    bool vulkanEnabled = true;
+#endif
 };
 
 // QEMU 实例状态（管理器本体冷启不拉实例；仅起 APP（快捷方式/GUI 打开）或按“启动实例”时拉起）
@@ -99,9 +113,9 @@ public:
     void ShutdownForHostExit(int timeoutMs);  /* graceful guest poweroff on Windows shutdown/logoff only (not GUI close) */
     void PostSetFreezeMask(bool on);   /* task 1: freeze presentation switch (persist + push to QEMU) */
     bool FreezeMask() const { return freezeMask_; }
-    void PostSetVmConfig(const VmConfig& c);  /* 选项页：内存/CPU/运行模式/空闲超时（持久化，部分重启生效） */
+    void PostSetVmConfig(const VmConfig& c);  /* 选项页：最大内存/CPU/运行模式/空闲超时/data 上限/ZRAM 算法/内存偏好（持久化，部分重启生效） */
     VmConfig GetVmConfig() const;             /* 加锁拷贝，供 UI 显示 */
-    void ApplyVmConfigAtBoot();               /* 把内存/CPU 写入当前进程环境，供 SpawnLauncher 继承 */
+    void ApplyVmConfigAtBoot();               /* 把内存/CPU/ZRAM/内存偏好写入当前进程环境，供 SpawnLauncher 继承 */
     void PostInstallApk(const std::wstring& apkPath); /* install an APK into the guest and refresh catalog */
     std::wstring ConsumeInfo();       /* worker -> UI toast/info text (cleared on read) */
 
@@ -118,7 +132,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, Shutdown };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, Shutdown };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -155,6 +169,10 @@ private:
     void DoLaunch(const std::string& pkg);
     void DoClose(const std::string& pkg, const char* reason);
     bool StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail);
+bool SetDisplayPower(int disp, bool on); /* managed external display power on/off (guest SF skips OFF displays) */
+    /* Host appframe minimized/restored: SF-only display power so the guest
+     * activity stays resumed while SF/HWC stops composing that screen. */
+    bool SetWindowMinimized(int disp, bool minimized);
     bool SwapOut(const std::string& victim, int disp);
     void PromoteSnapshot(const std::string& pkg);
 
@@ -162,11 +180,23 @@ private:
     void ScheduleDropCache(const std::string& pkg);
     void CancelDropCache(const char* reason);
     void RunDropCache();
+    void ConfigureGuestZram();
+    bool RunMemoryReclaim(const char* reason);
+    void MaybeMemoryPolicyTriggers();
+    bool AnyAppWindow();
+    bool HasPendingWork();
+    bool InterruptibleSleep(int ms);
     void MaybeResizeData();
     int PickFreeScreen();
+    int PickFreeScreenExcept(int exceptDisp);
     std::string PickLruVictim(const std::string& exclude);
     void SetState(const std::string& pkg, RunState st, int disp);
     void ActivateApp(const std::string& pkg);
+    /* 跨应用跳转：窗口不搬家，只搬 task（原窗口保留原应用，新应用去自己的窗口）。 */
+    bool SwitchKeepOwner(int disp, const std::string& owner, const std::string& topPkg,
+                         std::set<int>& skipExit);
+    bool MoveTaskTo(const std::string& pkg, int disp);
+    void MaybeRescueMainScreen(const std::string& pkg);
     bool ForceStopPkg(const std::string& pkg);  /* §44: helper first, serial fallback */
 
     // 状态
@@ -186,11 +216,30 @@ private:
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
     uint64_t idleSinceMs_ = 0;             /* worker-only: 首个“无任何应用窗口”的时刻；0=尚未进入空闲 */
     uint64_t dropCacheDueMs_ = 0;          /* worker-only: D 的延迟 drop_caches 到期时刻；0=无待办 */
+    std::string dropCachePkg_;             /* worker-only: 排队中的关窗应用包名 */
+    uint64_t lastReclaimEndMs_ = 0;        /* worker-only: 上次完整内存回收结束时刻 */
+    bool bootReclaimPending_ = false;      /* worker-only: 本次实例启动后尚未做“无窗口启动完成”回收 */
+    uint64_t noWindowSinceMs_ = 0;         /* worker-only: 本次连续无应用窗口起点（用于智能管理 3 分钟空闲触发） */
+    bool idleReclaimDone_ = false;         /* worker-only: 本次连续无窗口期间已触发过空闲回收 */
     bool dataResizePending_ = false;       /* worker-only: 本实例本次启动后尚未检查 /data 扩容 */
     int dataResizeAttempts_ = 0;           /* worker-only: 本次启动扩容尝试次数 */
     uint64_t dataResizeNextMs_ = 0;        /* worker-only: 下次检查/重试扩容的时刻 */
     bool startupDone_ = false;
     uint64_t lastReconMs_ = 0;
+    /* worker-only: disp -> (候选新应用, 首次看到时刻)。用来滤掉跑分软件那种
+     * 一秒钟连跳多个 Activity 的抖动，确认稳定后才给新应用开窗口。 */
+    std::map<int, std::pair<std::string, uint64_t>> switchAt_;
+    /* worker-only: 主屏（disp0）被应用占用时，上一次尝试把它挪回去的时刻。 */
+    std::map<std::string, uint64_t> mainRescueAt_;
+    /* worker-only: "disp|pkg" -> 已尝试搬 task 的次数（防止 guest 侧搬不动时每轮死循环）。 */
+    std::map<std::string, int> moveTries_;
+    /* worker-only: disp -> (pkg, 首次判退时刻)。退出判定要连续两轮确认，
+     * 避免跑分软件连跳时某一轮恰好拍到桌面/空窗就误杀应用。 */
+    std::map<int, std::pair<std::string, uint64_t>> exitAt_;
+    /* worker-only: disp -> 曾在该屏见过“它的 owner 就是 top”的包名。刚绑定、
+     * 还没出过 top 的应用窗口不参与 Phase 2 退出判定（否则启动瞬间看不到
+     * top 就被当退出杀掉——跑分软件启动/切 Activity 空窗实测踩过）。 */
+    std::map<int, std::string> topSeen_;
     uint64_t rotWatchUntilMs_ = 0; /* worker-only: deadline for fast rotation polling after launch */
     uint64_t busyUntilMs_ = 0;
     InstanceState instState_ = InstanceState::Stopped;
@@ -209,7 +258,16 @@ private:
     std::vector<CatalogApp> apps_;
     std::map<std::string, AppRuntime> state_;
     std::map<int, std::string> owner_;      // dispGuest -> pkg
+std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display power state (受 mu_ 保护)
+    std::set<int> winMin_;                  // worker-only: displays whose SF power mode is OFF due to minimized frame
     std::map<int, uint64_t> lru_;           // dispGuest -> 最近使用 ms
+    /* 返回键证据（读线程 SET_BACK_KEY 写，worker 读，受 mu_ 保护）：
+     * dispGuest -> (pkg, 最近一次宿主标题栏返回键按下的时刻)。 */
+    struct BackKey {
+        std::string pkg;
+        uint64_t ms = 0;
+    };
+    std::map<int, BackKey> backKey_;
     std::map<std::string, SnapshotInfo> snaps_;
     std::wstring lastError_;
     InstallSnapshot install_;   // 安装流程当前状态（受 mu_ 保护）

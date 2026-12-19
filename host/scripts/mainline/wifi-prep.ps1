@@ -66,6 +66,12 @@ for ($i = 0; $i -lt 8; $i++) {
   if ($out.Trim()) { Log ("round{0}: {1}" -f $i, ($out -replace "`r",'' -replace "`n",' | ')) }
 }
 
+# 2.4) 120Hz：新 userdata 默认 peak/min_refresh_rate 未设置，主屏 renderFrameRate 会锁 60。
+#      持久写入一次（settings DB 重启保持，重复写幂等）。
+Send "su 0 sh -c `"exec 0</dev/null >/dev/null 2>&1; settings put system peak_refresh_rate 120; settings put system min_refresh_rate 120`"" | Out-Null
+$null = Drain 2
+Log 'refresh-rate -> 120 (peak/min)'
+
 # 2.5) 默认路由：vendor dhcpclient（--no-gateway）先抢到租约时，framework 的 IpClient 只在
 #      LinkProperties 里挂着 0.0.0.0/0，netd 不把它落到内核路由表 → 只有 on-link 能通。
 #      这里按官方网关 10.0.2.2 显式补一条（幂等，已存在会报 EEXIST 无副作用）。

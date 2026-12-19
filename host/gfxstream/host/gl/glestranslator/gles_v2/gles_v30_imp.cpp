@@ -308,6 +308,7 @@ GL_APICALL void  GL_APIENTRY glVertexAttribIPointerWithDataSize(GLuint index, GL
 
     s_glPrepareVertexAttribPointer(ctx, index, size, type, false, stride, ptr, dataSize, true);
     if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+        ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribIPointer(index, size, type, stride, ptr);
     }
 }
@@ -317,6 +318,7 @@ GL_APICALL void GL_APIENTRY glVertexAttribIPointer(GLuint index, GLint size, GLe
     SET_ERROR_IF((!GLESv2Validate::arrayIndex(ctx,index)),GL_INVALID_VALUE);
     s_glPrepareVertexAttribPointer(ctx, index, size, type, false, stride, pointer, 0, true);
     if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+        ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribIPointer(index, size, type, stride, pointer);
     }
 }

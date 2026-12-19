@@ -28,6 +28,7 @@ struct CtlApp {
     int dispGuest = -1;
     bool frozen = false;
     bool visible = false;
+    bool minimized = false;
 };
 
 class CtlClient {
@@ -40,6 +41,12 @@ public:
 
     void SetCloseReqHandler(std::function<void(int dispGuest, const std::string& pkg)> h) { onClose_ = std::move(h); }
     void SetSnapshotClickHandler(std::function<void(int dispGuest, const std::string& pkg)> h) { onSnap_ = std::move(h); }
+    /* 宿主窗口标题栏返回键按下（QEMU appframe 上报，guest 也同时收到了 KEY_BACK）。 */
+    void SetBackKeyHandler(std::function<void(int dispGuest, const std::string& pkg)> h) { onBack_ = std::move(h); }
+    /* 宿主 appframe 最小化/还原（WM_SIZE iconic 变化，QEMU 上报）。 */
+    void SetAppMinimizedHandler(std::function<void(int dispGuest, bool minimized, const std::string& pkg)> h) {
+        onMin_ = std::move(h);
+    }
 
     bool Request(const Json& req, Json& resp, int timeoutMs = 15000);
 
@@ -72,6 +79,8 @@ private:
     std::deque<Json> respQ_;
     std::function<void(int, const std::string&)> onClose_;
     std::function<void(int, const std::string&)> onSnap_;
+    std::function<void(int, const std::string&)> onBack_;
+    std::function<void(int, bool, const std::string&)> onMin_;
 };
 
 }  // namespace p0

@@ -735,6 +735,8 @@ std::string HandleControl(const std::string& frame, bool& quit) {
         Json e = Json::Obj();
         e.set("event", Json::Str(ev));
         e.set("dispGuest", Json::Num(d));
+        std::string evpkg = req["pkg"].asStr();
+        if (!evpkg.empty()) e.set("pkg", Json::Str(evpkg));
         std::string payload = e.dump();
         int n = 0;
         {
