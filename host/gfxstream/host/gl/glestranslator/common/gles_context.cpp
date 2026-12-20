@@ -1354,6 +1354,17 @@ void GLEScontext::unbindBuffer(GLuint buffer) {
         m_arrayBuffer = 0;
     if (m_currVaoState.iboId() == buffer)
         m_currVaoState.iboId() = 0;
+    /* Deleting a bound buffer resets it from every binding point in the
+     * context on the host, including VAOs that are not currently bound.
+     * Keep the shadow state of every VAO in sync too; otherwise switching
+     * back to one of those VAOs leaves the shadow reporting a bound EBO
+     * while the host EBO binding is 0, and glDrawElements hands the offset
+     * to the driver as a client pointer (OpenGLOn12 AV). */
+    for (auto& vao : m_vaoStateMap) {
+        if (vao.second.element_array_buffer_binding == buffer)
+            vao.second.element_array_buffer_binding = 0;
+        sClearIndexedBufferBinding(buffer, vao.second.bindingState);
+    }
     if (m_copyReadBuffer == buffer)
         m_copyReadBuffer = 0;
     if (m_copyWriteBuffer == buffer)
@@ -2906,7 +2917,9 @@ void GLEScontext::setupImageBlitState() {
     };
 
     GLint buf;
+    GLint prevVao = 0;
     gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buf);
+    gl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
 
     gl.glBindBuffer(GL_ARRAY_BUFFER, m_blitState.vbo);
     gl.glBufferData(GL_ARRAY_BUFFER, 12 * sizeof(float), blitVbo, GL_STATIC_DRAW);
@@ -2916,6 +2929,12 @@ void GLEScontext::setupImageBlitState() {
     gl.glEnableVertexAttribArray(0);
 
     gl.glBindBuffer(GL_ARRAY_BUFFER, buf);
+    // Do not leak the internal blit VAO: callers that bail out before the
+    // draw path (e.g. setupImageBlitForTexture returns false for
+    // integer/RGB10_A2 formats) would otherwise leave this VAO with no EBO
+    // bound on the host while the guest believes its own VAO/EBO is current,
+    // and the next glDrawElements crashes inside the host GL driver.
+    gl.glBindVertexArray(prevVao);
 }
 
 bool GLEScontext::setupImageBlitForTexture(uint32_t width,

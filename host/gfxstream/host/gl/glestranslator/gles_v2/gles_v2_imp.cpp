@@ -4875,10 +4875,28 @@ GL_APICALL void GL_APIENTRY glBindVertexArrayOES(GLuint array) {
 GL_APICALL void GL_APIENTRY glDeleteVertexArraysOES(GLsizei n, const GLuint * arrays) {
     GET_CTX_V2();
     SET_ERROR_IF(n < 0,GL_INVALID_VALUE);
+    /* Deleting the currently bound VAO makes the host unbind it (binding -> 0),
+     * while removeVertexArrayObject only switches the shadow state to local VAO
+     * 0.  If we don't rebind the host VAO for local 0, the shadow can report a
+     * bound EBO while the host has no VAO/EBO bound; glDrawElements then treats
+     * the offset as a client pointer (OpenGLOn12 dereferences it -> AV on
+     * app restart / VAO teardown).  Mirror the ES 3.0 default-VAO switch on the
+     * host side as well. */
+    const GLuint prevVao = ctx->getVertexArrayObject();
+    bool deletedCurrent = false;
+    for (GLsizei i = 0; i < n; i++) {
+        if (arrays[i] != 0 && arrays[i] == prevVao) {
+            deletedCurrent = true;
+            break;
+        }
+    }
     ctx->removeVertexArrayObjects(n, arrays);
     ctx->invalidateClientPointerCache();
     for (GLsizei i = 0; i < n; i++) {
         ctx->deleteVAO(arrays[i]);
+    }
+    if (deletedCurrent) {
+        ctx->dispatcher().glBindVertexArray(ctx->getVAOGlobalName(0));
     }
 }
 

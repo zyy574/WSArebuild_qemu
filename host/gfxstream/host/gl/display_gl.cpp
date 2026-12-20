@@ -705,6 +705,13 @@ void DisplayGl::p0MainCaptureIfPending(uint32_t frameW, uint32_t frameH)
     }
 }
 
+/* P0-P2B: the periodic main-frame stash below used to do a full-surface
+ * glReadPixels every 250ms unconditionally (8 MB at 1920x1080, and it forces
+ * a GPU pipeline flush). Nothing consumes the stashed pixels until a capture
+ * API is actually called (p0ctl screenshot / freeze thumbnail), so keep the
+ * readback completely off until the first capture request enables it. */
+static std::atomic<bool> g_p0CaptureStashEnabled{false};
+
 void DisplayGl::p0StoreLastMainFrame(uint32_t frameW, uint32_t frameH)
 {
     if (!frameW || !frameH) return;
@@ -714,6 +721,7 @@ void DisplayGl::p0StoreLastMainFrame(uint32_t frameW, uint32_t frameH)
      * read back every post (not just the 250ms storage cadence) and
      * fingerprint the frame being presented right now. */
     const bool wantSig = mP0SigWanted.load();
+    if (!wantSig && !g_p0CaptureStashEnabled.load(std::memory_order_relaxed)) return;
     bool doStore = true;
     {
         std::lock_guard<std::mutex> lk(mP0Mx);
@@ -790,6 +798,8 @@ bool DisplayGl::p0CaptureMainCore(const char* bmpPath, bool wantPixels,
     /* Deferred path (only route): wait for the next post() to dump
      * (pre-swap). Direct cross-thread redraws sampled black (EGLImage
      * attachment is per-context); see frame_buffer.cpp note. */
+    /* A capture is actually in use: enable the periodic last-frame stash. */
+    g_p0CaptureStashEnabled.store(true, std::memory_order_relaxed);
     HANDLE done = nullptr;
     {
         std::lock_guard<std::mutex> lk(this->mP0Mx);
