@@ -1496,6 +1496,20 @@ static void p0_window_touch_xy(int x, int y, int down)
     }
 }
 
+/* Main window: user clicks arrive at the parent P0GfxWindow (g_hwnd) because
+ * the gfxstream GL subwindow is WS_DISABLED, and lp is in frame-client coords
+ * whose (0,0) is the TOP of the caption strip.  p0_window_touch/_xy expect
+ * content coords (0,0 = top of guest framebuffer, height g_clientH), so the
+ * strip height must be subtracted or every tap lands one caption height too
+ * low.  App frames already do this before forwarding to their glChild. */
+static LPARAM p0_main_content_lp(HWND h, LPARAM lp)
+{
+    if (h != g_hwnd) return lp;
+    const int x = (int)(short)LOWORD((uintptr_t)lp);
+    const int y = (int)(short)HIWORD((uintptr_t)lp) - g_capH[0];
+    return MAKELPARAM((short)x, (short)y);
+}
+
 static void p0_window_touch(LPARAM lp, int down)
 {
     const int x = (int)(short)LOWORD((uintptr_t)lp);
@@ -2949,7 +2963,14 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
              * silently dropped to DefWindowProc. */
             RECT cr = {0, 0, 0, 0};
             GetClientRect(h, &cr);
-            p0_window_wheel_touch(h, 0, cr.right - cr.left, cr.bottom - cr.top, pt.x, pt.y, delta);
+            int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+            if (h == g_hwnd) {
+                /* frame-client -> content coords (see p0_main_content_lp) */
+                pt.y -= g_capH[0];
+                if (g_clientW > 0) cw = g_clientW;
+                if (g_clientH > 0) ch = g_clientH;
+            }
+            p0_window_wheel_touch(h, 0, cw, ch, pt.x, pt.y, delta);
             return 0;
         }
         return DefWindowProcW(h, msg, wp, lp);
@@ -3001,7 +3022,7 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_m1Enabled && GetWindowLongPtr(h, GWLP_USERDATA))
             p0_m1_window_touch(h, lp, 1);
         else
-            p0_window_touch(lp, 1);
+            p0_window_touch(p0_main_content_lp(h, lp), 1);
         return 0;
     case WM_MOUSEMOVE:
         if (p0_slot_input_gated(p0_slot_of_gfx_window(h))) return 0; /* §36 switch gate */
@@ -3022,7 +3043,7 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_m1Enabled && GetWindowLongPtr(h, GWLP_USERDATA))
                 p0_m1_window_touch(h, lp, 1);
             else
-                p0_window_touch(lp, 1);
+                p0_window_touch(p0_main_content_lp(h, lp), 1);
         }
         return 0;
     case WM_LBUTTONUP:
@@ -3039,7 +3060,7 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_m1Enabled && GetWindowLongPtr(h, GWLP_USERDATA))
             p0_m1_window_touch(h, lp, 0);
         else
-            p0_window_touch(lp, 0);
+            p0_window_touch(p0_main_content_lp(h, lp), 0);
         ReleaseCapture();
         return 0;
     default:
