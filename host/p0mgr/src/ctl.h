@@ -47,6 +47,10 @@ public:
     void SetAppMinimizedHandler(std::function<void(int dispGuest, bool minimized, const std::string& pkg)> h) {
         onMin_ = std::move(h);
     }
+    /* P0 H3: 宿主 appframe 自由缩放提交（QEMU 上报拖拽后的内容尺寸）。 */
+    void SetAppResizedHandler(std::function<void(int dispGuest, int w, int h, const std::string& pkg)> h) {
+        onResize_ = std::move(h);
+    }
 
     bool Request(const Json& req, Json& resp, int timeoutMs = 15000);
 
@@ -63,6 +67,9 @@ public:
     bool SetFreezeMask(bool on);                              /* task 1: global freeze presentation mode */
     bool SetMainShield(bool on);                              /* task 2: main screen never binds an app frame */
     bool SetRotation(int dispGuest, int guestDeg);            /* portrait app: report guest display rotation (0/90/180/270) */
+    bool SetLogicalSize(int dispGuest, int w, int h);         /* P0 H3: host logical output override (0x0 clears) */
+    bool ResizeMaskReady(int dispGuest, int w, int h, const std::string& pkg); /* H3 drag mask: release after guest relayout + fresh presents */
+    bool ResizeMaskCancel(int dispGuest, const std::string& pkg);              /* H3 drag mask: commit failed/stale, release now */
     bool LoadingApp(const std::string& pkg, const std::string& title, const std::string& icoPath); /* cold-boot loading window */
     bool CancelReveal(const std::string& pkg, int dispGuest); /* §47: preserve-rollback keeps frozen frame; stop QEMU reveal timers */
     bool Hide(int dispGuest);
@@ -81,6 +88,7 @@ private:
     std::function<void(int, const std::string&)> onSnap_;
     std::function<void(int, const std::string&)> onBack_;
     std::function<void(int, bool, const std::string&)> onMin_;
+    std::function<void(int, int, int, const std::string&)> onResize_;
 };
 
 }  // namespace p0

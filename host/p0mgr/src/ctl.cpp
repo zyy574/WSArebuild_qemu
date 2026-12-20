@@ -53,6 +53,8 @@ void CtlClient::ReaderLoop() {
             if (ev == "BACK_KEY" && onBack_ && disp >= 0) onBack_(disp, j["pkg"].asStr());
             if (ev == "APP_MINIMIZED" && onMin_ && disp >= 0) onMin_(disp, true, j["pkg"].asStr());
             if (ev == "APP_RESTORED" && onMin_ && disp >= 0) onMin_(disp, false, j["pkg"].asStr());
+            if (ev == "APP_RESIZED" && onResize_ && disp >= 0)
+                onResize_(disp, j["w"].asInt(0), j["h"].asInt(0), j["pkg"].asStr());
             continue;
         }
         {
@@ -220,6 +222,40 @@ bool CtlClient::SetRotation(int dispGuest, int guestDeg) {
     req.set("cmd", Json::Str("SET_ROTATION"));
     req.set("dispGuest", Json::Num(dispGuest));
     req.set("rotation", Json::Num(guestDeg));
+    Json resp;
+    if (!Request(req, resp)) return false;
+    return resp["ok"].asBool(false);
+}
+
+bool CtlClient::SetLogicalSize(int dispGuest, int w, int h) {
+    Json req = Json::Obj();
+    req.set("cmd", Json::Str("SET_LOGICAL_SIZE"));
+    req.set("dispGuest", Json::Num(dispGuest));
+    req.set("w", Json::Num(w));
+    req.set("h", Json::Num(h));
+    Json resp;
+    if (!Request(req, resp)) return false;
+    return resp["ok"].asBool(false);
+}
+
+bool CtlClient::ResizeMaskReady(int dispGuest, int w, int h, const std::string& pkg) {
+    Json req = Json::Obj();
+    req.set("cmd", Json::Str("RESIZE_MASK_READY"));
+    req.set("dispGuest", Json::Num(dispGuest));
+    req.set("w", Json::Num(w));
+    req.set("h", Json::Num(h));
+    if (!pkg.empty()) req.set("pkg", Json::Str(pkg));
+    Json resp;
+    if (!Request(req, resp)) return false;
+    if (resp["stale"].asBool(false)) return false;
+    return resp["ok"].asBool(false);
+}
+
+bool CtlClient::ResizeMaskCancel(int dispGuest, const std::string& pkg) {
+    Json req = Json::Obj();
+    req.set("cmd", Json::Str("RESIZE_MASK_CANCEL"));
+    req.set("dispGuest", Json::Num(dispGuest));
+    if (!pkg.empty()) req.set("pkg", Json::Str(pkg));
     Json resp;
     if (!Request(req, resp)) return false;
     return resp["ok"].asBool(false);

@@ -17,7 +17,11 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 #include "gfxstream/Tracing.h"
 #include "gfxstream/common/logging.h"
@@ -44,11 +48,61 @@ std::shared_future<void> PostWorker::composeImpl(const FlatComposeRequest& compo
 
     Compositor::CompositionRequest compositorRequest = {};
     compositorRequest.displayId = composeRequest.displayId;
-    compositorRequest.target = m_globalState->findColorBuffer(composeRequest.targetHandle);
-    if (!compositorRequest.target) {
+    auto originalTarget = m_globalState->findColorBuffer(composeRequest.targetHandle);
+    if (!originalTarget) {
         GFXSTREAM_ERROR("Compose target is null (cb=0x%x).", composeRequest.targetHandle);
         return completedFuture;
     }
+
+    // P0 H3: if this display has a logical output override (guest `wm size
+    // WxH -d N`), compose into a host-only WxH color buffer instead of the
+    // guest HWC swapchain buffer (physical 1280x720), and inverse-project the
+    // HWC layer displayFrames back from the physical output space to the
+    // logical WxH space.  SF maps logical (lx,ly) -> physical via a centered
+    // aspect-fit scale s = min(physW/logW, physH/logH); we invert exactly that
+    // projection so native WxH app buffers land 1:1.
+    uint32_t overrideW = 0, overrideH = 0, overrideCb = 0;
+    bool useOverride = false;
+    if (composeRequest.displayId != 0 &&
+        m_globalState->p0GetLogicalOverride(composeRequest.displayId, &overrideW, &overrideH,
+                                            &overrideCb) &&
+        overrideCb != 0 && overrideW >= 16 && overrideH >= 16) {
+        if (auto overrideTarget = m_globalState->findColorBuffer(overrideCb)) {
+            compositorRequest.target = std::move(overrideTarget);
+            useOverride = true;
+        }
+    }
+    if (!compositorRequest.target) {
+        compositorRequest.target = originalTarget;
+    }
+    const double physW = (double)originalTarget->getWidth();
+    const double physH = (double)originalTarget->getHeight();
+    double invScale = 1.0;
+    if (useOverride && physW > 0.0 && physH > 0.0) {
+        const double fit = std::min(physW / (double)overrideW, physH / (double)overrideH);
+        if (fit > 0.0) invScale = 1.0 / fit;
+        static const bool s_h3Log = getenv("P0_H3_LOG") != nullptr;
+        if (s_h3Log) {
+            static uint32_t s_lastDisp = 0xffffffffu, s_lastW = 0, s_lastH = 0;
+            if (s_lastDisp != composeRequest.displayId || s_lastW != overrideW ||
+                s_lastH != overrideH) {
+                s_lastDisp = composeRequest.displayId;
+                s_lastW = overrideW;
+                s_lastH = overrideH;
+                fprintf(stderr,
+                        "[p0-h3] compose disp=%u phys=%.0fx%.0f logical=%ux%u cb=%u layers=%zu\n",
+                        composeRequest.displayId, physW, physH, overrideW, overrideH, overrideCb,
+                        composeRequest.layers.size());
+                fflush(stderr);
+            }
+        }
+    }
+    auto mapX = [&](int x) -> int {
+        return (int)std::lround(((double)x - physW * 0.5) * invScale + (double)overrideW * 0.5);
+    };
+    auto mapY = [&](int y) -> int {
+        return (int)std::lround(((double)y - physH * 0.5) * invScale + (double)overrideH * 0.5);
+    };
 
     for (const ComposeLayer& guestLayer : composeRequest.layers) {
         if (guestLayer.composeMode == HWC2_COMPOSITION_SOLID_COLOR) {
@@ -64,6 +118,16 @@ std::shared_future<void> PostWorker::composeImpl(const FlatComposeRequest& compo
             auto& compositorLayer = compositorRequest.layers.emplace_back();
             compositorLayer.props = guestLayer;
             compositorLayer.source = std::move(source);
+        }
+        auto& props = compositorRequest.layers.back().props;
+        if (useOverride) {
+            const hwc_rect_t& f = props.displayFrame;
+            props.displayFrame = {
+                .left = mapX(f.left),
+                .top = mapY(f.top),
+                .right = mapX(f.right),
+                .bottom = mapY(f.bottom),
+            };
         }
     }
 

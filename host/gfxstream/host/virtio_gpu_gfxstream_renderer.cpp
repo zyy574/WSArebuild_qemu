@@ -1023,6 +1023,18 @@ VG_EXPORT int stream_renderer_p0_reset_multi_surface(void* hwnd) {
     return fb->p0ResetMultiSurface((uintptr_t)hwnd) ? 1 : 0;
 }
 
+/* P0 H3: logical output size override for a host display id.  w==0||h==0
+ * clears it.  Host composer then targets a host-only WxH color buffer and
+ * inverse-projects HWC layer frames back to logical space; the VMM's window
+ * present path keeps using paint_multi_display unchanged. */
+VG_EXPORT int stream_renderer_p0_set_logical_size(uint32_t displayId, uint32_t width,
+                                                  uint32_t height) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb || displayId == 0) return 0;
+    fb->p0SetLogicalSize(displayId, width, height);
+    return 1;
+}
+
 /* TK-S4-D: on-demand capture of the last painted frame to BMP. Deviation
  * from the TK-S4-D ticket's frozen name `p0_gfxstream_capture_display(
  * dispGfx, path)`: this codebase's established export pattern is

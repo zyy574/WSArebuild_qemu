@@ -132,7 +132,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, Shutdown };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, Shutdown };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -192,6 +192,8 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     std::string PickLruVictim(const std::string& exclude);
     void SetState(const std::string& pkg, RunState st, int disp);
     void ActivateApp(const std::string& pkg);
+    bool EnsureCompatFill(const std::string& pkg); /* fixed-orientation pool: enable OVERRIDE_ANY_ORIENTATION_TO_USER before start */
+    void ApplyFixedOrientation();                  /* attach: set-ignore-orientation-request true on pool displays */
     /* 跨应用跳转：窗口不搬家，只搬 task（原窗口保留原应用，新应用去自己的窗口）。 */
     bool SwitchKeepOwner(int disp, const std::string& owner, const std::string& topPkg,
                          std::set<int>& skipExit);
@@ -282,6 +284,8 @@ std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display pow
     std::map<int, int> rotsCache_;    /* dispGuest -> guest display rotation degrees (AmHelper v4 TOPS) */
     std::map<int, int> lastSentRot_;  /* dispGuest -> guest rotation degrees last accepted by QEMU */
     bool rotsSource_ = false;         /* true when rotsCache_ came from an AmHelper v4 scan */
+    bool fixedOrientationActive_ = false; /* worker-only: attach confirmed ignore-orientation-request=true */
+    std::set<std::string> compatApplied_; /* worker-only: pkgs already given OVERRIDE_ANY_ORIENTATION_TO_USER this instance */
 };
 
 }  // namespace p0

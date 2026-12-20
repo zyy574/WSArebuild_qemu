@@ -553,6 +553,8 @@ void Engine::ClearAppStates() {
         lru_.clear();
         dispPowerOn_.clear();  /* guest restarted: displays power up ON by default */
         winMin_.clear();
+        compatApplied_.clear();
+        fixedOrientationActive_ = false;
         for (auto& kv : state_) kv.second = AppRuntime{};
     }
     for (const auto& p : pkgs) Logf("STATE pkg=%s state=NotRunning disp=-1 (instance gone)", p.c_str());
@@ -895,6 +897,67 @@ void Engine::Handle(const Task& t) {
             if (!match) break;
             Logf("WINDOW %s disp=%d pkg=%s", on ? "RESTORED" : "MINIMIZED", disp, pkg);
             SetWindowMinimized(disp, on == 0);
+            break;
+        }
+        case TaskKind::AppResize: {
+            /* arg = "disp|w|h|pkg"; P0 H3 guest wm size + host logical override. */
+            int disp = -1, w = 0, h = 0;
+            char pkg[256] = {0};
+            if (!ready_ || !serial_.alive() ||
+                sscanf_s(t.arg.c_str(), "%d|%d|%d|%255[^\r\n]", &disp, &w, &h, pkg,
+                         (unsigned)sizeof(pkg)) < 3)
+                break;
+            if (disp <= 0 || !IsManagedScreen(disp) || w < 240 || h < 240 || w > 4096 ||
+                h > 4096)
+                break;
+            if (!fixedOrientationActive_) {
+                /* H3 (wm size override + host logical remap) is only enabled
+                 * for the fixed-orientation pool: rotation/auto-rotate uses the
+                 * existing pose/rotation path, and host input H3 mapping assumes
+                 * hostRot==0. Release the drag mask instead of leaving it to the
+                 * 5s fallback. */
+                Logf("APP_RESIZE skip H3 (fixed-orientation off) disp=%d pkg=%s", disp, pkg);
+                ctl_.ResizeMaskCancel(disp, pkg);
+                break;
+            }
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                auto oit = owner_.find(disp);
+                if (oit != owner_.end() && pkg[0] != 0 && oit->second != pkg) {
+                    Logf("APP_RESIZE skip stale disp=%d owner=%s event=%s", disp,
+                         oit->second.c_str(), pkg);
+                    stale = true;
+                }
+            }
+            if (stale) {
+                /* Never leave the host drag mask wedged if this event no
+                 * longer matches the display's owner (no ctl_ call under mu_). */
+                ctl_.ResizeMaskCancel(disp, pkg);
+                break;
+            }
+            const std::string su = SuPrefix();
+            const std::string sz = std::to_string(w) + "x" + std::to_string(h);
+            std::string setOut = serial_.Run(
+                su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size " + sz + " -d " +
+                    std::to_string(disp) + "\"",
+                15000, true, 0);
+            std::string getOut =
+                serial_.Run(su + " wm size -d " + std::to_string(disp), 10000, true, 0);
+            const bool wmOk = getOut.find("Override size: " + sz) != std::string::npos;
+            bool hostOk = false;
+            bool maskReady = false, maskCancel = false;
+            if (wmOk) hostOk = ctl_.SetLogicalSize(disp, w, h);
+            if (wmOk && hostOk) {
+                /* QEMU keeps the drag mask until the resized child presents
+                 * fresh frames (app relayout complete), then releases it. */
+                maskReady = ctl_.ResizeMaskReady(disp, w, h, pkg);
+            } else {
+                maskCancel = ctl_.ResizeMaskCancel(disp, pkg);
+            }
+            Logf("APP_RESIZE disp=%d pkg=%s %s wm_ok=%d host_ok=%d mask_ready=%d mask_cancel=%d get=[%s] set=[%s]",
+                 disp, pkg, sz.c_str(), wmOk ? 1 : 0, hostOk ? 1 : 0, maskReady ? 1 : 0,
+                 maskCancel ? 1 : 0, getOut.c_str(), setOut.c_str());
             break;
         }
         default:
@@ -1521,6 +1584,68 @@ void Engine::ShutdownForHostExit(int timeoutMs) {
     KillQemuNow();
 }
 
+/* Free-window / fixed-orientation mode (see docs\待做\P0-自由窗口可调大小-工单.md):
+ * pool displays keep ROTATION_0 via ignore-orientation-request; launch-time
+ * compat OVERRIDE_ANY_ORIENTATION_TO_USER lets an app lay out for the display
+ * user orientation (landscape 1280x720) and fill the screen instead of being
+ * letterboxed. Both are best-effort and individually switchable for fallback. */
+static bool FixedOrientationMode() {
+    static const bool on = (EnvStr("P0MGR_FIXED_ORIENTATION", "1") != "0");
+    return on;
+}
+static bool CompatFillMode() {
+    static const bool on = (EnvStr("P0MGR_COMPAT_FILL", "1") != "0");
+    return on;
+}
+
+void Engine::ApplyFixedOrientation() {
+    fixedOrientationActive_ = false;
+    if (!FixedOrientationMode()) {
+        LogLine("ATTACH fixed-orientation disabled (P0MGR_FIXED_ORIENTATION=0)");
+        return;
+    }
+    const std::string su = SuPrefix();
+    bool allOk = true;
+    for (int s : kScreens) {
+        std::string setOut = serial_.Run(
+            su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm set-ignore-orientation-request -d " +
+            std::to_string(s) + " true\"", 15000, true, 0);
+        std::string getOut = serial_.Run(
+            su + " wm get-ignore-orientation-request -d " + std::to_string(s), 10000, true, 0);
+        bool ok = (getOut.find("true") != std::string::npos);
+        if (!ok) allOk = false;
+        Logf("ATTACH fixed-orientation disp=%d ok=%d set_out=[%s] get=[%s]", s, ok ? 1 : 0,
+             setOut.c_str(), getOut.c_str());
+    }
+    fixedOrientationActive_ = allOk;
+    if (allOk) {
+        /* Reset any host-side rotation left from an earlier manager/QEMU run. */
+        for (int s : kScreens) {
+            if (ctl_.SetRotation(s, 0)) lastSentRot_[s] = 0;
+        }
+    }
+    Logf("ATTACH fixed-orientation active=%d (fallback auto-rotation=%d)", allOk ? 1 : 0,
+         allOk ? 0 : 1);
+}
+
+bool Engine::EnsureCompatFill(const std::string& pkg) {
+    if (!CompatFillMode() || pkg.empty()) return false;
+    if (compatApplied_.count(pkg)) return true;
+    /* Change 310816437: SCREEN_ORIENTATION_USER overrides the Activity's
+     * fixed portrait request on ignoreOrientationRequest displays. Enable via
+     * shell before start; am compat kills a running copy by default (desired
+     * for snapshot relaunch), and p0mgr issues am start right after. */
+    std::string out = serial_.Run(
+        "am compat enable OVERRIDE_ANY_ORIENTATION_TO_USER " + pkg, 15000, true, 0);
+    bool err = (out.find("Error") != std::string::npos ||
+                out.find("Exception") != std::string::npos ||
+                out.find("Unknown") != std::string::npos ||
+                out.find("not found") != std::string::npos);
+    Logf("COMPAT_FILL pkg=%s ok=%d out=[%s]", pkg.c_str(), err ? 0 : 1, out.c_str());
+    if (!err) compatApplied_.insert(pkg);
+    return !err;
+}
+
 bool Engine::AttachAll() {
     int serialPort = EnvInt("P0MGR_SERIAL_PORT", 7002);
     if (IsM1ConsoleRunning(serialPort)) {
@@ -1605,6 +1730,17 @@ bool Engine::AttachAll() {
         Enqueue(TaskKind::WindowVis,
                 std::to_string(disp) + "|" + (minimized ? "0" : "1") + "|" + pkg);
     });
+    /* P0 H3: 宿主 P0AppFrame 自由缩放提交（WM_EXITSIZEMOVE / 最大化 / 程序化
+     * SetWindowPos）。worker 串口执行 `wm size WxH -d N`，回读确认后下发
+     * SET_LOGICAL_SIZE 让 host composer 按逻辑尺寸重映射输出。 */
+    ctl_.SetAppResizedHandler([this](int disp, int w, int h, const std::string& pkg) {
+        if (disp <= 0 || !IsManagedScreen(disp)) return;
+        if (w < 240 || h < 240 || w > 4096 || h > 4096) return;
+        Logf("EVENT APP_RESIZED disp=%d w=%d h=%d pkg=%s", disp, w, h,
+             pkg.empty() ? "(no app)" : pkg.c_str());
+        Enqueue(TaskKind::AppResize,
+                std::to_string(disp) + "|" + std::to_string(w) + "|" + std::to_string(h) + "|" + pkg);
+    });
 
     std::vector<CtlWindow> wins;
     if (!ctl_.Enum(wins)) {
@@ -1673,6 +1809,8 @@ bool Engine::AttachAll() {
         Logf("ATTACH wifi route out=[%s]", rr.c_str());
         Sleep(800);
     }
+    compatApplied_.clear();
+    ApplyFixedOrientation();
     /* §44 Scheme A: deploy/reuse the resident guest helper (app_process
      * in the zygote namespace) so am-start / top queries leave the serial
      * console. Best-effort: any failure keeps the serial paths below. */
@@ -2453,6 +2591,7 @@ bool Engine::ScanTops(std::map<int, std::string>& tops, bool force) {
 }
 
 void Engine::SyncRotation(int disp) {
+    if (fixedOrientationActive_) return;  /* fixed-orientation pool: display stays ROTATION_0 */
     /* guest only reports its display rotation; the host (QEMU) owns the
      * window/geometry/transform mapping. No helper v4 scan (mock or serial
      * fallback) means no ctl traffic, keeping existing tests unchanged. */
@@ -2778,6 +2917,10 @@ void Engine::DoLaunch(const std::string& pkg) {
         }
         return;
     }
+    /* Fixed-orientation pool: make sure this package uses user orientation
+     * (compat fill) before the launch path binds/starts it. Best-effort: on
+     * failure keep going so unsupported builds still start letterboxed. */
+    EnsureCompatFill(pkg);
     bool fromSnapshot = (cur.st == RunState::Snapshot);
     const int origDisp = fromSnapshot ? cur.disp : -1;
     int target = -1;

@@ -130,6 +130,15 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
 {
     if (ep && ep->ExceptionRecord &&
         ep->ExceptionRecord->ExceptionCode == 0xC0000005) {
+        /* 日志/栈扫描本身不能再触发 AV（否则原始异常现场会被二次崩溃覆盖）；
+         * 重入直接放行，栈扫描前先用 VirtualQuery 限定在已提交可读区域。 */
+        static volatile LONG s_inVeh = 0;
+        if (InterlockedCompareExchange(&s_inVeh, 1, 0) != 0) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        struct P0VehGuard {
+            ~P0VehGuard() { InterlockedExchange(&s_inVeh, 0); }
+        } vehGuard;
         static int s_n = 0;
         if (s_n++ < 4) {
             void* addr = ep->ExceptionRecord->ExceptionAddress;
@@ -137,6 +146,7 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
             snprintf(crashPath, sizeof(crashPath), "%s/p0-crash.txt", p0_log_dir());
             FILE* f = fopen(crashPath, "a");
             if (f) {
+                setvbuf(f, nullptr, _IONBF, 0); /* 每行立即落盘，避免二次崩溃丢原始现场 */
                 HMODULE mod = nullptr;
                 char path[MAX_PATH] = {0};
                 GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -146,39 +156,51 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
                 fprintf(f, "[p0-veh] av addr=%p info0=%llx module=%s off=0x%llx\n", addr,
                         (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0], path,
                         (unsigned long long)((char*)addr - (char*)mod));
-                /* 走栈：扫 rsp 起 2KB 范围内的字，凡是落在已加载模块映像里的都记下来
+                /* 走栈：扫 sp 起 2KB 范围内的字，凡是落在已加载模块映像里的都记下来
                  * （模块 + 模块内偏移），这样即便不知道符号也能看出是谁调进驱动的。 */
                 CONTEXT* c = ep->ContextRecord;
                 if (c) {
 #if defined(_M_ARM64)
                     /* ARM64 CONTEXT: Pc/Sp (no Rip/Rsp fields). */
-                    uintptr_t* sp = (uintptr_t*)c->Sp;
+                    uintptr_t spv = (uintptr_t)c->Sp;
                     fprintf(f, "[p0-veh] tid=%lu pc=%p sp=%p\n",
                             (unsigned long)GetCurrentThreadId(), (void*)c->Pc, (void*)c->Sp);
 #else
-                    uintptr_t* sp = (uintptr_t*)c->Rsp;
+                    uintptr_t spv = (uintptr_t)c->Rsp;
                     fprintf(f, "[p0-veh] tid=%lu rip=%p rsp=%p\n",
                             (unsigned long)GetCurrentThreadId(), (void*)c->Rip, (void*)c->Rsp);
 #endif
-                    int hits = 0;
-                    for (int i = 0; i < 4096 && hits < 60; ++i) {
-                        uintptr_t v = sp[i];
-                        if (v < 0x10000 || v > 0x00007FFFFFFFFFFFULL) continue;
-                        HMODULE m2 = nullptr;
-                        char p2[MAX_PATH] = {0};
-                        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                           (LPCSTR)v, &m2);
-                        if (!m2) continue;
-                        GetModuleFileNameA(m2, p2, sizeof(p2));
-                        /* 只保留 .dll/.exe 里的代码地址，跳过纯数据指针 */
-                        MEMORY_BASIC_INFORMATION mbi = {};
-                        if (!VirtualQuery((LPCVOID)v, &mbi, sizeof(mbi))) continue;
-                        if (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) {
-                            fprintf(f, "[p0-veh]   [+%04x] %p %s+0x%llx\n", i * 8, (void*)v,
-                                    p2, (unsigned long long)((char*)v - (char*)m2));
-                            hits++;
+                    /* 只扫已提交且可读的栈页，避免越过 guard page 把 VEH 自己打崩 */
+                    MEMORY_BASIC_INFORMATION smbi = {};
+                    if (spv &&
+                        VirtualQuery((LPCVOID)spv, &smbi, sizeof(smbi)) &&
+                        smbi.State == MEM_COMMIT &&
+                        !(smbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                        uintptr_t regEnd = (uintptr_t)smbi.BaseAddress + smbi.RegionSize;
+                        uintptr_t scanEnd = spv + 4096 * sizeof(uintptr_t);
+                        if (scanEnd > regEnd) scanEnd = regEnd;
+                        int hits = 0;
+                        for (uintptr_t a = spv; a + sizeof(uintptr_t) <= scanEnd && hits < 60;
+                             a += sizeof(uintptr_t)) {
+                            uintptr_t v = *(uintptr_t*)a;
+                            if (v < 0x10000 || v > 0x00007FFFFFFFFFFFULL) continue;
+                            HMODULE m2 = nullptr;
+                            char p2[MAX_PATH] = {0};
+                            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                               (LPCSTR)v, &m2);
+                            if (!m2) continue;
+                            GetModuleFileNameA(m2, p2, sizeof(p2));
+                            /* 只保留 .dll/.exe 里的代码地址，跳过纯数据指针 */
+                            MEMORY_BASIC_INFORMATION mbi = {};
+                            if (!VirtualQuery((LPCVOID)v, &mbi, sizeof(mbi))) continue;
+                            if (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) {
+                                fprintf(f, "[p0-veh]   [+%04x] %p %s+0x%llx\n",
+                                        (unsigned)(a - spv), (void*)v, p2,
+                                        (unsigned long long)((char*)v - (char*)m2));
+                                hits++;
+                            }
                         }
                     }
                 }
@@ -280,6 +302,7 @@ static P0MultiRemoveFn g_p0MultiRemove = nullptr;
 /* TK-S4-D capture exports (stream_renderer_p0_* pattern; loaded next to
  * g_p0PaintMulti). Null on old DLLs -> CAPTURE replies capture failed. */
 typedef int (*P0ResetMultiFn)(void* hwnd);
+typedef int (*P0SetLogicalSizeFn)(uint32_t displayId, uint32_t width, uint32_t height);
 typedef int (*P0CaptureDisplayFn)(void* hwnd, const char* bmpPath);
 typedef int (*P0CaptureMainFn)(const char* bmpPath);
 typedef void* (*P0CaptureMainBitmapFn)();
@@ -288,6 +311,7 @@ typedef int (*P0MainPostCountFn)(); /* §48 */
 typedef void (*P0MainSigWantedFn)(int);                 /* §48 */
 typedef int (*P0MainSigQueryFn)(unsigned char*, float*, int*); /* §48 */
 static P0ResetMultiFn g_p0ResetMulti = nullptr;
+static P0SetLogicalSizeFn g_p0SetLogicalSize = nullptr;
 static P0CaptureDisplayFn g_p0CaptureDisplay = nullptr;
 static P0CaptureMainFn g_p0CaptureMain = nullptr;
 static P0CaptureMainBitmapFn g_p0CaptureMainBitmap = nullptr;         /* §42 */
@@ -307,6 +331,7 @@ struct P0MultiWin {
     HWND frameHwnd = nullptr;  /* S4 C2: popup parent carrying the caption */
     uint32_t w = 0, h = 0;     /* host content size (rotated when portrait) */
     uint32_t poseW = 0, poseH = 0; /* guest physical pose size (1280x720) */
+    bool userSized = false;    /* free-window: keep size while bound/frozen instead of pose-derived */
     uint64_t paints = 0;
     bool pending = false;  /* UI-thread creation queued, hwnd not ready yet */
 };
@@ -341,6 +366,15 @@ static bool g_mainShielded = false;
  * read-only TOPS). Guest rendering is untouched; later steps map this to
  * host window geometry, gfxstream transform and input coordinates. */
 static std::atomic<int> g_guestRot[P0_SLOT_COUNT]; /* zero-initialized */
+/* P0 H3: active host logical override per slot (0 = none).  The guest
+ * `wm size WxH -d N` changes the display's logical size while the physical
+ * pose stays 1280x720; host composer renders a host-only WxH target and
+ * input must be normalized against that logical size, not the pose. */
+static std::atomic<int> g_p0LogicalW[P0_SLOT_COUNT]; /* zero-initialized */
+static std::atomic<int> g_p0LogicalH[P0_SLOT_COUNT];
+/* Successful multi-display presents per slot: drag-mask release waits for
+ * frames presented after the resized child/surface is armed. */
+static std::atomic<unsigned> g_p0SlotPaintSeq[P0_SLOT_COUNT];
 
 /* Single conversion from guest display rotation degrees (AmHelper v4) to
  * the host visible clockwise 90-degree step applied by gfxstream when it
@@ -525,6 +559,18 @@ struct P0AppFrame {
     int capH = 36, btnW = 45, dpi = 96;
     int frameW = 1280, frameH = 776;
     int contentW = 1280, contentH = 720;
+    int nativeW = 1280, nativeH = 720; /* default pose aspect / content size */
+    bool userSized = false;            /* user dragged/maximized/free-resized this frame */
+    bool maximized = false;
+    int lastNormalW = 1280, lastNormalH = 776; /* last non-maximized window rect size */
+    int lastLogicalW = 0, lastLogicalH = 0;   /* P0 H3 last committed logical size */
+    bool inSizeMove = false;          /* WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE tracking */
+    bool resizeMask = false;          /* H3 drag mask: blank bg + centered app icon while resizing */
+    bool resizeReleasePending = false;/* manager RESIZE_MASK_READY received; release after reload paints */
+    ULONGLONG resizeExitTick = 0;     /* WM_EXITSIZEMOVE tick (safety fallback clock) */
+    ULONGLONG resizeReleaseMinTick = 0;
+    ULONGLONG resizeReleaseArmTick = 0;
+    unsigned resizePaintBase = 0;     /* paint seq snapshot after final child size armed */
     ULONGLONG lastFreezeTick = 0;
     ULONGLONG lastBindTick = 0;
     bool revealPending = false;  /* GL child bound but hidden; frozen BMP still shown */
@@ -569,10 +615,11 @@ static P0AppFrame* g_screenOwnerFrame[P0_SLOT_COUNT] = {};
  * always delivered so the guest never sees a stuck pointer. */
 static ULONGLONG g_slotGateUntil[P0_SLOT_COUNT] = {};
 static bool g_slotGateHold[P0_SLOT_COUNT] = {};
+static bool g_slotResizeMaskHold[P0_SLOT_COUNT] = {};
 static bool p0_slot_input_gated(int slot)
 {
     if (!p0_slot_valid(slot)) return false;
-    if (g_slotGateHold[slot]) return true;
+    if (g_slotGateHold[slot] || g_slotResizeMaskHold[slot]) return true;
     return GetTickCount64() < g_slotGateUntil[slot];
 }
 static void p0_slot_gate_arm(int slot, ULONGLONG untilMs)
@@ -606,6 +653,9 @@ static bool p0_freeze_tail(P0AppFrame* af, int slot);
 static bool p0_appframe_freeze_bitmap(P0AppFrame* af, HBITMAP hb);
 static bool p0_appframe_freeze_mask(P0AppFrame* af);
 static void p0_appframe_clear(P0AppFrame* af);
+static void p0_appframe_resize_mask_clear(P0AppFrame* af, bool revealChild, const char* why);
+static bool p0_appframe_resize_mask_begin(P0AppFrame* af);
+static bool p0_appframe_resize_mask_ready(P0AppFrame* af, int evW, int evH);
 static void p0_apply_slot_rotation(int slot, int guestDeg);
 
 struct P0CtlReq {
@@ -814,20 +864,47 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
                 }
                 char abuf[512];
                 snprintf(abuf, sizeof(abuf),
-                         "%s{\"pkg\":\"%s\",\"hwnd\":\"0x%llx\",\"dispGuest\":%d,\"frozen\":%s,\"visible\":%s,\"minimized\":%s}",
+                         "%s{\"pkg\":\"%s\",\"hwnd\":\"0x%llx\",\"dispGuest\":%d,\"frozen\":%s,\"visible\":%s,\"minimized\":%s,\"mask\":%s}",
                          afirst ? "" : ",", safe.c_str(), (unsigned long long)(uintptr_t)af->frame, af->dispGuest,
                          af->frozen ? "true" : "false", IsWindowVisible(af->frame) ? "true" : "false",
-                         IsIconic(af->frame) ? "true" : "false");
+                         IsIconic(af->frame) ? "true" : "false",
+                         (af->resizeMask || af->maskFrozen) ? "true" : "false");
                 r += abuf;
                 afirst = false;
             }
         }
         r += "]}";
         req->reply = r;
+    } else if (cmd == "SET_LOGICAL_SIZE") {
+        /* P0 H3: host-side logical output override for an external display.
+         * p0mgr pairs this with guest `wm size WxH -d N`; w/h == 0 clears. */
+        long dg = -1, w = 0, h = 0;
+        int slot = -1;
+        if (!p0ctl_jint(req->json, "dispGuest", dg) ||
+            (slot = p0_slot_of_guest((int)dg)) < 0) {
+            req->reply = p0ctl_err("bad dispGuest");
+        } else if (slot == 0) {
+            req->reply = p0ctl_err("main display not supported");
+        } else if (!p0ctl_jint(req->json, "w", w) || !p0ctl_jint(req->json, "h", h)) {
+            req->reply = p0ctl_err("w and h required");
+        } else if (!g_p0SetLogicalSize) {
+            req->reply = p0ctl_err("dll missing set_logical_size");
+        } else {
+            const int ok = g_p0SetLogicalSize((uint32_t)kP0SlotGfx[slot], (uint32_t)w,
+                                              (uint32_t)h);
+            LOGF_ALWAYS("[p0-h3] p0ctl SET_LOGICAL_SIZE slot=%d guest=%ld gfx=%d %ldx%ld ok=%d\n",
+                        slot, dg, kP0SlotGfx[slot], w, h, ok);
+            if (ok) {
+                g_p0LogicalW[slot].store(w > 0 ? (int)w : 0);
+                g_p0LogicalH[slot].store(h > 0 ? (int)h : 0);
+            }
+            req->reply = ok ? "{\"ok\":true}" : p0ctl_err("set logical failed");
+        }
     } else if (cmd == "SET_APP" || cmd == "CLEAR_APP" || cmd == "SHOW" ||
                cmd == "HIDE" || cmd == "CAPTURE" || cmd == "SNAPSHOT_APP" ||
                cmd == "INPUT_GATE" || cmd == "REVEAL_APP" || cmd == "FREEZE_APP" ||
-               cmd == "CANCEL_REVEAL" || cmd == "MASK_APP") { /* §38: INPUT_GATE/REVEAL_APP were missing here -- branches unreachable, held reveals fell through to the 4s timer safety */
+               cmd == "CANCEL_REVEAL" || cmd == "MASK_APP" ||
+               cmd == "RESIZE_MASK_READY" || cmd == "RESIZE_MASK_CANCEL") { /* §38: INPUT_GATE/REVEAL_APP were missing here -- branches unreachable, held reveals fell through to the 4s timer safety */
         long dg = -1;
         int slot = -1;
         HWND h = nullptr;
@@ -1021,6 +1098,34 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
                 req->reply = p0ctl_err("app frame not found");
             } else {
                 req->reply = p0_appframe_freeze_mask(af) ? "{\"ok\":true}" : p0ctl_err("freeze failed");
+            }
+        } else if (cmd == "RESIZE_MASK_READY" || cmd == "RESIZE_MASK_CANCEL") {
+            /* H3 drag mask release handshake.  READY = guest wm size + host
+             * logical override both committed; keep the mask until the resized
+             * child presents fresh frames, then show it.  CANCEL = commit
+             * failed / stale, drop the mask immediately. */
+            std::string pkgStr;
+            p0ctl_jstr(req->json, "pkg", pkgStr);
+            long ew = 0, eh = 0;
+            p0ctl_jint(req->json, "w", ew);
+            p0ctl_jint(req->json, "h", eh);
+            P0AppFrame* af = pkgStr.empty() ? g_screenOwnerFrame[slot] : p0_appframe_find(pkgStr);
+            if (!af) {
+                req->reply = p0ctl_err("app frame not found");
+            } else if (cmd == "RESIZE_MASK_CANCEL") {
+                p0_appframe_resize_mask_clear(af, true, "cancel");
+                req->reply = "{\"ok\":true}";
+            } else if (!af->resizeMask) {
+                req->reply = "{\"ok\":true,\"mask\":false}";
+            } else if (ew > 0 && eh > 0 && (ew != af->contentW || eh != af->contentH)) {
+                /* A newer drag already superseded this commit; keep the mask
+                 * until the matching READY arrives. */
+                LOGF_ALWAYS("[p0-h3] RESIZE_MASK_READY stale pkg=%s ev=%ldx%ld cur=%dx%d\n",
+                            af->pkg.c_str(), ew, eh, af->contentW, af->contentH);
+                req->reply = "{\"ok\":true,\"stale\":true}";
+            } else {
+                const bool armed = p0_appframe_resize_mask_ready(af, (int)ew, (int)eh);
+                req->reply = armed ? "{\"ok\":true}" : p0ctl_err("resize mask ready failed");
             }
         } else { /* CAPTURE (TK-S4-D): dispGuest 0 -> main deferred capture
                   * (blocks this UI-thread exec up to the DLL's 5s timeout
@@ -1637,6 +1742,117 @@ static void p0_window_host_to_raw(int hx, int hy, int cw, int ch,
     if (*ry >= rh) *ry = rh - 1;
 }
 
+/* Free-window input mapping: the GL child may be a different size from the
+ * guest pose, and gfxstream letterboxes the rotated frame inside it.  Fit
+ * the visual source rect into (cw,ch), clamp into the content area, then
+ * map visual coords back through the inverse rotation to raw pose coords.
+ * At 1:1 this is identical to p0_window_host_to_raw above. */
+static void p0_window_map_point(int hx, int hy, int cw, int ch,
+                                int rw, int rh, int hostRot,
+                                int* rx, int* ry)
+{
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx >= cw) hx = cw - 1;
+    if (hy >= ch) hy = ch - 1;
+    static const bool s_noLetterbox = getenv("P0_MULTI_NO_LETTERBOX") != nullptr;
+    if (s_noLetterbox) {
+        p0_window_host_to_raw(hx, hy, cw, ch, rw, rh, hostRot, rx, ry);
+        return;
+    }
+    const int rot = hostRot & 3;
+    const int sw = (rot & 1) ? rh : rw; /* visual source width */
+    const int sh = (rot & 1) ? rw : rh; /* visual source height */
+    if (sw <= 0 || sh <= 0) { *rx = 0; *ry = 0; return; }
+    const double sx = (double)cw / (double)sw;
+    const double sy = (double)ch / (double)sh;
+    const double sc = sx < sy ? sx : sy;
+    int dw = (int)((double)sw * sc + 0.5);
+    int dh = (int)((double)sh * sc + 0.5);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw > cw) dw = cw;
+    if (dh > ch) dh = ch;
+    const int dx = (cw - dw) / 2;
+    const int dy = (ch - dh) / 2;
+    if (hx < dx) hx = dx;
+    if (hy < dy) hy = dy;
+    if (hx >= dx + dw) hx = dx + dw - 1;
+    if (hy >= dy + dh) hy = dy + dh - 1;
+    const int vx = dw > 1 ? (int)((long long)(hx - dx) * (sw - 1) / (dw - 1)) : 0;
+    const int vy = dh > 1 ? (int)((long long)(hy - dy) * (sh - 1) / (dh - 1)) : 0;
+    switch (rot) {
+    case 1:
+        *rx = vy;
+        *ry = rh - 1 - vx;
+        break;
+    case 2:
+        *rx = rw - 1 - vx;
+        *ry = rh - 1 - vy;
+        break;
+    case 3:
+        *rx = rw - 1 - vy;
+        *ry = vx;
+        break;
+    default:
+        *rx = vx;
+        *ry = vy;
+        break;
+    }
+    if (*rx < 0) *rx = 0;
+    if (*ry < 0) *ry = 0;
+    if (*rx >= rw) *rx = rw - 1;
+    if (*ry >= rh) *ry = rh - 1;
+}
+
+/* Host window (x,y) -> guest touch panel raw coords (rw,rh = pose).
+ * Non-H3: gfxstream letterboxes the pose frame in the host window, so fit
+ * text/visual coords back through the letterbox + inverse rotation.
+ * H3 logical size WxH: host presents the logical frame 1:1, while Android
+ * InputReader's Viewport on the 1280x720 touch panel reports a centered
+ * physicalFrame of WxH fitted into the pose (dumpsys input:
+ * 600x1000 -> physicalFrame=[424,0][856,720]). Map content -> logical ->
+ * that centered physicalFrame so InputReader lands exactly on the logical
+ * pixel; this is also valid when the host window is not yet at WxH. */
+static void p0_window_map_for_hwnd(HWND h, int x, int y, int cw, int ch, int hostRot,
+                                   int rw, int rh, int* rx, int* ry)
+{
+    const int slot = p0_slot_of_gfx_window(h);
+    const int lw = p0_slot_valid(slot) ? g_p0LogicalW[slot].load() : 0;
+    const int lh = p0_slot_valid(slot) ? g_p0LogicalH[slot].load() : 0;
+    if (lw >= 16 && lh >= 16 && hostRot == 0 && rw > 1 && rh > 1 && cw > 0 && ch > 0) {
+        const double fitX = (double)rw / (double)lw;
+        const double fitY = (double)rh / (double)lh;
+        const double fit = fitX < fitY ? fitX : fitY;
+        const double physW = (double)lw * fit;
+        const double physH = (double)lh * fit;
+        const double offX = ((double)rw - physW) * 0.5;
+        const double offY = ((double)rh - physH) * 0.5;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x >= cw) x = cw - 1;
+        if (y >= ch) y = ch - 1;
+        double lx = ((double)x + 0.5) * (double)lw / (double)cw - 0.5;
+        double ly = ((double)y + 0.5) * (double)lh / (double)ch - 0.5;
+        if (lx < 0) lx = 0;
+        if (ly < 0) ly = 0;
+        if (lx > lw - 1) lx = lw - 1;
+        if (ly > lh - 1) ly = lh - 1;
+        double drx = offX + lx * fit;
+        double dry = offY + ly * fit;
+        int irx = (int)(drx + 0.5);
+        int iry = (int)(dry + 0.5);
+        if (irx < 0) irx = 0;
+        if (iry < 0) iry = 0;
+        if (irx >= rw) irx = rw - 1;
+        if (iry >= rh) iry = rh - 1;
+        *rx = irx;
+        *ry = iry;
+        return;
+    }
+    p0_window_map_point(x, y, cw, ch, rw, rh, hostRot, rx, ry);
+}
+
 static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
 {
     const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
@@ -1658,7 +1874,7 @@ static void p0_multi_window_touch(HWND h, LPARAM lp, int down)
     int x = (int)(short)LOWORD((uintptr_t)lp);
     int y = (int)(short)HIWORD((uintptr_t)lp);
     int rx = x, ry = y;
-    p0_window_host_to_raw(x, y, cw, ch, rw, rh, hostRot, &rx, &ry);
+    p0_window_map_for_hwnd(h, x, y, cw, ch, hostRot, rw, rh, &rx, &ry);
     const int ax = (int)((long long)rx * 0x7fff / (rw - 1));
     const int ay = (int)((long long)ry * 0x7fff / (rh - 1));
     p0_input_touch_multi(dev, ax, ay, down);
@@ -1836,8 +2052,8 @@ static void p0_window_wheel_touch(HWND h, int dev, int cw, int ch, int x, int y,
     int rw = cw, rh = ch;
     p0_window_raw_dims(h, cw, ch, hostRot, &rw, &rh);
     if (rw <= 1 || rh <= 1) return;
-    int rx = x, ry = y;
-    p0_window_host_to_raw(x, y, cw, ch, rw, rh, hostRot, &rx, &ry);
+    int rx = 0, ry = 0;
+    p0_window_map_for_hwnd(h, x, y, cw, ch, hostRot, rw, rh, &rx, &ry);
     const int ax = (int)((long long)rx * 0x7fff / (rw - 1));
     const int ay0 = (int)((long long)ry * 0x7fff / (rh - 1));
     /* Wheel-up drags the finger down on the host screen (+host Y).  Under a
@@ -2397,8 +2613,7 @@ static int p0_caption_btn_at(int capH, int btnW, int x, int y, int clientW)
     if (y < 0 || y >= capH || clientW <= 0) return 0;
     if (x >= 0 && x < capH) return 1;
     if (x >= clientW - 3 * btnW && x < clientW - 2 * btnW) return 2;
-    /* TODO(resize round): button 4 = maximize, reserved disabled for now
-     * (layout already matches the final min|max|close order). */
+    /* button 4 = maximize/restore (app frames act on it; fixed main/pool frames ignore it). */
     if (x >= clientW - 2 * btnW && x < clientW - btnW) return 4;
     if (x >= clientW - btnW && x < clientW) return 3;
     return 0;
@@ -2521,12 +2736,16 @@ static void p0_paint_caption_ex(HWND frame, const wchar_t* title, const wchar_t*
         const wchar_t minGlyph[2] = {0xE921, 0};
         DrawTextW(dc, minGlyph, 1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    /* maximize button: RESERVED DISABLED (future resize round). Drawn in
-     * the disabled glyph color, no hover fill, clicks are no-ops. */
+    /* maximize/restore button */
     {
         RECT br = {W - 2 * btnW, 0, W - btnW, capH};
-        SetTextColor(dc, cGlyphDis);
-        const wchar_t maxGlyph[2] = {0xE922, 0};
+        if (ui.hover == 4 || ui.pressed == 4) {
+            HBRUSH hb = CreateSolidBrush(ui.pressed == 4 ? cPressed : cHover);
+            FillRect(dc, &br, hb);
+            DeleteObject(hb);
+        }
+        SetTextColor(dc, cText);
+        const wchar_t maxGlyph[2] = {(wchar_t)(IsZoomed(frame) ? 0xE923 : 0xE922), 0};
         DrawTextW(dc, maxGlyph, 1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     /* close button */
@@ -2567,6 +2786,27 @@ static bool p0_resize_reserved(int slot, int x, int y, int clientW, int clientH)
     const int g = MulDiv(8, g_capDpi[slot], 96);
     const int band = g > 4 ? g : 4;
     return x < band || y < band || x >= clientW - band || y >= clientH - band;
+}
+
+/* Real hit-test for free-size P0AppFrame: edges/corners -> HT* resize codes. */
+static LRESULT p0_resize_hittest(int slot, int x, int y, int clientW, int clientH)
+{
+    const int dpi = p0_slot_valid(slot) ? g_capDpi[slot] : 96;
+    const int g = MulDiv(6, dpi, 96);
+    const int b = g > 4 ? g : 4;
+    const bool left = x < b;
+    const bool right = x >= clientW - b;
+    const bool top = y < b;
+    const bool bottom = y >= clientH - b;
+    if (left && top) return HTTOPLEFT;
+    if (right && top) return HTTOPRIGHT;
+    if (left && bottom) return HTBOTTOMLEFT;
+    if (right && bottom) return HTBOTTOMRIGHT;
+    if (left) return HTLEFT;
+    if (right) return HTRIGHT;
+    if (top) return HTTOP;
+    if (bottom) return HTBOTTOM;
+    return 0;
 }
 
 static void p0_caption_mouse_move_ex(HWND frame, int capH, int btnW, P0CaptionUi& ui, POINT pt)
@@ -2639,6 +2879,8 @@ static void p0_caption_button_up_ex(HWND frame, int capH, int btnW, P0CaptionUi&
     if (pressed && pressed == btn) {
         if (pressed == 2) {
             ShowWindow(frame, SW_MINIMIZE);
+        } else if (pressed == 4) {
+            PostMessageW(frame, WM_APP + 10, 0, 0); /* app frame: toggle maximize/restore */
         } else if (pressed == 3) {
             PostMessageW(frame, WM_CLOSE, 0, 0);
         }
@@ -2889,14 +3131,39 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NCHITTEST: {
         /* S4 C2: main window caption strip (the GL subwindow owns the
          * rest; parent only ever gets NCHITTEST over strip/borders). */
+        POINT pt = {(int)(short)LOWORD((uintptr_t)lp), (int)(short)HIWORD((uintptr_t)lp)};
         if (h == g_hwnd) {
-            POINT pt = {(int)(short)LOWORD((uintptr_t)lp), (int)(short)HIWORD((uintptr_t)lp)};
             ScreenToClient(h, &pt);
             RECT ccr = {};
             GetClientRect(h, &ccr);
             if (pt.y >= 0 && pt.y < g_capH[0] && p0_caption_btn_at_pt(0, pt.x, pt.y, ccr.right)) return HTCLIENT;
             if (p0_resize_reserved(0, pt.x, pt.y, ccr.right, ccr.bottom)) return HTBORDER;
             if (pt.y >= 0 && pt.y < g_capH[0]) return HTCAPTION;
+        } else {
+            /* H3 free-size app frame: the GL child covers the whole body
+             * (including the reserved resize band), so it must forward the
+             * edge/corner hit test to the P0AppFrame's frame-relative rect;
+             * otherwise real mouse drags never reach the parent's HT* codes. */
+            const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
+            if (tag & 0x80000000u) {
+                const int slot = p0_slot_of_gfx((int)(tag & 0x7fffffffu));
+                HWND parent = GetParent(h);
+                if (p0_slot_valid(slot) && slot > 0 && parent) {
+                    wchar_t cn[32] = {};
+                    GetClassNameW(parent, cn, 32);
+                    if (wcscmp(cn, L"P0AppFrame") == 0) {
+                        POINT fp = pt;
+                        ScreenToClient(parent, &fp);
+                        RECT ccr = {};
+                        GetClientRect(parent, &ccr);
+                        /* Return HTTRANSPARENT (not HTBOTTOMRIGHT) so the
+                         * hit test falls through to the parent P0AppFrame:
+                         * DefWindowProc then starts sizing the top-level
+                         * frame, not the child GL window. */
+                        if (p0_resize_hittest(slot, fp.x, fp.y, ccr.right, ccr.bottom)) return HTTRANSPARENT;
+                    }
+                }
+            }
         }
         break;
     }
@@ -3352,6 +3619,77 @@ static bool p0_screen_content_size(int slot, int* w, int* h)
     }
 }
 
+/* Default content size of a slot from the guest physical pose rotated to the
+ * current host visual orientation (never from the user's free-window size). */
+static bool p0_screen_native_size(int slot, int* w, int* h)
+{
+    if (!p0_slot_valid(slot)) return false;
+    int pw = g_dispW, ph = g_dispH;
+    if (slot > 0) {
+        std::lock_guard<std::mutex> lk(g_multiMx);
+        for (const P0MultiWin& e : g_multiWins) {
+            if (e.displayId == (uint32_t)kP0SlotGfx[slot] && e.poseW >= 16 && e.poseH >= 16) {
+                pw = (int)e.poseW;
+                ph = (int)e.poseH;
+                break;
+            }
+        }
+    }
+    if (pw <= 0 || ph <= 0) { pw = g_dispW; ph = g_dispH; }
+    if (p0_guest_to_host_visual_rot(g_guestRot[slot].load()) & 1) {
+        const int t = pw; pw = ph; ph = t;
+    }
+    *w = pw;
+    *h = ph;
+    return *w > 0 && *h > 0;
+}
+
+/* Publish a live app frame's current content size / userSized flag into the
+ * paint glue's per-display registry (kept under g_multiMx for cross-thread reads). */
+static void p0_multi_note_slot_size(int slot, int w, int h, bool userSized)
+{
+    if (!p0_slot_valid(slot) || slot == 0) return;
+    std::lock_guard<std::mutex> lk(g_multiMx);
+    for (P0MultiWin& e : g_multiWins) {
+        if (e.displayId == (uint32_t)kP0SlotGfx[slot]) {
+            e.w = (uint32_t)w;
+            e.h = (uint32_t)h;
+            e.userSized = userSized;
+            break;
+        }
+    }
+}
+
+/* Free-window live resize helper (UI thread): propagate a new window client
+ * size into the GL child, the paint-glue registry, and repaint the frame. */
+static void p0_appframe_apply_size(P0AppFrame* af, int W, int H)
+{
+    if (!af || !af->frame || W <= 0 || H <= 0) return;
+    const int capH = af->capH > 0 ? af->capH : 36;
+    if (H <= capH) return;
+    af->frameW = W;
+    af->frameH = H;
+    af->contentW = W;
+    af->contentH = H - capH;
+    if (af->maximized) {
+        /* keep lastNormalW/H as the restore geometry */
+    } else {
+        af->lastNormalW = W;
+        af->lastNormalH = H;
+    }
+    /* During a drag mask the GL child stays at its pre-drag rect hidden
+     * under the mask; the final content size is applied once at commit so
+     * intermediate drag sizes do not rebuild EGL surfaces. */
+    if (!af->resizeMask) {
+        if (af->glChild && IsWindow(af->glChild)) {
+            SetWindowPos(af->glChild, nullptr, 0, capH, af->contentW, af->contentH,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        p0_multi_note_slot_size(af->slot, af->contentW, af->contentH, af->userSized);
+    }
+    InvalidateRect(af->frame, nullptr, FALSE);
+}
+
 static HWND p0_screen_gl_child(int slot)
 {
     if (slot == 0) return (s_subWnd && IsWindow(s_subWnd)) ? s_subWnd : nullptr;
@@ -3515,7 +3853,12 @@ static void p0_apply_slot_rotation(int slot, int guestDeg)
     P0AppFrame* owner = g_screenOwnerFrame[slot];
     P0AppFrame* live = (owner && !owner->frozen) ? owner : nullptr;
     HWND resetChild = nullptr;
-    if (live && IsWindow(live->frame) && (live->contentW != cw || live->contentH != ch)) {
+    if (live && IsWindow(live->frame)) {
+        live->nativeW = cw;
+        live->nativeH = ch;
+    }
+    if (live && IsWindow(live->frame) && !live->userSized &&
+        (live->contentW != cw || live->contentH != ch)) {
         live->contentW = cw;
         live->contentH = ch;
         live->frameW = cw;
@@ -3525,6 +3868,8 @@ static void p0_apply_slot_rotation(int slot, int guestDeg)
         if (!IsIconic(live->frame)) {
             SetWindowPos(live->frame, nullptr, wr.left, wr.top, live->frameW, live->frameH,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            live->lastNormalW = live->frameW;
+            live->lastNormalH = live->frameH;
         }
         if (live->glChild && IsWindow(live->glChild)) {
             SetWindowPos(live->glChild, nullptr, 0, live->capH, cw, ch,
@@ -3534,6 +3879,12 @@ static void p0_apply_slot_rotation(int slot, int guestDeg)
         InvalidateRect(live->frame, nullptr, FALSE);
         LOGF("[p0-rot] slot=%d live pkg=%s -> %dx%d hostVis=%d\n", slot, live->pkg.c_str(), cw, ch,
              hostRot);
+    } else if (live && live->userSized) {
+        /* Free-window size is owned by the user: keep it; gfxstream letterboxes
+         * the new orientation and input mapping follows the same fit. */
+        if (live->glChild && IsWindow(live->glChild)) resetChild = live->glChild;
+        LOGF("[p0-rot] slot=%d live pkg=%s userSized keep=%dx%d native=%dx%d hostVis=%d\n", slot,
+             live->pkg.c_str(), live->contentW, live->contentH, cw, ch, hostRot);
     }
     HWND poolFrame = nullptr, poolChild = nullptr;
     {
@@ -3544,8 +3895,15 @@ static void p0_apply_slot_rotation(int slot, int guestDeg)
                 e.poseW = (uint32_t)baseW;
                 e.poseH = (uint32_t)baseH;
             }
-            e.w = (uint32_t)cw;
-            e.h = (uint32_t)ch;
+            if (live && live->userSized) {
+                e.w = (uint32_t)live->contentW;
+                e.h = (uint32_t)live->contentH;
+                e.userSized = true;
+            } else {
+                e.w = (uint32_t)cw;
+                e.h = (uint32_t)ch;
+                e.userSized = false;
+            }
             if (!live && e.hwnd && IsWindow(e.hwnd)) {
                 poolChild = e.hwnd;
                 poolFrame = e.frameHwnd;
@@ -3635,7 +3993,7 @@ static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int disp
 {
     if (P0AppFrame* af = p0_appframe_find(pkg)) return af;
     int cw = 1280, ch = 720;
-    p0_screen_content_size(slot, &cw, &ch);
+    p0_screen_native_size(slot, &cw, &ch);
     /* Every app window starts at the same cascade spot (slightly offset
      * per app), regardless of which screen it was first bound to --
      * windows belong to apps, not to screens. */
@@ -3649,6 +4007,7 @@ static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int disp
             s_reg = true;
             WNDCLASSEXW wc{};
             wc.cbSize = sizeof(wc);
+            wc.style = CS_DBLCLKS;
             wc.lpfnWndProc = p0_appframe_wndproc;
             wc.hInstance = GetModuleHandleW(nullptr);
             wc.lpszClassName = L"P0AppFrame";
@@ -3665,10 +4024,15 @@ static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int disp
     af->dpi = g_capDpi[slot];
     af->contentW = cw;
     af->contentH = ch;
+    af->nativeW = cw;
+    af->nativeH = ch;
     af->frameW = cw;
     af->frameH = ch + capH;
+    af->lastNormalW = af->frameW;
+    af->lastNormalH = af->frameH;
     HWND f = CreateWindowExW(WS_EX_APPWINDOW, L"P0AppFrame", L"",
-                             WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y,
+                             WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                                 WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y,
                              cw, ch + capH, nullptr, nullptr, GetModuleHandleW(nullptr), af);
     if (!f) {
         LOGF("[p0-appframe] create failed pkg=%s err=%lu\n", pkg.c_str(), (unsigned long)GetLastError());
@@ -3910,20 +4274,30 @@ static void p0_appframe_bind(P0AppFrame* af, int slot, int dispGuest, bool holdR
     }
     af->slot = slot;
     af->dispGuest = dispGuest;
-    /* Follow the slot's current host content geometry (portrait-adapted
-     * apps are 720x1280; frozen frames keep their own geometry until here). */
+    /* Free-size preserve geometry */
     {
-        int cw = af->contentW, ch = af->contentH;
-        if (p0_screen_content_size(slot, &cw, &ch)) {
-            af->contentW = cw;
-            af->contentH = ch;
-            af->frameW = cw;
-            af->frameH = ch + af->capH;
+        int nw = af->nativeW, nh = af->nativeH;
+        if (p0_screen_native_size(slot, &nw, &nh)) {
+            af->nativeW = nw;
+            af->nativeH = nh;
+            if (!af->userSized) {
+                af->contentW = nw;
+                af->contentH = nh;
+            }
+        }
+        af->frameW = af->contentW;
+        af->frameH = af->contentH + af->capH;
+        if (!af->maximized) {
+            af->lastNormalW = af->frameW;
+            af->lastNormalH = af->frameH;
         }
     }
+    p0_appframe_resize_mask_clear(af, false, "bind");
     af->frozen = false;
     af->maskFrozen = false;
     af->lastBindTick = GetTickCount64();
+    af->lastLogicalW = 0;
+    af->lastLogicalH = 0;
     af->hasApp = true;
     /* Keep the frozen BMP: WM_PAINT draws it while revealPending, so
      * the frame shows the last image instead of flashing dark (§36).
@@ -3960,6 +4334,7 @@ static void p0_appframe_bind(P0AppFrame* af, int slot, int dispGuest, bool holdR
             child = nc;
             af->glChild = nc;
         }
+        p0_multi_note_slot_size(slot, af->contentW, af->contentH, af->userSized);
     }
     if (child) {
         if (slot == 0) {
@@ -4063,8 +4438,104 @@ static bool p0_appframe_freeze_mask(P0AppFrame* af)
     return p0_freeze_tail(af, af->slot);
 }
 
+/* P0 H3 drag mask: reuse the existing fixed-mask presentation (blank body +
+ * centered app icon, same as freeze-mask/loading) while the user resizes an
+ * app frame.  The GL child is hidden at pre-drag size; after p0mgr commits
+ * `wm size` + SET_LOGICAL_SIZE it calls RESIZE_MASK_READY, we resize the
+ * hidden child to the final content size and wait for 2 fresh presents
+ * before clearing the mask.  CANCEL / no-manager fallback releases directly. */
+static bool p0_appframe_resize_mask_begin(P0AppFrame* af)
+{
+    if (!af || !af->frame) return false;
+    if (!af->hasApp || af->frozen || af->loading || af->revealPending || af->slot <= 0) return false;
+    if (!af->glChild || !IsWindow(af->glChild)) return false;
+    if (af->resizeMask) {
+        /* A new drag started while the previous commit/release was pending:
+         * keep the mask up, drop the pending release and wait for the new READY.
+         * Subsequent WM_SIZE ticks of the SAME drag have no pending release
+         * and need no work (avoid log/timer churn per OS size tick). */
+        if (af->resizeReleasePending || af->resizeExitTick) {
+            af->resizeReleasePending = false;
+            af->resizeExitTick = 0;
+            SetTimer(af->frame, 0xA006, 100, nullptr);
+            InvalidateRect(af->frame, nullptr, FALSE);
+            LOGF_ALWAYS("[p0-h3] resize-mask rearm pkg=%s slot=%d\n", af->pkg.c_str(), af->slot);
+        }
+        return true;
+    }
+    if (!IsWindowVisible(af->glChild)) return false;
+    af->resizeMask = true;
+    af->resizeReleasePending = false;
+    af->resizeExitTick = 0;
+    af->resizeReleaseMinTick = 0;
+    af->resizeReleaseArmTick = 0;
+    af->resizePaintBase = 0;
+    if (p0_slot_valid(af->slot)) g_slotResizeMaskHold[af->slot] = true;
+    ShowWindow(af->glChild, SW_HIDE);
+    SetTimer(af->frame, 0xA006, 100, nullptr);
+    InvalidateRect(af->frame, nullptr, FALSE);
+    LOGF_ALWAYS("[p0-h3] resize-mask begin pkg=%s slot=%d content=%dx%d\n", af->pkg.c_str(),
+                af->slot, af->contentW, af->contentH);
+    return true;
+}
+
+static void p0_appframe_resize_mask_clear(P0AppFrame* af, bool revealChild, const char* why)
+{
+    if (!af || !af->frame) return;
+    const bool had = af->resizeMask || af->resizeReleasePending;
+    const int slot = af->slot;
+    const int contentW = af->contentW, contentH = af->contentH;
+    af->resizeMask = false;
+    af->resizeReleasePending = false;
+    af->resizeExitTick = 0;
+    af->resizeReleaseMinTick = 0;
+    af->resizeReleaseArmTick = 0;
+    af->resizePaintBase = 0;
+    KillTimer(af->frame, 0xA006);
+    if (p0_slot_valid(slot)) {
+        g_slotResizeMaskHold[slot] = false;
+        p0_slot_gate_arm(slot, GetTickCount64() + 180);
+    }
+    if (!had) return;
+    if (revealChild && !af->frozen && !af->loading && !af->revealPending && af->glChild &&
+        IsWindow(af->glChild)) {
+        const int capH = af->capH > 0 ? af->capH : 36;
+        SetWindowPos(af->glChild, nullptr, 0, capH, contentW, contentH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        p0_multi_note_slot_size(slot, contentW, contentH, af->userSized);
+        ShowWindow(af->glChild, SW_SHOW);
+    }
+    InvalidateRect(af->frame, nullptr, FALSE);
+    LOGF_ALWAYS("[p0-h3] resize-mask release pkg=%s slot=%d via=%s content=%dx%d\n",
+                af->pkg.c_str(), slot, why ? why : "?", contentW, contentH);
+}
+
+static bool p0_appframe_resize_mask_ready(P0AppFrame* af, int evW, int evH)
+{
+    if (!af || !af->frame || !af->resizeMask) return false;
+    const int slot = af->slot;
+    if (af->glChild && IsWindow(af->glChild) && !af->frozen && !af->loading && !af->revealPending) {
+        /* Arm the final child size now: the next presents rebuild the EGL
+         * surface at the new logical WxH instead of an intermediate drag size. */
+        const int capH = af->capH > 0 ? af->capH : 36;
+        SetWindowPos(af->glChild, nullptr, 0, capH, af->contentW, af->contentH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        p0_multi_note_slot_size(slot, af->contentW, af->contentH, af->userSized);
+    }
+    const ULONGLONG now = GetTickCount64();
+    af->resizeReleasePending = true;
+    af->resizeReleaseArmTick = now;
+    af->resizeReleaseMinTick = now + 160;
+    af->resizePaintBase = p0_slot_valid(slot) ? g_p0SlotPaintSeq[slot].load() : 0;
+    SetTimer(af->frame, 0xA006, 25, nullptr);
+    LOGF_ALWAYS("[p0-h3] resize-mask ready pkg=%s slot=%d ev=%dx%d content=%dx%d base=%u\n",
+                af->pkg.c_str(), slot, evW, evH, af->contentW, af->contentH, af->resizePaintBase);
+    return true;
+}
+
 static bool p0_freeze_tail(P0AppFrame* af, int slot)
 {
+    p0_appframe_resize_mask_clear(af, false, "freeze");
     /* task 1: mask mode never keeps a frozen bitmap; the paint branch
      * draws the blank background + app icon instead. */
     if (g_freezeMaskMode) {
@@ -4124,6 +4595,7 @@ static bool p0_freeze_tail(P0AppFrame* af, int slot)
 static void p0_appframe_clear(P0AppFrame* af)
 {
     if (!af || !af->frame) return;
+    p0_appframe_resize_mask_clear(af, false, "clear");
     af->revealPending = false;
     af->holdReveal = false;
     af->revealOnNextPaint = false;
@@ -4144,6 +4616,8 @@ static void p0_appframe_clear(P0AppFrame* af)
     af->hasApp = false;
     af->frozen = false;
     af->maskFrozen = false;
+    af->lastLogicalW = 0;
+    af->lastLogicalH = 0;
     if (af->loading) {
         af->loading = false;
         af->loadStartTick = 0;
@@ -4174,6 +4648,30 @@ static void p0ctl_notify_app_event(P0AppFrame* af, const char* ev)
 static void p0ctl_notify_close_app(P0AppFrame* af)
 {
     p0ctl_notify_app_event(af, "CLOSE_REQ");
+}
+
+/* P0 H3: app frame committed a new content size (drag end / maximize /
+ * programmatic resize).  p0mgr pairs this with guest `wm size WxH -d N` and
+ * host SET_LOGICAL_SIZE so the app reflows natively at window size. */
+static bool p0ctl_notify_app_resized(P0AppFrame* af, int w, int h)
+{
+    if (!af || w <= 0 || h <= 0) return false;
+    if (af->lastLogicalW == w && af->lastLogicalH == h) return false;
+    af->lastLogicalW = w;
+    af->lastLogicalH = h;
+    std::string safe;
+    for (char c : af->pkg) {
+        if (c == '"' || c == '\\') safe += '\\';
+        safe += c;
+    }
+    char buf[448];
+    snprintf(buf, sizeof(buf),
+             "{\"event\":\"APP_RESIZED\",\"dispGuest\":%d,\"pkg\":\"%s\",\"w\":%d,\"h\":%d}",
+             af->dispGuest, safe.c_str(), w, h);
+    p0ctl_enqueue_frame(buf);
+    LOGF("[p0-h3] APP_RESIZED pkg=%s disp=%d %dx%d\n", af->pkg.c_str(), af->dispGuest, w,
+         h);
+    return true;
 }
 
 /* task 4: cold-boot loading layout (shared by paint + timer invalidation).
@@ -4387,6 +4885,28 @@ static void p0_loading_create_from_env()
     p0_loading_create(pkgEnv, titleEnv && titleEnv[0] ? titleEnv : "", iconEnv && iconEnv[0] ? iconEnv : "");
 }
 
+/* Shared fixed-mask body: blank theme background + centered app icon.
+ * Used by freeze-mask, held reveals in mask mode, and H3 drag resize mask. */
+static void p0_paint_mask_body(P0AppFrame* af, HDC dc, const RECT& body, int dpi)
+{
+    HBRUSH mb = CreateSolidBrush(p0_caption_dark() ? RGB(0x20, 0x20, 0x20) : RGB(0xF3, 0xF3, 0xF3));
+    FillRect(dc, &body, mb);
+    DeleteObject(mb);
+    if (af->icon || af->iconBig) {
+        const int bw = body.right - body.left;
+        const int bh = body.bottom - body.top;
+        int sz = MulDiv(128, dpi, 96);
+        if (sz > bw / 3) sz = bw / 3;
+        if (sz > bh / 3) sz = bh / 3;
+        if (sz < 24) sz = 24;
+        const int ix = body.left + (bw - sz) / 2;
+        const int iy = body.top + (bh - sz) / 2;
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        DrawIconEx(dc, ix, iy, af->iconBig ? af->iconBig : af->icon, sz, sz, 0, nullptr, DI_NORMAL);
+    }
+}
+
 static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_NCCALCSIZE) {
@@ -4422,13 +4942,16 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
          * the compositor sample intermediate states (bg filled, icon/text/
          * bar not yet drawn) -> sporadic loading-screen flicker. */
         const bool childShown = af->glChild && IsWindow(af->glChild) && IsWindowVisible(af->glChild);
-        const bool bodyMode = af->loading || af->frozen || af->revealPending || !childShown;
+        const bool bodyMode = af->loading || af->resizeMask || af->frozen || af->revealPending || !childShown;
         HDC bdc = p0_frame_backbuf(af, W, H);
         HDC dc = bdc ? bdc : ps.hdc;
         p0_paint_caption_ex(h, af->title, L"", af->icon, af->hasApp, capH, btnW, dpi, af->ui, dc);
         if (af->loading) {
             RECT body{0, capH, W, H};
             p0_paint_loading(af, dc, body, dpi);
+        } else if (af->resizeMask) {
+            RECT body{0, capH, W, H};
+            p0_paint_mask_body(af, dc, body, dpi);
         } else if (af->frozen || af->revealPending) {
             RECT body{0, capH, W, H};
             if (af->maskFrozen || (af->revealPending && g_freezeMaskMode)) {
@@ -4439,30 +4962,34 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
                  * to the dark placeholder fill (8 solid #282828 frames,
                  * ~0.32s, verified by rotation burst). In mask mode the
                  * reveal hold must paint the same mask, never the dark fill. */
-                HBRUSH mb = CreateSolidBrush(p0_caption_dark() ? RGB(0x20, 0x20, 0x20) : RGB(0xF3, 0xF3, 0xF3));
-                FillRect(dc, &body, mb);
-                DeleteObject(mb);
-                if (af->icon || af->iconBig) {
-                    const int bw = body.right - body.left;
-                    const int bh = body.bottom - body.top;
-                    int sz = MulDiv(128, dpi, 96);
-                    if (sz > bw / 3) sz = bw / 3;
-                    if (sz > bh / 3) sz = bh / 3;
-                    if (sz < 24) sz = 24;
-                    const int ix = body.left + (bw - sz) / 2;
-                    const int iy = body.top + (bh - sz) / 2;
-                    SetStretchBltMode(dc, HALFTONE);
-                    SetBrushOrgEx(dc, 0, 0, nullptr);
-                    DrawIconEx(dc, ix, iy, af->iconBig ? af->iconBig : af->icon, sz, sz, 0, nullptr, DI_NORMAL);
-                }
+                p0_paint_mask_body(af, dc, body, dpi);
             } else if (af->bmp) {
                 HDC mem = CreateCompatibleDC(dc);
                 HGDIOBJ ob = SelectObject(mem, af->bmp);
                 BITMAP bm{};
                 GetObjectW(af->bmp, sizeof(bm), &bm);
+                const int bw = body.right - body.left;
+                const int bh = body.bottom - body.top;
+                /* Keep the frozen capture aspect on a free-resized window. */
+                int dw = bw, dh = bh;
+                if (bm.bmWidth > 0 && bm.bmHeight > 0 && bw > 0 && bh > 0) {
+                    if ((long long)bw * bm.bmHeight > (long long)bh * bm.bmWidth) {
+                        dw = (int)((long long)bh * bm.bmWidth / bm.bmHeight);
+                    } else {
+                        dh = (int)((long long)bw * bm.bmHeight / bm.bmWidth);
+                    }
+                    if (dw < 1) dw = 1;
+                    if (dh < 1) dh = 1;
+                }
+                const int dx = body.left + (bw - dw) / 2;
+                const int dy = body.top + (bh - dh) / 2;
+                if (dw != bw || dh != bh) {
+                    HBRUSH kb = CreateSolidBrush(RGB(0x05, 0x05, 0x0c));
+                    FillRect(dc, &body, kb);
+                    DeleteObject(kb);
+                }
                 SetStretchBltMode(dc, HALFTONE);
-                StretchBlt(dc, body.left, body.top, body.right - body.left, body.bottom - body.top, mem, 0, 0,
-                           bm.bmWidth, bm.bmHeight, SRCCOPY);
+                StretchBlt(dc, dx, dy, dw, dh, mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
                 SelectObject(mem, ob);
                 DeleteDC(mem);
             } else {
@@ -4474,21 +5001,7 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
             /* No live child on screen (e.g. just after clear): draw the
              * mask instead of leaving stale pixels in the body. */
             RECT body{0, capH, W, H};
-            HBRUSH mb = CreateSolidBrush(p0_caption_dark() ? RGB(0x20, 0x20, 0x20) : RGB(0xF3, 0xF3, 0xF3));
-            FillRect(dc, &body, mb);
-            DeleteObject(mb);
-            if (af->icon || af->iconBig) {
-                const int bw = body.right - body.left;
-                const int bh = body.bottom - body.top;
-                int sz = MulDiv(128, dpi, 96);
-                if (sz > bw / 3) sz = bw / 3;
-                if (sz > bh / 3) sz = bh / 3;
-                if (sz < 24) sz = 24;
-                SetStretchBltMode(dc, HALFTONE);
-                SetBrushOrgEx(dc, 0, 0, nullptr);
-                DrawIconEx(dc, body.left + (bw - sz) / 2, body.top + (bh - sz) / 2,
-                           af->iconBig ? af->iconBig : af->icon, sz, sz, 0, nullptr, DI_NORMAL);
-            }
+            p0_paint_mask_body(af, dc, body, dpi);
         }
         if (bdc) {
             RECT src = ps.rcPaint;
@@ -4507,8 +5020,67 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         RECT ccr{};
         GetClientRect(h, &ccr);
         if (pt.y >= 0 && pt.y < capH && p0_caption_btn_at(capH, btnW, pt.x, pt.y, ccr.right)) return HTCLIENT;
-        if (p0_slot_valid(slot) && p0_resize_reserved(slot, pt.x, pt.y, ccr.right, ccr.bottom)) return HTBORDER;
+        const LRESULT resizeHt = p0_resize_hittest(slot, pt.x, pt.y, ccr.right, ccr.bottom);
+        if (resizeHt) return resizeHt;
         if (pt.y >= 0 && pt.y < capH) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK: {
+        /* Native caption double-click on our zero-NC frame: toggle maximize/restore. */
+        POINT pt = {(int)(short)LOWORD((uintptr_t)lp), (int)(short)HIWORD((uintptr_t)lp)};
+        ScreenToClient(h, &pt);
+        RECT ccr{};
+        GetClientRect(h, &ccr);
+        if (pt.y >= 0 && pt.y < capH && !p0_caption_btn_at(capH, btnW, pt.x, pt.y, ccr.right)) {
+            ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
+        break;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = {(int)(short)LOWORD((uintptr_t)lp), (int)(short)HIWORD((uintptr_t)lp)};
+        RECT ccr{};
+        GetClientRect(h, &ccr);
+        if (pt.y >= 0 && pt.y < capH && !p0_caption_btn_at(capH, btnW, pt.x, pt.y, ccr.right)) {
+            ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
+        break;
+    }
+    case WM_APP + 10:
+        ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        af->inSizeMove = true;
+        /* Mask starts on the first WM_SIZE within the modal loop: a drag
+         * that actually changes size shows the mask; a click on the caption
+         * with no resize never flashes it. */
+        return 0;
+    case WM_EXITSIZEMOVE: {
+        af->inSizeMove = false;
+        if (!IsZoomed(h)) af->userSized = true;
+        bool notified = false;
+        if (af->resizeMask) af->resizeExitTick = GetTickCount64();
+        if (slot > 0 && af->hasApp && af->contentW >= 320 && af->contentH >= 240)
+            notified = p0ctl_notify_app_resized(af, af->contentW, af->contentH);
+        if (af->resizeMask && !notified) {
+            /* No logical size change (click-like drag) or nothing to commit:
+             * release the mask right away. */
+            p0_appframe_resize_mask_clear(af, true, "no-size-change");
+        }
+        LOGF("[p0-freewin] exit-size pkg=%s frame=%dx%d content=%dx%d userSized=%d\n",
+             af->pkg.c_str(), af->frameW, af->frameH, af->contentW, af->contentH,
+             af->userSized ? 1 : 0);
+        return 0;
+    }
+    case WM_SIZING: {
+        RECT* r = (RECT*)lp;
+        const int minW = 320;
+        const int minH = 240 + capH;
+        if (r) {
+            if (r->right - r->left < minW) r->right = r->left + minW;
+            if (r->bottom - r->top < minH) r->bottom = r->top + minH;
+        }
         break;
     }
     case WM_LBUTTONDOWN: {
@@ -4624,6 +5196,33 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
             }
             return 0;
         }
+        if (wp == 0xA006) {
+            /* H3 drag mask release gate + no-manager fallback. */
+            if (!af->resizeMask) {
+                KillTimer(h, 0xA006);
+                return 0;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (!af->resizeReleasePending) {
+                if (af->resizeExitTick && now - af->resizeExitTick >= 5000) {
+                    p0_appframe_resize_mask_clear(af, true, "fallback");
+                } else {
+                    SetTimer(h, 0xA006, 100, nullptr);
+                }
+                return 0;
+            }
+            const unsigned paints =
+                p0_slot_valid(slot) ? g_p0SlotPaintSeq[slot].load() - af->resizePaintBase : 0;
+            if (now >= af->resizeReleaseMinTick &&
+                (paints >= 2 || now - af->resizeReleaseArmTick >= 1000)) {
+                char why[64];
+                _snprintf_s(why, sizeof(why), _TRUNCATE, paints >= 2 ? "commit+paints" : "commit+timeout");
+                p0_appframe_resize_mask_clear(af, true, why);
+            } else {
+                SetTimer(h, 0xA006, 25, nullptr);
+            }
+            return 0;
+        }
         if (wp == 0xA001) {
             KillTimer(h, 0xA001);
             ULONGLONG now = GetTickCount64();
@@ -4644,18 +5243,41 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
                 if (af->hasApp && af->dispGuest >= 0)
                     p0ctl_notify_app_event(af, nowMin ? "APP_MINIMIZED" : "APP_RESTORED");
             }
+            if (nowMin) break;
         }
-        /* Repair a poisoned client rect: restoring from minimized sends
-         * WM_NCCALCSIZE with the iconic rect as the proposed window rect,
-         * and rgrc[0]=rgrc[1] then shrinks the client to caption size
-         * (content clipped away, looks frozen). Force a frame recalc at
-         * the stored size; the equality check prevents recursion. */
-        if (!IsIconic(h)) {
+        {
             RECT cr{};
             GetClientRect(h, &cr);
-            if (cr.right - cr.left != af->frameW || cr.bottom - cr.top != af->frameH)
-                SetWindowPos(h, nullptr, 0, 0, af->frameW, af->frameH,
-                             SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            const int W = cr.right - cr.left;
+            const int H = cr.bottom - cr.top;
+            const int minW = 320;
+            const int minH = 240 + capH;
+            if (W < minW || H < minH) {
+                /* Repair a poisoned client rect (iconic restore / bad NCCALCSIZE):
+                 * never accept the degenerate size as the user geometry. */
+                if (af->frameW >= minW && af->frameH >= minH &&
+                    (W != af->frameW || H != af->frameH))
+                    SetWindowPos(h, nullptr, 0, 0, af->frameW, af->frameH,
+                                 SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                break;
+            }
+            if (W == af->frameW && H == af->frameH) break;
+            const bool nowMax = IsZoomed(h) != FALSE;
+            const bool wasMax = af->maximized;
+            af->maximized = nowMax;
+            if (nowMax && !wasMax) {
+                /* Maximize: fit the monitor work area, remember restore size. */
+            } else if (!nowMax) {
+                if (W != af->lastNormalW || H != af->lastNormalH) af->userSized = true;
+            }
+            if (af->inSizeMove) p0_appframe_resize_mask_begin(af);
+            p0_appframe_apply_size(af, W, H);
+            if (!af->inSizeMove && slot > 0 && af->hasApp && (af->userSized || af->maximized) &&
+                af->contentW >= 320 && af->contentH >= 240)
+                p0ctl_notify_app_resized(af, af->contentW, af->contentH);
+            LOGF("[p0-freewin] WM_SIZE pkg=%s frame=%dx%d content=%dx%d userSized=%d max=%d\n",
+                 af->pkg.c_str(), af->frameW, af->frameH, af->contentW, af->contentH,
+                 af->userSized ? 1 : 0, af->maximized ? 1 : 0);
         }
         break;
     case WM_CLOSE:
@@ -4694,19 +5316,28 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         if (lp && _wcsicmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) InvalidateRect(h, nullptr, FALSE);
         break;
     case WM_SYSCOMMAND:
-        if ((wp & 0xFFF0) == SC_MAXIMIZE || (wp & 0xFFF0) == SC_SIZE) return 0;
+        /* Allow SC_MAXIMIZE / SC_RESTORE / SC_SIZE (free-size frames). */
         break;
     case WM_GETMINMAXINFO: {
-        /* Fixed size from creation geometry -- never from the current
-         * rect (while minimized that is the iconic rect, and clamping to
-         * it shrinks the restored window to a caption sliver). */
         auto* mmi = (MINMAXINFO*)lp;
-        const int fw = af->frameW > 0 ? af->frameW : 1280;
-        const int fh = af->frameH > 0 ? af->frameH : 776;
-        mmi->ptMaxSize.x = mmi->ptMaxTrackSize.x = fw;
-        mmi->ptMaxSize.y = mmi->ptMaxTrackSize.y = fh;
-        mmi->ptMinTrackSize.x = fw;
-        mmi->ptMinTrackSize.y = fh;
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            const int workW = mi.rcWork.right - mi.rcWork.left;
+            const int workH = mi.rcWork.bottom - mi.rcWork.top;
+            mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+            mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+            mmi->ptMaxSize.x = workW > 0 ? workW : 1280;
+            mmi->ptMaxSize.y = workH > 0 ? workH : 720;
+            mmi->ptMaxTrackSize.x = mmi->ptMaxSize.x;
+            mmi->ptMaxTrackSize.y = mmi->ptMaxSize.y;
+        } else {
+            mmi->ptMaxTrackSize.x = 4096;
+            mmi->ptMaxTrackSize.y = 4096;
+        }
+        mmi->ptMinTrackSize.x = 320;
+        mmi->ptMinTrackSize.y = 240 + capH;
         break;
     }
     case WM_DESTROY:
@@ -4937,6 +5568,17 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
                 hostW = h;
                 hostH = w;
             }
+            /* Free-size frame: the GL child's current client size is the
+             * target size (gfxstream letterboxes the pose frame in it), so
+             * the paint glue must not recreate the child back to pose size. */
+            std::lock_guard<std::mutex> lk(g_multiMx);
+            for (const P0MultiWin& e : g_multiWins) {
+                if (e.displayId == displayId && e.userSized && e.w >= 16 && e.h >= 16) {
+                    hostW = e.w;
+                    hostH = e.h;
+                    break;
+                }
+            }
         }
     }
     /* Pool/child windows are sized for the HOST content (e.g. 720x1280 for
@@ -4994,11 +5636,12 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
              displayId, cbHandle, (void*)hwnd, ok, w, h, (unsigned long long)n);
     }
     if (ok != 0) {
+        const int rslot = p0_slot_of_gfx((int)displayId);
+        if (p0_slot_valid(rslot)) g_p0SlotPaintSeq[rslot].fetch_add(1);
         /* Reveal only after the SECOND painted frame post-bind: the first
          * paint after a surface reset can present the clear color (the
          * grey-black flash), the second is real content. The frozen BMP
          * stays up until then (or the 450ms timer, whichever first). */
-        const int rslot = p0_slot_of_gfx((int)displayId);
         if (p0_slot_valid(rslot)) {
             P0AppFrame* raf = g_pendingRevealBySlot[rslot];
             if (raf && raf->revealPending && raf->glChild == hwnd && raf->frame) {
@@ -5800,6 +6443,16 @@ extern "C" int p0_gfx_host_init(void)
         return 0;
     }
     LOGF("[p0-gfx] init start\n");
+    if (const char* ds = getenv("P0_DISPLAY_SIZE")) {
+        int w = 0, h = 0;
+        if (sscanf(ds, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240 && w <= 4096 && h <= 4096) {
+            g_dispW = w;
+            g_dispH = h;
+            LOGF("[p0-gfx] P0_DISPLAY_SIZE=%s -> %dx%d\n", ds, g_dispW, g_dispH);
+        } else {
+            LOGF("[p0-gfx] invalid P0_DISPLAY_SIZE=%s (keep %dx%d)\n", ds, g_dispW, g_dispH);
+        }
+    }
     /* 官方模拟器是 per-monitor DPI aware：客户区尺寸就是物理像素，
      * 否则 Windows 缩放(125%/150%)会让 1280x720 的 blit 被再次拉伸。 */
     {
@@ -5879,9 +6532,12 @@ extern "C" int p0_gfx_host_init(void)
             gs, "stream_renderer_p0_main_sig");
         g_p0ResetMulti = (P0ResetMultiFn)(void*)GetProcAddress(
             gs, "stream_renderer_p0_reset_multi_surface");
-        LOGF("[p0-multi] exports paint=%p remove=%p capD=%p capM=%p\n",
+        g_p0SetLogicalSize = (P0SetLogicalSizeFn)(void*)GetProcAddress(
+            gs, "stream_renderer_p0_set_logical_size");
+        LOGF("[p0-multi] exports paint=%p remove=%p capD=%p capM=%p h3set=%p\n",
              (void*)g_p0PaintMulti, (void*)g_p0MultiRemove,
-             (void*)g_p0CaptureDisplay, (void*)g_p0CaptureMain);
+             (void*)g_p0CaptureDisplay, (void*)g_p0CaptureMain,
+             (void*)g_p0SetLogicalSize);
     } else {
         sRenderLib = gfxstream::initLibrary();
         LOGF("[p0-gfx] initLibrary(static) -> RenderLib %p\n", (void*)sRenderLib.get());

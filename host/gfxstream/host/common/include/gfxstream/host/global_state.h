@@ -68,6 +68,20 @@ class GlobalState {
 
     virtual void registerVulkanInstance(uint64_t id, std::string_view appName) const {}
     virtual void unregisterVulkanInstance(uint64_t id) const {}
+
+    // P0 H3: host-side logical output size override for a display (guest
+    // `wm size WxH -d N`).  When active, host composition targets a host-only
+    // WxH color buffer and the HWC layer rects are inverse-projected back to
+    // the logical coordinate space.  Implemented by FrameBuffer::Impl; default
+    // returns false so test/fake GlobalState implementations keep working.
+    virtual bool p0GetLogicalOverride(uint32_t displayId, uint32_t* width, uint32_t* height,
+                                      uint32_t* targetColorBuffer) {
+        (void)displayId;
+        (void)width;
+        (void)height;
+        (void)targetColorBuffer;
+        return false;
+    }
 };
 
 }  // namespace host

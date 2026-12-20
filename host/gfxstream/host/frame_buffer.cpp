@@ -646,6 +646,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void p0MainSigWanted(bool wanted);
     bool p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter);
     bool p0ResetMultiSurface(uintptr_t hwnd);
+    /* P0 H3: host-side logical output override. */
+    void p0SetLogicalSize(uint32_t displayId, uint32_t width, uint32_t height);
+    bool p0GetLogicalOverride(uint32_t displayId, uint32_t* width, uint32_t* height,
+                              uint32_t* targetColorBuffer) override;
     void setDisplayActiveConfig(int configId);
     int getDisplayConfigsCount();
     int getDisplayConfigsParam(int configId, EGLint param);
@@ -1156,6 +1160,16 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     };
     std::map<int, DisplayConfig> mDisplayConfigs;
     int mDisplayActiveConfigId = -1;
+
+    // P0 H3: displayId -> host-only logical target color buffer.
+    struct P0LogicalOverride {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t targetColorBuffer = 0;
+    };
+    std::mutex mP0LogicalMx;
+    std::mutex mP0LogicalSetMx;
+    std::map<uint32_t, P0LogicalOverride> mP0LogicalOverrides;
 
     std::unique_ptr<gl::EmulationGl> m_emulationGl;
 
@@ -4331,6 +4345,15 @@ int FrameBuffer::Impl::destroyDisplay(uint32_t displayId) {
 }
 
 int FrameBuffer::Impl::setDisplayColorBuffer(uint32_t displayId, uint32_t colorBuffer) {
+    uint32_t presentedBuffer = colorBuffer;
+    if (displayId != 0 && colorBuffer != 0) {
+        // P0 H3: host composition routed this display into a host-only logical
+        // WxH target; paint that buffer instead of the guest physical swapchain.
+        uint32_t ovW = 0, ovH = 0, ovCb = 0;
+        if (p0GetLogicalOverride(displayId, &ovW, &ovH, &ovCb) && ovCb != 0) {
+            presentedBuffer = ovCb;
+        }
+    }
     {
         /* Present-pipeline probe: this is where an external display's
          * new color buffer becomes current (rcSetDisplayColorBuffer and
@@ -4341,19 +4364,19 @@ int FrameBuffer::Impl::setDisplayColorBuffer(uint32_t displayId, uint32_t colorB
             long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             fprintf(stderr, "[p0-presstage] t=%lld stage=enq disp=%u cb=%u\n", tms,
-                    displayId, colorBuffer);
+                    displayId, presentedBuffer);
             fflush(stderr);
         }
     }
     int res = get_gfxstream_multi_display_operations().set_display_color_buffer(displayId,
-                                                                                colorBuffer);
-    if (res == 0 && displayId != 0 && colorBuffer != 0) {
+                                                                                presentedBuffer);
+    if (res == 0 && displayId != 0 && presentedBuffer != 0) {
         /* Paint promptly on the post thread instead of waiting for the
          * next main-display post to piggyback this display's paint. */
         Post paintCmd;
         paintCmd.cmd = PostCmd::PaintMultiDisplay;
         paintCmd.displayId = displayId;
-        paintCmd.cbHandle = colorBuffer;
+        paintCmd.cbHandle = presentedBuffer;
         sendPostWorkerCmd(std::move(paintCmd));
     }
     return res;
@@ -5349,6 +5372,72 @@ bool FrameBuffer::Impl::p0ResetMultiSurface(uintptr_t hwnd) {
     return m_displayGl->p0ResetMultiSurface(hwnd);
 }
 bool FrameBuffer::p0ResetMultiSurface(uintptr_t hwnd) { return mImpl->p0ResetMultiSurface(hwnd); }
+
+bool FrameBuffer::Impl::p0GetLogicalOverride(uint32_t displayId, uint32_t* width, uint32_t* height,
+                                             uint32_t* targetColorBuffer) {
+    std::lock_guard<std::mutex> lk(mP0LogicalMx);
+    auto it = mP0LogicalOverrides.find(displayId);
+    if (it == mP0LogicalOverrides.end()) return false;
+    const P0LogicalOverride& o = it->second;
+    if (!o.width || !o.height || !o.targetColorBuffer) return false;
+    if (width) *width = o.width;
+    if (height) *height = o.height;
+    if (targetColorBuffer) *targetColorBuffer = o.targetColorBuffer;
+    return true;
+}
+
+void FrameBuffer::Impl::p0SetLogicalSize(uint32_t displayId, uint32_t width, uint32_t height) {
+    if (displayId == 0) return;
+    std::lock_guard<std::mutex> setLk(mP0LogicalSetMx);
+    const bool clear = (width == 0 || height == 0);
+    if (!clear && (width < 16 || width > 4096 || height < 16 || height > 4096)) return;
+
+    uint32_t oldCb = 0;
+    if (!clear) {
+        uint32_t curW = 0, curH = 0, curCb = 0;
+        if (p0GetLogicalOverride(displayId, &curW, &curH, &curCb) && curW == width &&
+            curH == height && curCb != 0) {
+            return;
+        }
+        HandleType newCb = createColorBuffer((int)width, (int)height,
+                                             GfxstreamFormat::R8G8B8A8_UNORM);
+        if (!newCb) {
+            fprintf(stderr, "[p0-h3] set logical disp=%u %ux%u FAILED to create cb\n", displayId,
+                    width, height);
+            fflush(stderr);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mP0LogicalMx);
+            auto it = mP0LogicalOverrides.find(displayId);
+            if (it != mP0LogicalOverrides.end()) oldCb = it->second.targetColorBuffer;
+            mP0LogicalOverrides[displayId] = P0LogicalOverride{width, height, (uint32_t)newCb};
+        }
+        fprintf(stderr, "[p0-h3] set logical disp=%u %ux%u cb=%u old=%u\n", displayId, width,
+                height, (unsigned)newCb, oldCb);
+        fflush(stderr);
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(mP0LogicalMx);
+            auto it = mP0LogicalOverrides.find(displayId);
+            if (it != mP0LogicalOverrides.end()) {
+                oldCb = it->second.targetColorBuffer;
+                mP0LogicalOverrides.erase(it);
+            }
+        }
+        fprintf(stderr, "[p0-h3] clear logical disp=%u old=%u\n", displayId, oldCb);
+        fflush(stderr);
+    }
+    if (oldCb) {
+        AutoLock mutex(m_lock);
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        m_colorbuffers.erase(oldCb);
+    }
+}
+
+void FrameBuffer::p0SetLogicalSize(uint32_t displayId, uint32_t width, uint32_t height) {
+    mImpl->p0SetLogicalSize(displayId, width, height);
+}
 
 int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
 

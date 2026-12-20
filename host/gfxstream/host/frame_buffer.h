@@ -138,6 +138,9 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     void p0MainSigWanted(bool wanted);
     bool p0MainSigQuery(unsigned char* outSig576, float* outMean, int* outCounter);
     bool p0ResetMultiSurface(uintptr_t hwnd);
+    /* P0 H3: host-side logical output size override (guest wm size WxH -d N).
+     * w==0 or h==0 clears the override and restores the physical target. */
+    void p0SetLogicalSize(uint32_t displayId, uint32_t width, uint32_t height);
 
     // Return a pointer to the global instance. initialize() must be called
     // previously, or this will return NULL.
