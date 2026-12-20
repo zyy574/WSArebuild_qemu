@@ -56,7 +56,8 @@ public:
 
     bool Enum(std::vector<CtlWindow>& wins, int timeoutMs = 15000, std::vector<CtlApp>* apps = nullptr);
     bool SetApp(int dispGuest, const std::string& title, const std::string& icoPath, const std::string& pkg = "",
-                bool holdReveal = false);
+                bool holdReveal = false, int* outW = nullptr, int* outH = nullptr,
+                int* outNativeW = nullptr, int* outNativeH = nullptr, bool* outUserSized = nullptr);
     bool ClearApp(const std::string& pkg, int dispGuest);
     bool SnapshotApp(const std::string& pkg, int dispGuest, const std::string& bmpPath);
     bool ShowApp(const std::string& pkg, int dispGuest);

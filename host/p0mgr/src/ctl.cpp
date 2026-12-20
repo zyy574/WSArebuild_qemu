@@ -125,7 +125,8 @@ bool CtlClient::Enum(std::vector<CtlWindow>& wins, int timeoutMs, std::vector<Ct
 }
 
 bool CtlClient::SetApp(int dispGuest, const std::string& title, const std::string& icoPath, const std::string& pkg,
-                       bool holdReveal) {
+                       bool holdReveal, int* outW, int* outH, int* outNativeW, int* outNativeH,
+                       bool* outUserSized) {
     Json req = Json::Obj();
     req.set("cmd", Json::Str("SET_APP"));
     req.set("dispGuest", Json::Num(dispGuest));
@@ -135,7 +136,13 @@ bool CtlClient::SetApp(int dispGuest, const std::string& title, const std::strin
     if (!pkg.empty()) req.set("pkg", Json::Str(pkg));  /* per-app taskbar identity (AUMID) on the QEMU side */
     Json resp;
     if (!Request(req, resp)) return false;
-    return resp["ok"].asBool(false);
+    if (!resp["ok"].asBool(false)) return false;
+    if (outW) *outW = (int)resp["w"].asNum(0);
+    if (outH) *outH = (int)resp["h"].asNum(0);
+    if (outNativeW) *outNativeW = (int)resp["nativeW"].asNum(0);
+    if (outNativeH) *outNativeH = (int)resp["nativeH"].asNum(0);
+    if (outUserSized) *outUserSized = resp["userSized"].asBool(false);
+    return true;
 }
 
 bool CtlClient::ClearApp(const std::string& pkg, int dispGuest) {

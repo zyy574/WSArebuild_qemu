@@ -554,6 +554,7 @@ void Engine::ClearAppStates() {
         dispPowerOn_.clear();  /* guest restarted: displays power up ON by default */
         winMin_.clear();
         compatApplied_.clear();
+        h3GuestSize_.clear();
         fixedOrientationActive_ = false;
         for (auto& kv : state_) kv.second = AppRuntime{};
     }
@@ -949,6 +950,7 @@ void Engine::Handle(const Task& t) {
             bool maskReady = false, maskCancel = false;
             if (wmOk) hostOk = ctl_.SetLogicalSize(disp, w, h);
             if (wmOk && hostOk) {
+                h3GuestSize_[disp] = {w, h};
                 /* QEMU keeps the drag mask until the resized child presents
                  * fresh frames (app relayout complete), then releases it. */
                 maskReady = ctl_.ResizeMaskReady(disp, w, h, pkg);
@@ -2670,6 +2672,54 @@ bool Engine::SetWindowMinimized(int disp, bool minimized) {
     return true;
 }
 
+bool Engine::ResetDisplayLogicalSize(int disp) {
+    if (disp <= 0 || !IsManagedScreen(disp) || !fixedOrientationActive_) return false;
+    auto it = h3GuestSize_.find(disp);
+    if (it != h3GuestSize_.end() && it->second.first == 0 && it->second.second == 0) return true;
+    if (!ready_ || !serial_.alive()) return false;
+    std::string out = serial_.Run(
+        SuPrefix() + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size reset -d " + std::to_string(disp) + "\"",
+        10000, true, 0);
+    h3GuestSize_[disp] = {0, 0};
+    Logf("H3 size reset disp=%d out=[%s]", disp, out.c_str());
+    return true;
+}
+
+bool Engine::ApplyFrameLogicalSize(int disp, int w, int h, int nativeW, int nativeH, bool userSized) {
+    if (disp <= 0 || !IsManagedScreen(disp) || !fixedOrientationActive_) return false;
+    if (!ready_ || !serial_.alive()) return false;
+    const bool valid = w >= 240 && h >= 240 && w <= 4096 && h <= 4096;
+    const bool sameAsNative = nativeW > 0 && nativeH > 0 && w == nativeW && h == nativeH;
+    const bool wantOverride = userSized && valid && !sameAsNative;
+    if (!wantOverride) return ResetDisplayLogicalSize(disp);
+    const std::string sz = std::to_string(w) + "x" + std::to_string(h);
+    const std::string setOut = serial_.Run(
+        SuPrefix() + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size " + sz + " -d " +
+            std::to_string(disp) + "\"",
+        15000, true, 0);
+    const std::string getOut =
+        serial_.Run(SuPrefix() + " wm size -d " + std::to_string(disp), 10000, true, 0);
+    const bool wmOk = getOut.find("Override size: " + sz) != std::string::npos;
+    const bool hostOk = wmOk && ctl_.SetLogicalSize(disp, w, h);
+    if (wmOk && hostOk) {
+        h3GuestSize_[disp] = {w, h};
+        Logf("H3 size bind disp=%d %s ok=1", disp, sz.c_str());
+        return true;
+    }
+    Logf("H3 size bind disp=%d %s wm_ok=%d host_ok=%d get=[%s] set=[%s]", disp, sz.c_str(), wmOk ? 1 : 0,
+         hostOk ? 1 : 0, getOut.c_str(), setOut.c_str());
+    return false;
+}
+
+bool Engine::BindApp(int disp, const std::string& title, const std::string& ico, const std::string& pkg,
+                     bool holdReveal) {
+    int w = 0, h = 0, nw = 0, nh = 0;
+    bool userSized = false;
+    if (!ctl_.SetApp(disp, title, ico, pkg, holdReveal, &w, &h, &nw, &nh, &userSized)) return false;
+    ApplyFrameLogicalSize(disp, w, h, nw, nh, userSized);
+    return true;
+}
+
 bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail) {
     std::string label;
     std::string component;
@@ -2695,7 +2745,7 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
      * guest top is confirmed and revealed -- clicks in between would
      * land in the previous app still showing on this display. */
     ctl_.InputGate(disp, true);
-    if (!ctl_.SetApp(disp, title, ico, pkg, true)) {  /* binds the screen GL into the app's frame + shows it */
+    if (!BindApp(disp, title, ico, pkg, true)) {  /* binds the screen GL into the app's frame + shows it */
         /* §35: a failed bind must NOT proceed to am start -- the guest
          * top then confirms "Live" while no host window ever appears
          * (the "manager says running, no window" symptom). Abort this
@@ -2762,6 +2812,7 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
          * reconcile rebinds its frame on the next cycle. */
         Logf("WAITSTART elsewhere-adopt pkg=%s wantDisp=%d topDisp=%d (no force-stop)", pkg.c_str(),
              disp, elsewhereDisp);
+        ResetDisplayLogicalSize(disp);
         ctl_.ClearApp(pkg, disp);
         if (elsewhereDisp >= 0) SetState(pkg, RunState::Live, elsewhereDisp);
         else SetState(pkg, preserveOnFail ? RunState::Snapshot : RunState::NotRunning, preserveOnFail ? disp : -1);
@@ -2774,11 +2825,14 @@ bool Engine::StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail
          * force-stop, no vanishing window. The evicted victim's guest
          * surface is stolen back by reconcile's PromoteSnapshot. */
         Logf("WAITSTART never pkg=%s disp=%d (preserve snapshot, no force-stop)", pkg.c_str(), disp);
+        ResetDisplayLogicalSize(disp);
+        ctl_.SetLogicalSize(disp, 0, 0);
         ctl_.CancelReveal(pkg, disp); /* §47: stop QEMU pending reveal/timers; frozen BMP stays */
         SetState(pkg, RunState::Snapshot, disp);
         return false;
     }
     // Fresh-start rollback (unchanged): close frame + force-stop + state rollback
+    ResetDisplayLogicalSize(disp);
     ctl_.ClearApp(pkg, disp);
     ForceStopPkg(pkg);
     SetState(pkg, RunState::NotRunning, -1);
@@ -2877,11 +2931,12 @@ void Engine::PromoteSnapshot(const std::string& pkg) {
     /* Rebind the GL surface into this app's own frame (it became top in
      * the guest by itself, e.g. the occupant above it exited). */
     ctl_.InputGate(disp, true); /* §36: gate across the rebind */
-    if (!ctl_.SetApp(disp, TitleOf(pkg), WideToUtf8(IcoOf(pkg)), pkg)) {
+    if (!BindApp(disp, TitleOf(pkg), WideToUtf8(IcoOf(pkg)), pkg, true)) {
         Logf("PROMOTE SetApp failed pkg=%s disp=%d（保持快照，下轮对账重试）", pkg.c_str(), disp);
         ctl_.InputGate(disp, false);
         return;
     }
+    ctl_.RevealApp(pkg, disp);
     ctl_.InputGate(disp, false);
     ActivateApp(pkg);
     SetState(pkg, RunState::Live, disp);
@@ -2985,7 +3040,12 @@ void Engine::DoClose(const std::string& pkg, const char* reason) {
     /* D is triggered only by a user-closed app window (TaskKind::Close
      * passes reason="user"), timed after force-stop has completed. */
     if (reason && strcmp(reason, "user") == 0) ScheduleDropCache(pkg);
-    if (disp >= 0) ctl_.ClearApp(pkg, disp);
+    if (disp >= 0) {
+        /* H3 override is per display: closing the owner must return the
+         * display to native logical size so the next app never inherits it. */
+        ResetDisplayLogicalSize(disp);
+        ctl_.ClearApp(pkg, disp);
+    }
     {
         std::lock_guard<std::mutex> g(mu_);
         auto it = snaps_.find(pkg);
@@ -3119,7 +3179,7 @@ bool Engine::SwitchKeepOwner(int disp, const std::string& owner, const std::stri
         return !overBudget();
     }
     std::string label = TitleOf(topPkg);
-    if (!ctl_.SetApp(free, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
+    if (!BindApp(free, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
                      topPkg)) {
         /* task 已经挪走，下一轮 phase 3 会把它接管到这块屏上；别再抢原窗口。 */
         Logf("RECON switch new-window bind failed pkg=%s disp=%d（下轮 adopt 重试）", topPkg.c_str(),
@@ -3232,7 +3292,7 @@ bool Engine::Reconcile() {
             /* Guest moved this live task across displays: rebind here;
              * SetState's owner cleanup drops its old display entry. */
             SetDisplayPower(disp, true);
-            if (!ctl_.SetApp(disp, TitleOf(topPkg), WideToUtf8(IcoOf(topPkg)), topPkg)) {
+            if (!BindApp(disp, TitleOf(topPkg), WideToUtf8(IcoOf(topPkg)), topPkg)) {
                 Logf("RECON rebind failed pkg=%s disp=%d（下轮对账重试）", topPkg.c_str(), disp);
                 continue;
             }
@@ -3241,7 +3301,7 @@ bool Engine::Reconcile() {
             std::string label = TitleOf(topPkg);
             Logf("ADOPT pkg=%s disp=%d（guest 已在跑，接管）", topPkg.c_str(), disp);
             SetDisplayPower(disp, true);
-            if (!ctl_.SetApp(disp, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
+            if (!BindApp(disp, label.empty() ? topPkg : label, WideToUtf8(CatalogStore::IcoPath(topPkg)),
                              topPkg)) {
                 Logf("ADOPT SetApp failed pkg=%s disp=%d（下轮对账重试）", topPkg.c_str(), disp);
                 continue;
@@ -3378,7 +3438,7 @@ bool Engine::Reconcile() {
         }
         Logf("ADOPT pkg=%s disp=%d（guest 已在跑，接管）", pkg.c_str(), disp);
         SetDisplayPower(disp, true);
-        if (!ctl_.SetApp(disp, label.empty() ? pkg : label, WideToUtf8(CatalogStore::IcoPath(pkg)), pkg)) {
+        if (!BindApp(disp, label.empty() ? pkg : label, WideToUtf8(CatalogStore::IcoPath(pkg)), pkg)) {
             Logf("ADOPT SetApp failed pkg=%s disp=%d（下轮对账重试）", pkg.c_str(), disp);
             continue;
         }

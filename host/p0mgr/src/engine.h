@@ -169,6 +169,13 @@ private:
     void DoLaunch(const std::string& pkg);
     void DoClose(const std::string& pkg, const char* reason);
     bool StartOnScreen(const std::string& pkg, int disp, bool preserveOnFail);
+    /* P0 H3: every SET_APP bind goes through here so the per-display guest
+     * logical size and host override always match the bound app frame's own
+     * geometry (and never inherit a previous owner's override). */
+    bool BindApp(int disp, const std::string& title, const std::string& ico, const std::string& pkg,
+                 bool holdReveal = false);
+    bool ApplyFrameLogicalSize(int disp, int w, int h, int nativeW, int nativeH, bool userSized);
+    bool ResetDisplayLogicalSize(int disp);
 bool SetDisplayPower(int disp, bool on); /* managed external display power on/off (guest SF skips OFF displays) */
     /* Host appframe minimized/restored: SF-only display power so the guest
      * activity stays resumed while SF/HWC stops composing that screen. */
@@ -286,6 +293,7 @@ std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display pow
     bool rotsSource_ = false;         /* true when rotsCache_ came from an AmHelper v4 scan */
     bool fixedOrientationActive_ = false; /* worker-only: attach confirmed ignore-orientation-request=true */
     std::set<std::string> compatApplied_; /* worker-only: pkgs already given OVERRIDE_ANY_ORIENTATION_TO_USER this instance */
+    std::map<int, std::pair<int, int>> h3GuestSize_; /* worker-only: applied guest wm size override per disp; {0,0}=native/reset */
 };
 
 }  // namespace p0

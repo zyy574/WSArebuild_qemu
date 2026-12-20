@@ -487,6 +487,26 @@ static const int kP0SlotGfx[P0_SLOT_COUNT] = {0, 6, 7, 8};
 static const int kP0SlotGuest[P0_SLOT_COUNT] = {0, 2, 3, 4};
 static bool p0_slot_valid(int slot) { return slot >= 0 && slot < P0_SLOT_COUNT; }
 
+/* P0 H3: drop the host logical-size override for a display slot.
+ * H3 override is per DISPLAY while app windows are per APP: binding a new
+ * owner or clearing the old one must never inherit the previous owner's
+ * logical size (made newly launched apps render letterboxed / grey until
+ * the user dragged the window once). p0mgr re-applies the new frame's own
+ * geometry after SET_APP. */
+static void p0_clear_slot_logical(int slot)
+{
+    if (!p0_slot_valid(slot) || slot == 0) return;
+    const int w = g_p0LogicalW[slot].load();
+    const int h = g_p0LogicalH[slot].load();
+    if (w == 0 && h == 0) return;
+    if (g_p0SetLogicalSize) {
+        const int ok = g_p0SetLogicalSize((uint32_t)kP0SlotGfx[slot], 0, 0);
+        LOGF_ALWAYS("[p0-h3] clear logical slot=%d gfx=%d old=%dx%d ok=%d\n", slot, kP0SlotGfx[slot], w, h, ok);
+    }
+    g_p0LogicalW[slot].store(0);
+    g_p0LogicalH[slot].store(0);
+}
+
 static int p0_slot_of_guest(int dispGuest)
 {
     for (int i = 0; i < P0_SLOT_COUNT; i++) if (kP0SlotGuest[i] == dispGuest) return i;
@@ -561,6 +581,7 @@ struct P0AppFrame {
     int contentW = 1280, contentH = 720;
     int nativeW = 1280, nativeH = 720; /* default pose aspect / content size */
     bool userSized = false;            /* user dragged/maximized/free-resized this frame */
+    bool userGeom = false;             /* persisted/moved geometry exists for this app */
     bool maximized = false;
     int lastNormalW = 1280, lastNormalH = 776; /* last non-maximized window rect size */
     int lastLogicalW = 0, lastLogicalH = 0;   /* P0 H3 last committed logical size */
@@ -941,7 +962,12 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
                 g_appState[slot].hasApp = true;
                 wcsncpy_s(g_appState[slot].title, wt.c_str(), _TRUNCATE);
                 p0_appframe_bind(af, slot, (int)dg, holdReveal != 0);
-                req->reply = "{\"ok\":true}";
+                char sbuf[192];
+                snprintf(sbuf, sizeof(sbuf),
+                         "{\"ok\":true,\"w\":%d,\"h\":%d,\"nativeW\":%d,\"nativeH\":%d,\"userSized\":%s}",
+                         af->contentW, af->contentH, af->nativeW, af->nativeH,
+                         af->userSized ? "true" : "false");
+                req->reply = sbuf;
             } else {
                 req->reply = p0ctl_err("app frame create failed");
             }
@@ -954,6 +980,7 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
                 p0_appframe_clear(af);
                 if (p0_slot_valid(s2)) g_appState[s2].hasApp = false;
             }
+            if (slot > 0) p0_clear_slot_logical(slot);
             req->reply = "{\"ok\":true}";
         } else if (cmd == "SHOW") {
             std::string pkgStr;
@@ -3989,18 +4016,223 @@ static void p0_appframe_apply_icon(P0AppFrame* af, const std::string& iconPath)
     }
 }
 
+/* ---- H3 per-app window geometry memory --------------------------------
+ * Persisted per package in a small tab-separated text file.  We store the
+ * normal frame top-left, content size, caption height and the work area it
+ * was saved against, so a saved layout scales proportionally when the host
+ * display resolution changes.  Defaults (no entry) are a 9:16 portrait
+ * window sized from the current work area and cascade-offset per window. */
+struct P0WinGeomState {
+    int x = 0, y = 0;      /* frame top-left in screen pixels */
+    int cw = 0, ch = 0;    /* content size (frameH = ch + capH) */
+    int capH = 0;
+    int wx = 0, wy = 0, ww = 0, wh = 0; /* work area when saved */
+};
+static std::map<std::string, P0WinGeomState> g_winGeomStates;
+static bool g_winGeomLoaded = false;
+static int g_cascadeIndex = 0;
+
+static std::string p0_win_state_path()
+{
+    const char* env = getenv("P0_WINDOW_STATE");
+    if (env && *env) return std::string(env);
+    char buf[MAX_PATH] = {};
+    _snprintf(buf, sizeof(buf) - 1, "%s/window-state.txt", p0_log_dir());
+    return std::string(buf);
+}
+
+static void p0_win_state_load()
+{
+    if (g_winGeomLoaded) return;
+    g_winGeomLoaded = true;
+    FILE* f = fopen(p0_win_state_path().c_str(), "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        char pkg[256] = {};
+        P0WinGeomState s;
+        if (sscanf(line, "%255s %d %d %d %d %d %d %d %d %d", pkg, &s.x, &s.y, &s.cw, &s.ch,
+                   &s.capH, &s.wx, &s.wy, &s.ww, &s.wh) == 10 && pkg[0] && s.cw >= 120 &&
+            s.ch >= 120 && s.ww > 0 && s.wh > 0) {
+            g_winGeomStates[std::string(pkg)] = s;
+        }
+    }
+    fclose(f);
+}
+
+static void p0_win_state_save()
+{
+    const std::string path = p0_win_state_path();
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "w");
+    if (!f) return;
+    fprintf(f, "# p0 window geometry: pkg x y contentW contentH capH workX workY workW workH\n");
+    for (const auto& kv : g_winGeomStates) {
+        const P0WinGeomState& s = kv.second;
+        fprintf(f, "%s %d %d %d %d %d %d %d %d %d\n", kv.first.c_str(), s.x, s.y, s.cw, s.ch,
+                s.capH, s.wx, s.wy, s.ww, s.wh);
+    }
+    fclose(f);
+    MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+static void p0_work_area_primary(RECT* out)
+{
+    out->left = 0;
+    out->top = 0;
+    out->right = 1280;
+    out->bottom = 720;
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) *out = mi.rcWork;
+}
+
+static void p0_work_area_at(POINT pt, RECT* out)
+{
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        *out = mi.rcWork;
+        return;
+    }
+    p0_work_area_primary(out);
+}
+
+static void p0_default_portrait_geom(const RECT& wa, int capH, int* x, int* y, int* cw, int* ch)
+{
+    const int waW = std::max(1, (int)(wa.right - wa.left));
+    const int waH = std::max(1, (int)(wa.bottom - wa.top));
+    double h = (double)waH * 0.80;
+    double w = h * 9.0 / 16.0;
+    if (w > (double)waW * 0.46) {
+        w = (double)waW * 0.46;
+        h = w * 16.0 / 9.0;
+    }
+    int nw = (int)lround(w);
+    int nh = (int)lround(h);
+    nw = std::max(320, std::min(nw, waW));
+    nh = std::max(240, std::min(nh, std::max(240, waH - capH)));
+    const int frameH = nh + capH;
+    const int baseX = wa.left + (waW - nw) / 2;
+    const int baseY = wa.top + (waH - frameH) / 2;
+    const int idx = g_cascadeIndex++ % 8;
+    int fx = baseX + idx * 36;
+    int fy = baseY + idx * 32;
+    if (fx + nw > wa.right) fx = wa.left + ((idx * 36) % std::max(1, waW - nw));
+    if (fy + frameH > wa.bottom) fy = wa.top + ((idx * 32) % std::max(1, waH - frameH));
+    fx = std::max((int)wa.left, std::min(fx, (int)wa.right - nw));
+    fy = std::max((int)wa.top, std::min(fy, (int)wa.bottom - frameH));
+    *x = fx;
+    *y = fy;
+    *cw = nw;
+    *ch = nh;
+}
+
+static void p0_saved_geom_adapt(const P0WinGeomState& s, const RECT& wa, int capH, int* x, int* y,
+                                int* cw, int* ch)
+{
+    const int waW = std::max(1, (int)(wa.right - wa.left));
+    const int waH = std::max(1, (int)(wa.bottom - wa.top));
+    const double sx = (double)waW / (double)s.ww;
+    const double sy = (double)waH / (double)s.wh;
+    const double sc = std::min(sx, sy);
+    int nw = std::max(320, (int)lround((double)s.cw * sc));
+    int nh = std::max(240, (int)lround((double)s.ch * sc));
+    nw = std::min(nw, waW);
+    nh = std::min(nh, std::max(240, waH - capH));
+    const int frameH = nh + capH;
+    const double oldFrameH = (double)s.ch + (s.capH > 0 ? s.capH : capH);
+    const double cx = ((double)s.x + (double)s.cw * 0.5 - (double)s.wx) / (double)s.ww;
+    const double cy = ((double)s.y + oldFrameH * 0.5 - (double)s.wy) / (double)s.wh;
+    int fx = wa.left + (int)lround(cx * (double)waW) - nw / 2;
+    int fy = wa.top + (int)lround(cy * (double)waH) - frameH / 2;
+    fx = std::max((int)wa.left, std::min(fx, (int)wa.right - nw));
+    fy = std::max((int)wa.top, std::min(fy, (int)wa.bottom - frameH));
+    *x = fx;
+    *y = fy;
+    *cw = nw;
+    *ch = nh;
+}
+
+static void p0_appframe_save_geom(P0AppFrame* af)
+{
+    if (!af || !af->frame || af->pkg.empty()) return;
+    if (!af->userGeom) return;
+    if (af->loading) return;
+    int cw = af->contentW;
+    int ch = af->contentH;
+    int x = 0, y = 0;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (GetWindowPlacement(af->frame, &wp)) {
+        x = wp.rcNormalPosition.left;
+        y = wp.rcNormalPosition.top;
+        if (af->maximized) {
+            cw = af->lastNormalW;
+            ch = af->lastNormalH - af->capH;
+        } else if (!af->inSizeMove && !IsIconic(af->frame)) {
+            RECT wr{};
+            if (GetWindowRect(af->frame, &wr)) {
+                x = wr.left;
+                y = wr.top;
+            }
+        }
+    }
+    if (cw < 120 || ch < 120) return;
+    const int capH = af->capH > 0 ? af->capH : 36;
+    RECT wa{};
+    POINT center{x + cw / 2, y + ch / 2};
+    p0_work_area_at(center, &wa);
+    P0WinGeomState s;
+    s.x = x;
+    s.y = y;
+    s.cw = cw;
+    s.ch = ch;
+    s.capH = capH;
+    s.wx = wa.left;
+    s.wy = wa.top;
+    s.ww = wa.right - wa.left;
+    s.wh = wa.bottom - wa.top;
+    g_winGeomStates[af->pkg] = s;
+    af->userGeom = true;
+    p0_win_state_save();
+    LOGF_ALWAYS("[p0-freewin] geom save pkg=%s x=%d y=%d content=%dx%d work=%dx%d\n",
+                af->pkg.c_str(), x, y, cw, ch, s.ww, s.wh);
+}
+
 static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int dispGuest)
 {
     if (P0AppFrame* af = p0_appframe_find(pkg)) return af;
     int cw = 1280, ch = 720;
     p0_screen_native_size(slot, &cw, &ch);
-    /* Every app window starts at the same cascade spot (slightly offset
-     * per app), regardless of which screen it was first bound to --
-     * windows belong to apps, not to screens. */
-    const int cidx = (int)g_appFrames.size() % 10;
-    const int x = 60 + cidx * 28, y = 60 + cidx * 28;
-    p0_caption_compute(slot, {x, y});
-    const int capH = g_capH[slot];
+    p0_win_state_load();
+    const int capSlot = p0_slot_valid(slot) ? slot : 1;
+    RECT wa{};
+    p0_work_area_primary(&wa);
+    int x = 60, y = 60;
+    bool restored = false;
+    auto sit = g_winGeomStates.find(pkg);
+    if (sit != g_winGeomStates.end() && sit->second.ww > 0 && sit->second.wh > 0) {
+        const P0WinGeomState& s = sit->second;
+        POINT savedCenter{s.x + s.cw / 2, s.y + s.ch / 2};
+        p0_work_area_at(savedCenter, &wa);
+    }
+    POINT capAnchor{wa.left + (wa.right - wa.left) / 2, wa.top + (wa.bottom - wa.top) / 2};
+    p0_caption_compute(capSlot, capAnchor);
+    const int capH = g_capH[capSlot] > 0 ? g_capH[capSlot] : 36;
+    if (sit != g_winGeomStates.end() && sit->second.ww > 0 && sit->second.wh > 0) {
+        p0_saved_geom_adapt(sit->second, wa, capH, &x, &y, &cw, &ch);
+        restored = true;
+    } else {
+        p0_default_portrait_geom(wa, capH, &x, &y, &cw, &ch);
+    }
+    /* Recompute caption metrics for the final monitor/position. */
+    POINT at{x, y};
+    p0_caption_compute(capSlot, at);
+    const int finalCapH = g_capH[capSlot] > 0 ? g_capH[capSlot] : capH;
     {
         static bool s_reg = false;
         if (!s_reg) {
@@ -4019,21 +4251,25 @@ static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int disp
     af->pkg = pkg;
     af->slot = slot;
     af->dispGuest = dispGuest;
-    af->capH = g_capH[slot];
-    af->btnW = g_capBtnW[slot];
-    af->dpi = g_capDpi[slot];
+    af->capH = finalCapH;
+    af->btnW = g_capBtnW[capSlot];
+    af->dpi = g_capDpi[capSlot];
     af->contentW = cw;
     af->contentH = ch;
     af->nativeW = cw;
     af->nativeH = ch;
     af->frameW = cw;
-    af->frameH = ch + capH;
+    af->frameH = ch + finalCapH;
     af->lastNormalW = af->frameW;
     af->lastNormalH = af->frameH;
+    /* Portrait default / remembered geometry is a non-native logical size;
+     * expose it as user-sized so p0mgr's H3 bind syncs wm size before start. */
+    af->userSized = true;
+    af->userGeom = restored;
     HWND f = CreateWindowExW(WS_EX_APPWINDOW, L"P0AppFrame", L"",
                              WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
                                  WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y,
-                             cw, ch + capH, nullptr, nullptr, GetModuleHandleW(nullptr), af);
+                             cw, ch + finalCapH, nullptr, nullptr, GetModuleHandleW(nullptr), af);
     if (!f) {
         LOGF("[p0-appframe] create failed pkg=%s err=%lu\n", pkg.c_str(), (unsigned long)GetLastError());
         delete af;
@@ -4250,6 +4486,7 @@ static void p0_appframe_bind(P0AppFrame* af, int slot, int dispGuest, bool holdR
 {
     if (!af || !af->frame || !p0_slot_valid(slot)) return;
     if (slot == 0 && g_mainShielded) return; /* task 2: main screen never binds an app */
+    if (slot > 0) p0_clear_slot_logical(slot); /* H3 override is per display, never inherit old owner */
     HWND child = p0_screen_gl_child(slot);
     if (P0AppFrame* prev = g_screenOwnerFrame[slot]) {
         if (prev != af) {
@@ -4595,6 +4832,7 @@ static bool p0_freeze_tail(P0AppFrame* af, int slot)
 static void p0_appframe_clear(P0AppFrame* af)
 {
     if (!af || !af->frame) return;
+    p0_appframe_save_geom(af);
     p0_appframe_resize_mask_clear(af, false, "clear");
     af->revealPending = false;
     af->holdReveal = false;
@@ -4613,6 +4851,7 @@ static void p0_appframe_clear(P0AppFrame* af)
         af->glChild = nullptr;
         if (g_screenOwnerFrame[af->slot] == af) g_screenOwnerFrame[af->slot] = nullptr;
     }
+    if (p0_slot_valid(af->slot)) p0_clear_slot_logical(af->slot);
     af->hasApp = false;
     af->frozen = false;
     af->maskFrozen = false;
@@ -4844,21 +5083,20 @@ static bool p0_loading_create(const std::string& pkg, const std::string& title, 
     wcsncpy_s(af->title, wt.c_str(), _TRUNCATE);
     SetWindowTextW(af->frame, wt.c_str());
     p0_appframe_apply_icon(af, icon.c_str());
-    RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    static int s_loadingIndex = 0;
-    const int idx = s_loadingIndex++;
-    int x = wa.left + ((wa.right - wa.left) - af->frameW) / 2;
-    int y = wa.top + ((wa.bottom - wa.top) - af->frameH) / 2;
-    if (idx > 0) {
-        const int off = (idx % 8) * 36;
-        x += off;
-        y += off;
+    /* p0_appframe_ensure already applied remembered/default geometry
+     * (position + portrait size); loading must not re-center and discard
+     * the saved position. */
+    RECT wr{};
+    if (!GetWindowRect(af->frame, &wr)) {
+        RECT wa{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        wr.left = wa.left + ((wa.right - wa.left) - af->frameW) / 2;
+        wr.top = wa.top + ((wa.bottom - wa.top) - af->frameH) / 2;
+        wr.right = wr.left + af->frameW;
+        wr.bottom = wr.top + af->frameH;
     }
-    if (x < wa.left) x = wa.left;
-    if (y < wa.top) y = wa.top;
-    if (x + af->frameW > wa.right) x = wa.left + 20;
-    if (y + af->frameH > wa.bottom) y = wa.top + 20;
+    const int x = wr.left;
+    const int y = wr.top;
     af->loadStartTick = GetTickCount64();
     /* Position while still hidden, then show + paint synchronously so the
      * very first composited frame is already the complete loading screen
@@ -5058,7 +5296,10 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
         return 0;
     case WM_EXITSIZEMOVE: {
         af->inSizeMove = false;
-        if (!IsZoomed(h)) af->userSized = true;
+        if (!IsZoomed(h)) {
+            af->userSized = true;
+            af->userGeom = true;
+        }
         bool notified = false;
         if (af->resizeMask) af->resizeExitTick = GetTickCount64();
         if (slot > 0 && af->hasApp && af->contentW >= 320 && af->contentH >= 240)
@@ -5068,6 +5309,8 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
              * release the mask right away. */
             p0_appframe_resize_mask_clear(af, true, "no-size-change");
         }
+        /* Persist user move/resize only after the modal loop commits it. */
+        p0_appframe_save_geom(af);
         LOGF("[p0-freewin] exit-size pkg=%s frame=%dx%d content=%dx%d userSized=%d\n",
              af->pkg.c_str(), af->frameW, af->frameH, af->contentW, af->contentH,
              af->userSized ? 1 : 0);
@@ -5283,6 +5526,7 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
     case WM_CLOSE:
         /* Same window keeps its identity: hide + tell the manager (which
          * force-stops and clears). The frame object lives on. */
+        p0_appframe_save_geom(af);
         p0ctl_notify_close_app(af);
         ShowWindow(h, SW_HIDE);
         return 0;

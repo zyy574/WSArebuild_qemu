@@ -30,7 +30,12 @@ public class P0HostIme extends InputMethodService {
     private static final int PORT = 17001;
     private static final int MAX_FRAME = 65536;
 
-    private final Handler mMain = new Handler(Looper.getMainLooper());
+    private static final Handler sMain = new Handler(Looper.getMainLooper());
+    /** InputMethodService can be destroyed and recreated while this process
+     *  (and the static connection thread) stays alive.  The thread must
+     *  always commit through the *current* service instance; an old
+     *  instance's InputConnection is stale and silently drops text. */
+    private static volatile P0HostIme sInstance;
     private volatile Socket mSocket;
     private static volatile boolean sStop;
     private static final AtomicBoolean sStarted = new AtomicBoolean(false);
@@ -43,6 +48,8 @@ public class P0HostIme extends InputMethodService {
     @Override
     public void onCreate() {
         super.onCreate();
+        sInstance = this;
+        Log.i(TAG, "onCreate instance=0x" + Integer.toHexString(System.identityHashCode(this)));
         // Catalog service first: it must come up even when the 17001
         // connection thread is already running (early return below).
         // Wrapped so a catalog failure can never break the IME.
@@ -70,6 +77,10 @@ public class P0HostIme extends InputMethodService {
 
     @Override
     public void onDestroy() {
+        Log.i(TAG, "onDestroy instance=0x" + Integer.toHexString(System.identityHashCode(this)));
+        if (sInstance == this) {
+            sInstance = null;
+        }
         // Connection thread is process-lifetime (guarded by sStarted);
         // closing the socket here made a recreated service instance
         // kill the shared connection ("Socket closed" churn).
@@ -168,12 +179,18 @@ public class P0HostIme extends InputMethodService {
                 Log.w(TAG, "utf8 decode failed");
                 break;
             }
-            mMain.post(new Runnable() {
+            sMain.post(new Runnable() {
                 @Override
                 public void run() {
                     // Re-check: socket may have been replaced, but the
                     // text was valid when received; commit anyway.
-                    commit(text);
+                    // Always route through the live service instance.
+                    P0HostIme cur = sInstance;
+                    if (cur == null) {
+                        Log.w(TAG, "no active IME instance, dropping: " + text);
+                        return;
+                    }
+                    cur.commit(text);
                 }
             });
         }
