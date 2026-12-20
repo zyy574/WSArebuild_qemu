@@ -145,6 +145,69 @@ static void balloon_inflate_page(VirtIOBalloon *balloon,
     }
 }
 
+typedef struct BalloonInflateRange {
+    RAMBlock *rb;
+    ram_addr_t offset;
+} BalloonInflateRange;
+
+static int balloon_inflate_range_cmp(gconstpointer a, gconstpointer b)
+{
+    const BalloonInflateRange *ra = a;
+    const BalloonInflateRange *rb = b;
+    uintptr_t pa = (uintptr_t)ra->rb;
+    uintptr_t pb = (uintptr_t)rb->rb;
+
+    if (pa != pb) {
+        return pa < pb ? -1 : 1;
+    }
+    if (ra->offset != rb->offset) {
+        return ra->offset < rb->offset ? -1 : 1;
+    }
+    return 0;
+}
+
+/*
+ * mem-opt: coalesce adjacent 4 KiB balloon PFNs before discarding.
+ * A virtqueue element can describe up to a page of PFNs; sorting and merging
+ * contiguous runs turns hundreds of VirtualFree(MEM_DECOMMIT) calls into a
+ * handful of larger range discards on Windows and cuts host call overhead.
+ */
+static void balloon_inflate_range_list(GArray *ranges)
+{
+    BalloonInflateRange *cur;
+    RAMBlock *cur_rb;
+    ram_addr_t start;
+    size_t len;
+    guint i;
+
+    if (!ranges || ranges->len == 0) {
+        return;
+    }
+
+    g_array_sort(ranges, balloon_inflate_range_cmp);
+    cur = &g_array_index(ranges, BalloonInflateRange, 0);
+    cur_rb = cur->rb;
+    start = cur->offset;
+    len = BALLOON_PAGE_SIZE;
+
+    for (i = 1; i < ranges->len; i++) {
+        BalloonInflateRange *next = &g_array_index(ranges, BalloonInflateRange, i);
+
+        if (next->rb == cur_rb && next->offset == start + len) {
+            len += BALLOON_PAGE_SIZE;
+        } else if (next->rb == cur_rb && next->offset < start + len) {
+            /* duplicate PFN in the same queue element: ignore */
+            continue;
+        } else {
+            ram_block_discard_range(cur_rb, start, len);
+            cur_rb = next->rb;
+            start = next->offset;
+            len = BALLOON_PAGE_SIZE;
+        }
+    }
+    ram_block_discard_range(cur_rb, start, len);
+}
+
 static void balloon_deflate_page(VirtIOBalloon *balloon,
                                  MemoryRegion *mr, hwaddr mr_offset)
 {
@@ -397,6 +460,7 @@ static void virtio_balloon_handle_output(VirtIODevice *vdev, VirtQueue *vq)
 
     for (;;) {
         PartiallyBalloonedPage pbp = {};
+        GArray *inflate_ranges = NULL;
         size_t offset = 0;
         uint32_t pfn;
 
@@ -430,8 +494,29 @@ static void virtio_balloon_handle_output(VirtIODevice *vdev, VirtQueue *vq)
                                                pa);
             if (!virtio_balloon_inhibited()) {
                 if (vq == s->ivq) {
-                    balloon_inflate_page(s, section.mr,
-                                         section.offset_within_region, &pbp);
+                    void *addr = memory_region_get_ram_ptr(section.mr) +
+                                 section.offset_within_region;
+                    ram_addr_t rb_offset;
+                    RAMBlock *rb = qemu_ram_block_from_host(addr, false,
+                                                            &rb_offset);
+
+                    if (rb && qemu_ram_pagesize(rb) == BALLOON_PAGE_SIZE) {
+                        BalloonInflateRange range = {
+                            .rb = rb,
+                            .offset = rb_offset,
+                        };
+                        if (!inflate_ranges) {
+                            inflate_ranges =
+                                g_array_sized_new(FALSE, FALSE,
+                                                  sizeof(BalloonInflateRange),
+                                                  256);
+                        }
+                        g_array_append_val(inflate_ranges, range);
+                    } else {
+                        balloon_inflate_page(s, section.mr,
+                                             section.offset_within_region,
+                                             &pbp);
+                    }
                 } else if (vq == s->dvq) {
                     balloon_deflate_page(s, section.mr, section.offset_within_region);
                 } else {
@@ -441,6 +526,12 @@ static void virtio_balloon_handle_output(VirtIODevice *vdev, VirtQueue *vq)
             memory_region_unref(section.mr);
         }
 
+        if (inflate_ranges) {
+            if (!virtio_balloon_inhibited()) {
+                balloon_inflate_range_list(inflate_ranges);
+            }
+            g_array_free(inflate_ranges, TRUE);
+        }
         virtqueue_push(vq, elem, 0);
         virtio_notify(vdev, vq);
         g_free(elem);

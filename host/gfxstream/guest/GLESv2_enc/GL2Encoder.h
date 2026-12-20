@@ -18,6 +18,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ProgramBinary.pb.h"
@@ -139,6 +140,13 @@ public:
     bool    m_noHostError;
     gfxstream::guest::GLClientState *m_state;
     gfxstream::guest::GLSharedGroupPtr m_shared;
+
+    // Per-program reflection caches populated after a successful link.
+    // Names are those reported by GL_ACTIVE_UNIFORMS / GL_ACTIVE_ATTRIBUTES,
+    // so lookups for linked programs do not need a host round-trip.
+    std::unordered_map<GLuint, std::unordered_map<std::string, GLint>> m_uniformLocCache;
+    std::unordered_map<GLuint, std::unordered_map<std::string, GLint>> m_attribLocCache;
+
     GLenum  m_error;
 
     GLint *m_compressedTextureFormats;

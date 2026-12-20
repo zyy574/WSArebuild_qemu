@@ -27,13 +27,13 @@ namespace host {
 using IoResult = RenderChannel::IoResult;
 
 ChannelStream::ChannelStream(RenderChannelImpl* channel, size_t bufSize)
-    : IOStream(bufSize), mChannel(channel) {
-    mWriteBuffer.resize(bufSize);
+    : IOStream(bufSize), mChannel(channel), mInitialBufSize(bufSize) {
+    mWriteBuffer.resize_noinit(bufSize);
 }
 
 void* ChannelStream::allocBuffer(size_t minSize) {
     if (mWriteBuffer.size() < minSize) {
-        mWriteBuffer.resize(minSize);
+        mWriteBuffer.resize_noinit(minSize);
     }
     return mWriteBuffer.data();
 }
@@ -50,6 +50,11 @@ int ChannelStream::commitBuffer(size_t size) {
         mChannel->writeToGuest(
                 RenderChannel::Buffer(mWriteBuffer.data(), mWriteBuffer.data() + size));
     }
+    // IOStream::alloc() sizes the next buffer from m_bufsize. The write
+    // buffer is moved into the channel queue (or copied from inline storage),
+    // so retaining a large high-water mark here would make every subsequent
+    // small reply reallocate and zero-fill that large buffer.
+    m_bufsize = mInitialBufSize;
     return size;
 }
 

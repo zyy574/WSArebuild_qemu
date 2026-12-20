@@ -47,6 +47,7 @@ private:
     RenderChannel::Buffer mWriteBuffer;
     RenderChannel::Buffer mReadBuffer;
     size_t mReadBufferLeft = 0;
+    size_t mInitialBufSize = 0;
 };
 
 }  // namespace host

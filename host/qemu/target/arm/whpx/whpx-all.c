@@ -402,6 +402,61 @@ typedef BOOL (WINAPI *P0PFN_GetSystemCpuSetInformation)(
 typedef BOOL (WINAPI *P0PFN_SetThreadSelectedCpuSets)(
     HANDLE, const ULONG *, ULONG);
 
+/* P0 (ARM64 EcoQoS): mark this QEMU process as performance-sensitive by
+ * clearing ExecutionSpeed throttling on the process itself. This is a
+ * process attribute (SetProcessInformation/ProcessPowerThrottling), not a
+ * system power-plan/registry change, and is inherited by threads/vCPUs.
+ * Done once before the first vCPU runs. */
+typedef struct {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+} P0_POWER_THROTTLING_STATE;
+typedef BOOL (WINAPI *P0PFN_SetProcessInformation)(
+    HANDLE, int, LPVOID, DWORD);
+typedef BOOL (WINAPI *P0PFN_GetProcessInformation)(
+    HANDLE, int, LPVOID, DWORD);
+
+static void p0_whpx_disable_ecoqos(void)
+{
+    static bool s_done;
+    P0_POWER_THROTTLING_STATE st;
+    P0_POWER_THROTTLING_STATE got;
+    P0PFN_SetProcessInformation pSet;
+    P0PFN_GetProcessInformation pGet;
+    HMODULE k32;
+    BOOL ok = FALSE;
+    BOOL qok = FALSE;
+
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+    /* ProcessPowerThrottling == 4; struct version 1; EXECUTION_SPEED bit 0.
+     * StateMask=0 with ControlMask=1 opts out of EcoQoS throttling. */
+    st.Version = 1;
+    st.ControlMask = 1;
+    st.StateMask = 0;
+    got.Version = 0;
+    got.ControlMask = 0;
+    got.StateMask = 0;
+    k32 = GetModuleHandleW(L"kernel32.dll");
+    pSet = (P0PFN_SetProcessInformation)
+        (k32 ? (void *)GetProcAddress(k32, "SetProcessInformation") : NULL);
+    pGet = (P0PFN_GetProcessInformation)
+        (k32 ? (void *)GetProcAddress(k32, "GetProcessInformation") : NULL);
+    if (pSet) {
+        ok = pSet(GetCurrentProcess(), 4, &st, sizeof(st));
+    }
+    if (pGet) {
+        qok = pGet(GetCurrentProcess(), 4, &got, sizeof(got));
+    }
+    fprintf(stderr, "[p0-vcpu-ecoqos] opt_out ok=%d verify=%d control=0x%lx state=0x%lx\n",
+            (int)ok, (int)qok, (unsigned long)got.ControlMask,
+            (unsigned long)got.StateMask);
+    fflush(stderr);
+}
+
 static void p0_whpx_soft_bind_big(unsigned cpu_index)
 {
     static bool s_bound[128];
@@ -475,6 +530,7 @@ int whpx_vcpu_run(CPUState *cpu)
     int ret;
 
 #ifdef _WIN32
+    p0_whpx_disable_ecoqos();
     p0_whpx_soft_bind_big(cpu->cpu_index);
 #endif
 

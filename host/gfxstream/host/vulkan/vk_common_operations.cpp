@@ -439,6 +439,49 @@ void VkEmulation::StagingBuffer::destroy(VulkanDispatch* vk, VkDevice device) {
         vk->vkFreeMemory(device, mMemory, nullptr);
         mMemory = VK_NULL_HANDLE;
     }
+    mAllocationSize = 0;
+    mIsHostCoherent = false;
+}
+
+bool VkEmulation::ensureStagingBufferLocked(VkDeviceSize requiredSize) {
+    if (requiredSize == 0) {
+        return true;
+    }
+    if (requiredSize > kMaxStagingBufferSize) {
+        GFXSTREAM_ERROR("Staging buffer request %" PRIu64 " exceeds maximum %" PRIu64 ".",
+                        requiredSize, kMaxStagingBufferSize);
+        return false;
+    }
+    if (mStaging.mBuffer != VK_NULL_HANDLE && mStaging.mMappedPtr != nullptr &&
+        mStaging.mAllocationSize >= requiredSize) {
+        return true;
+    }
+
+    VkDeviceSize targetSize =
+        mStaging.mAllocationSize ? mStaging.mAllocationSize : kInitialStagingBufferSize;
+    while (targetSize < requiredSize && targetSize < kMaxStagingBufferSize) {
+        if (targetSize > kMaxStagingBufferSize / 2) {
+            targetSize = kMaxStagingBufferSize;
+        } else {
+            targetSize *= 2;
+        }
+    }
+
+    if (mStaging.mBuffer != VK_NULL_HANDLE || mStaging.mMemory != VK_NULL_HANDLE ||
+        mStaging.mMappedPtr != nullptr) {
+        mStaging.destroy(mDvk, mDevice);
+    }
+
+    if (!mStaging.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, targetSize)) {
+        GFXSTREAM_ERROR("Failed to allocate Vulkan staging buffer (%" PRIu64 " bytes).",
+                        targetSize);
+        mStaging.destroy(mDvk, mDevice);
+        return false;
+    }
+    GFXSTREAM_INFO("Vulkan staging buffer allocated: %" PRIu64
+                   " bytes (requested %" PRIu64 " bytes).",
+                   mStaging.mAllocationSize, requiredSize);
+    return true;
 }
 
 ExternalMemory::Mode VkEmulation::getExternalMemoryMode() const {
@@ -1680,13 +1723,8 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         emulation->mDeviceLostHelper.enableWithNvidiaDeviceDiagnosticCheckpoints();
     }
 
-    // Create a staging buffer for color buffer copy/update operations
-    if (!emulation->mStaging.create(dvk, emulation->mDevice,
-                                    &emulation->mDeviceInfo.memProps,
-                                    emulation->mDebugUtilsHelper,
-                                    kDefaultStagingBufferSize)) {
-        GFXSTREAM_FATAL("Failed: Could not allocate staging buffer for Vulkan emulation");
-    }
+    // Staging buffer is allocated lazily in ensureStagingBufferLocked() on first use and grows
+    // on demand up to kMaxStagingBufferSize (8 MiB initial -> ... -> 128 MiB max).
 
     emulation->mTransferQueueCommandBufferPool.resize(0);
 
@@ -3664,14 +3702,6 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector
         return false;
     }
 
-    if (transferInfo.stagingBufferCopySize > mStaging.mAllocationSize) {
-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, transfer size %" PRIu64
-                        " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, transferInfo.stagingBufferCopySize,
-                        mStaging.mAllocationSize);
-        return false;
-    }
-
     bytes->resize(transferInfo.stagingBufferCopySize);
 
     result = readColorBufferToBytesLocked(
@@ -3728,11 +3758,10 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
     VkDeviceSize bufferCopySize = transferInfo.stagingBufferCopySize;
     const std::vector<VkBufferImageCopy>& bufferImageCopies = transferInfo.bufferImageCopies;
 
-    const VkDeviceSize stagingBufferSize = mStaging.mAllocationSize;
-    if (bufferCopySize > stagingBufferSize) {
+    if (!ensureStagingBufferLocked(bufferCopySize)) {
         GFXSTREAM_ERROR("Failed to read ColorBuffer:%d, transfer size %" PRIu64
                         " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, bufferCopySize, stagingBufferSize);
+                        colorBufferHandle, bufferCopySize, mStaging.mAllocationSize);
         return false;
     }
 
@@ -4092,12 +4121,6 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
         return false;
     }
 
-    if (!mStaging.mMappedPtr) {
-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, staging buffer not mapped.",
-                        colorBufferHandle);
-        return false;
-    }
-
     // Check if we need to stage to GPU
     const int outBpp = (pixelsFormat == GfxstreamFormat::R8G8B8_UNORM) ? 3 : 4;
     const uint64_t outPixelsSize = (uint64_t)outBpp * (uint64_t)pixelsWidth * (uint64_t)pixelsHeight;
@@ -4131,10 +4154,10 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
                                              pixelsHeight, outPixels);
     }
 
-    // Verify the staging buffer is large enough for the scaled readback.
+    // Verify/allocate the staging buffer for the scaled readback.
     const VkDeviceSize requiredStagingSize =
         static_cast<VkDeviceSize>(pixelsWidth) * static_cast<VkDeviceSize>(pixelsHeight) * readbackBpp;
-    if (requiredStagingSize > mStaging.mAllocationSize) {
+    if (!ensureStagingBufferLocked(requiredStagingSize)) {
         GFXSTREAM_ERROR(
             "%s: Failed to read ColorBuffer:%u, transfer size %" PRIu64
             " too large for staging buffer size:%" PRIu64 ".",
@@ -4532,12 +4555,6 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
     }
 
     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
-    if (dstBufferSize > mStaging.mAllocationSize) {
-        GFXSTREAM_ERROR("Failed to clear ColorBuffer:%d, transfer size %" PRIu64
-                        " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, dstBufferSize, mStaging.mAllocationSize);
-        return false;
-    }
     const std::vector<uint8_t> clearData(dstBufferSize, 0);
     return updateColorBufferFromBytesLocked(
         colorBufferHandle, 0, 0, colorBufferInfo->imageCreateInfoShallow.extent.width,
@@ -4604,11 +4621,10 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
     const std::vector<VkBufferImageCopy>& bufferImageCopies = transferInfo.bufferImageCopies;
 
-    const VkDeviceSize stagingBufferSize = mStaging.mAllocationSize;
-    if (dstBufferSize > stagingBufferSize) {
+    if (!ensureStagingBufferLocked(dstBufferSize)) {
         GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, transfer size %" PRIu64
                         " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, dstBufferSize, stagingBufferSize);
+                        colorBufferHandle, dstBufferSize, mStaging.mAllocationSize);
         return false;
     }
 
@@ -5400,12 +5416,12 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
         return true;
     }
 
-    const auto& stagingBufferInfo = mStaging;
-    if (size > stagingBufferInfo.mAllocationSize) {
+    if (!ensureStagingBufferLocked(size)) {
         GFXSTREAM_ERROR("Failed to read from Buffer:%d, staging buffer too small.", bufferHandle);
         return false;
     }
 
+    const auto& stagingBufferInfo = mStaging;
     const VkCommandBufferBeginInfo beginInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .pNext = nullptr,
@@ -5504,12 +5520,12 @@ bool VkEmulation::updateBufferFromBytes(uint32_t bufferHandle, uint64_t offset, 
         return true;
     }
 
-    const auto& stagingBufferInfo = mStaging;
-    if (size > stagingBufferInfo.mAllocationSize) {
+    if (!ensureStagingBufferLocked(size)) {
         GFXSTREAM_ERROR("Failed to update Buffer:%d, staging buffer too small.", bufferHandle);
         return false;
     }
 
+    const auto& stagingBufferInfo = mStaging;
     const void* srcPtr = bytes;
     const void* srcPtrOffset =
         reinterpret_cast<const void*>(reinterpret_cast<const char*>(srcPtr) + offset);

@@ -4145,15 +4145,111 @@ int qemu_ram_foreach_block(RAMBlockIterFunc func, void *opaque)
  * Windows.  Access violations inside a RAMBlock are expected after a discard
  * (balloon inflate / free-page-reporting); commit the faulting host page as
  * zero-filled and retry the instruction.  Any other AV is left untouched.
+ *
+ * P0_VEH_CHUNK_KB (power of two, default 256): recommit this many KiB around
+ * the faulting page on the first access to a decommitted block.  P0_VEH_STATS_FILE
+ * (optional): append periodic discard/VEH counters every P0_VEH_STATS_MS ms.
  */
+static size_t qemu_ram_win32_veh_chunk = 256 * 1024;
+static char *qemu_ram_win32_veh_stats_file;
+static int qemu_ram_win32_veh_stats_ms = 2000;
+static gint64 qemu_ram_win32_veh_stats_start;
+static LONG CALLBACK qemu_ram_win32_commit_veh(PEXCEPTION_POINTERS ep);
+static volatile LONG64 qemu_ram_win32_discard_calls;
+static volatile LONG64 qemu_ram_win32_discard_bytes;
+static volatile LONG64 qemu_ram_win32_veh_faults;
+static volatile LONG64 qemu_ram_win32_veh_commit_bytes;
+static volatile LONG64 qemu_ram_win32_veh_commit_fails;
+
+static DWORD WINAPI qemu_ram_win32_veh_stats_thread(LPVOID arg)
+{
+    LONG64 last_dc = 0, last_db = 0, last_vf = 0, last_cb = 0;
+    FILE *f;
+
+    for (;;) {
+        LONG64 dc, db, vf, cb, cf;
+        double sec;
+
+        Sleep(qemu_ram_win32_veh_stats_ms);
+        dc = InterlockedCompareExchange64(&qemu_ram_win32_discard_calls, 0, 0);
+        db = InterlockedCompareExchange64(&qemu_ram_win32_discard_bytes, 0, 0);
+        vf = InterlockedCompareExchange64(&qemu_ram_win32_veh_faults, 0, 0);
+        cb = InterlockedCompareExchange64(&qemu_ram_win32_veh_commit_bytes, 0, 0);
+        cf = InterlockedCompareExchange64(&qemu_ram_win32_veh_commit_fails, 0, 0);
+        sec = (g_get_monotonic_time() - qemu_ram_win32_veh_stats_start) / 1000000.0;
+        f = g_fopen(qemu_ram_win32_veh_stats_file, "a");
+        if (f) {
+            fprintf(f,
+                    "[p0-veh] t=%.1f chunk_kb=%zu discard_calls=%lld discard_mb=%.1f "
+                    "veh_faults=%lld commit_mb=%.1f commit_fail=%lld "
+                    "d_discard=%lld d_discard_mb=%.1f d_faults=%lld d_commit_mb=%.1f\n",
+                    sec, qemu_ram_win32_veh_chunk / 1024,
+                    (long long)dc, (double)db / (1024 * 1024),
+                    (long long)vf, (double)cb / (1024 * 1024),
+                    (long long)cf,
+                    (long long)(dc - last_dc),
+                    (double)(db - last_db) / (1024 * 1024),
+                    (long long)(vf - last_vf),
+                    (double)(cb - last_cb) / (1024 * 1024));
+            fclose(f);
+        }
+        last_dc = dc;
+        last_db = db;
+        last_vf = vf;
+        last_cb = cb;
+    }
+    return 0;
+}
+
+static size_t qemu_ram_win32_parse_chunk(void)
+{
+    unsigned long kb = 256;
+    const char *s = g_getenv("P0_VEH_CHUNK_KB");
+
+    if (s && *s) {
+        char *end = NULL;
+        unsigned long v = strtoul(s, &end, 10);
+        if (end && *end == '\0' && v >= 4 && v <= 2048 &&
+            (v & (v - 1)) == 0) {
+            kb = v;
+        } else {
+            error_report("P0_VEH_CHUNK_KB ignored (want power-of-two KB 4..2048): %s",
+                         s);
+        }
+    }
+    return (size_t)kb * 1024;
+}
+
+static void qemu_ram_win32_ensure_veh(void)
+{
+    static LONG installed;
+    if (InterlockedCompareExchange(&installed, 1, 0) == 0) {
+        const char *stats = g_getenv("P0_VEH_STATS_FILE");
+        const char *ms = g_getenv("P0_VEH_STATS_MS");
+        qemu_ram_win32_veh_chunk = qemu_ram_win32_parse_chunk();
+        qemu_ram_win32_veh_stats_start = g_get_monotonic_time();
+        if (ms && *ms) {
+            int v = atoi(ms);
+            if (v >= 200) {
+                qemu_ram_win32_veh_stats_ms = v;
+            }
+        }
+        if (stats && *stats) {
+            qemu_ram_win32_veh_stats_file = g_strdup(stats);
+            CreateThread(NULL, 0, qemu_ram_win32_veh_stats_thread, NULL, 0, NULL);
+        }
+        AddVectoredExceptionHandler(1, qemu_ram_win32_commit_veh);
+    }
+}
+
 static LONG CALLBACK qemu_ram_win32_commit_veh(PEXCEPTION_POINTERS ep)
 {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     ULONG_PTR fault;
     ram_addr_t offset;
     RAMBlock *rb;
-    uintptr_t page;
-    size_t hpage;
+    uintptr_t page, base;
+    size_t hpage, len;
 
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
         er->NumberParameters < 2) {
@@ -4164,23 +4260,57 @@ static LONG CALLBACK qemu_ram_win32_commit_veh(PEXCEPTION_POINTERS ep)
     if (!rb) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    InterlockedIncrement64(&qemu_ram_win32_veh_faults);
     hpage = qemu_real_host_page_size();
     page = fault & ~(uintptr_t)(hpage - 1);
-    if (VirtualAlloc((void *)page, hpage, MEM_COMMIT, PAGE_READWRITE) == NULL) {
-        return EXCEPTION_CONTINUE_SEARCH;
+    base = page;
+    len = hpage;
+
+    if (qemu_ram_win32_veh_chunk > hpage) {
+        uintptr_t block_lo = (uintptr_t)rb->host;
+        uintptr_t block_hi = block_lo + rb->max_length;
+        uintptr_t cbase = page & ~(uintptr_t)(qemu_ram_win32_veh_chunk - 1);
+        size_t clen = qemu_ram_win32_veh_chunk;
+
+        if (cbase < block_lo) {
+            cbase = block_lo & ~(uintptr_t)(hpage - 1);
+        }
+        if (cbase < block_lo) {
+            cbase = block_lo;
+        }
+        if (cbase >= block_hi) {
+            cbase = page;
+        }
+        if (cbase > block_hi) {
+            cbase = page;
+        } else if (cbase + clen > block_hi) {
+            clen = block_hi - cbase;
+        }
+        clen &= ~(size_t)(hpage - 1);
+        if (clen >= hpage && cbase <= page && cbase + clen > page) {
+            base = cbase;
+            len = clen;
+        }
     }
+
+    if (VirtualAlloc((void *)base, len, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        if (base != page || len != hpage) {
+            if (VirtualAlloc((void *)page, hpage, MEM_COMMIT,
+                             PAGE_READWRITE) == NULL) {
+                InterlockedIncrement64(&qemu_ram_win32_veh_commit_fails);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            base = page;
+            len = hpage;
+        } else {
+            InterlockedIncrement64(&qemu_ram_win32_veh_commit_fails);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
+    InterlockedExchangeAdd64(&qemu_ram_win32_veh_commit_bytes, len);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-
-static void qemu_ram_win32_ensure_veh(void)
-{
-    static LONG installed;
-    if (InterlockedCompareExchange(&installed, 1, 0) == 0) {
-        AddVectoredExceptionHandler(1, qemu_ram_win32_commit_veh);
-    }
-}
 #endif
-
 /*
  * Unmap pages of memory from offset to offset+length such that
  * they a) read as 0, b) Trigger whatever fault mechanism
@@ -4313,6 +4443,8 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
                              (unsigned long)GetLastError());
                 goto err;
             }
+            InterlockedIncrement64(&qemu_ram_win32_discard_calls);
+            InterlockedExchangeAdd64(&qemu_ram_win32_discard_bytes, length);
             qemu_ram_win32_ensure_veh();
             ret = 0;
 #else

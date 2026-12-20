@@ -1469,6 +1469,13 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
         }
     }
 
+    const bool ycbcrShimEnabled =
+        gfxstream::base::getEnvironmentVariable("P0_VK_YCBCR_SHIM") == "1";
+    if (gfxstream::base::getEnvironmentVariable("P0_VK_FORCE_API11") == "1" &&
+        maxApiVersion > VK_API_VERSION_1_1) {
+        GFXSTREAM_INFO("P0-DIAG clamping guestVulkanMaxApiVersion to 1.1.0");
+        maxApiVersion = VK_API_VERSION_1_1;
+    }
     vk::VkEmulation::Features vkEmulationFeatures = {
         .glInteropSupported = false,  // Set later.
         .deferredCommands =
@@ -1481,7 +1488,7 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
         .useVulkanComposition = impl->m_useVulkanComposition,
         .useVulkanNativeSwapchain = impl->m_features.VulkanNativeSwapchain.enabled(),
         .guestRenderDoc = std::move(renderDocMultipleVkInstances),
-        .enableYcbcrEmulation = false,
+        .enableYcbcrEmulation = ycbcrShimEnabled,
         .guestVulkanOnly = impl->m_features.GuestVulkanOnly.enabled(),
         .useDedicatedAllocations = false,  // Set later.
         .guestVulkanMaxApiVersion = maxApiVersion,

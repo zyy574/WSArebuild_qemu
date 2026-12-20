@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 
@@ -459,7 +460,12 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
         shouldEnableVulkan(features) && shouldEnableCreateResourcesWithRequirements();
     bool YUV420888toNV21Enabled = features.Yuv420888ToNv21.enabled();
     bool YUVCacheEnabled = features.YuvCache.enabled();
-    bool AsyncUnmapBufferEnabled = features.AsyncComposeSupport.enabled();
+    // P0: advertise ANDROID_EMU_async_unmap_buffer independently of AsyncComposeSupport
+    // (the guest encoder only needs the extension to drop the synchronous unmap readback).
+    // P0_NO_ASYNC_UNMAP=1 restores the old synchronous path for A/B.
+    const char* asyncUnmapEnv = getenv("P0_NO_ASYNC_UNMAP");
+    bool asyncUnmapEnabled = (asyncUnmapEnv == nullptr || atoi(asyncUnmapEnv) == 0);
+    bool AsyncUnmapBufferEnabled = features.AsyncComposeSupport.enabled() || asyncUnmapEnabled;
     bool vulkanIgnoredHandlesEnabled =
         shouldEnableVulkan(features) && features.VulkanIgnoredHandles.enabled();
     bool virtioGpuNextEnabled = features.VirtioGpuNext.enabled();
@@ -471,7 +477,11 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
     bool vulkanAsyncQueueSubmitEnabled = shouldEnableAsyncQueueSubmit(features);
     bool vulkanQueueSubmitWithCommands = shouldEnableQueueSubmitWithCommands(features);
     bool vulkanBatchedDescriptorSetUpdate = shouldEnableBatchedDescriptorSetUpdate(features);
-    bool syncBufferDataEnabled = true;
+    // P0: ANDROID_EMU_sync_buffer_data turns every guest glBufferData into a synchronous
+    // glBufferDataSyncAEMU readback (1 byte), while the host implementation always returns
+    // GL_TRUE. Stop advertising it by default; P0_SYNC_BUFFER_DATA=1 restores old behavior.
+    const char* syncBufEnv = getenv("P0_SYNC_BUFFER_DATA");
+    bool syncBufferDataEnabled = (syncBufEnv != nullptr && atoi(syncBufEnv) != 0);
     bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
     bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
     bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
@@ -672,6 +682,13 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
 
         glStr += maxVersionToFeatureString(guestExtVer);
         glStr += " ";
+        static int extDiagCount = 0;
+        if (extDiagCount++ < 10 && fb->hasEmulationGl()) {
+            GFXSTREAM_ERROR("P0-DIAG guest GL_EXTENSIONS max=%d -> %s dynamic=%d",
+                            (int)fb->getMaxGlesVersion(),
+                            maxVersionToFeatureString(guestExtVer),
+                            (int)features.GlesDynamicVersion.enabled());
+        }
     }
 
     if (name == GL_VERSION) {
@@ -778,6 +795,10 @@ static uint32_t rcCreateContext(uint32_t config,
     }
 
     HandleType ret = fb->createEmulatedEglContext(config, share, (GLESApi)glVersion);
+    static int diagCount = 0;
+    if (diagCount++ < 40) {
+        GFXSTREAM_ERROR("P0-DIAG rcCreateContext config=%u share=%u glVersion=%u -> handle=%u", config, share, glVersion, ret);
+    }
     return ret;
 }
 

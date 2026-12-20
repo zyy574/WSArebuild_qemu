@@ -8,6 +8,7 @@
  */
 #include "qemu/osdep.h"
 
+#include "qemu/main-loop.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 
@@ -62,13 +63,23 @@ void *p0_physical_memory_get_addr(uint64_t gpa)
 void p0_map_user_backed_ram(uint64_t gpa, void *hva, uint64_t size)
 {
     struct p0_user_backed_entry *e = g_new0(struct p0_user_backed_entry, 1);
+    bool need_bql = !qemu_in_main_thread();
 
     e->gpa = gpa;
     e->size = size;
     e->hva = hva;
     e->mr = g_new0(MemoryRegion, 1);
+    /* gfxstream Vulkan 的回调线程不持有 BQL；memory_region_init_ram_ptr 会
+     * 触发 RAMBlock notifier → blk_register_buf，必须持 BQL 才能过
+     * GLOBAL_STATE_CODE() 检查并安全访问全局内存拓扑。 */
+    if (need_bql) {
+        bql_lock();
+    }
     memory_region_init_ram_ptr(e->mr, NULL, "p0-user-backed", size, hva);
     memory_region_add_subregion_overlap(get_system_memory(), gpa, e->mr, 1);
+    if (need_bql) {
+        bql_unlock();
+    }
 
     qemu_mutex_lock(&p0_user_backed_lock);
     QTAILQ_INSERT_TAIL(&p0_user_backed_list, e, entry);
@@ -100,8 +111,17 @@ void p0_unmap_user_backed_ram(uint64_t gpa, uint64_t size)
         return;
     }
 
-    memory_region_del_subregion(get_system_memory(), e->mr);
-    object_unparent(OBJECT(e->mr));
+    {
+        bool need_bql = !qemu_in_main_thread();
+        if (need_bql) {
+            bql_lock();
+        }
+        memory_region_del_subregion(get_system_memory(), e->mr);
+        object_unparent(OBJECT(e->mr));
+        if (need_bql) {
+            bql_unlock();
+        }
+    }
     g_free(e);
     fprintf(stderr, "[p0-as] unmap user backed ram gpa=0x%llx size=0x%llx\n",
             (unsigned long long)gpa, (unsigned long long)size);

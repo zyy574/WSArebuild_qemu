@@ -97,7 +97,7 @@ void p0PresentThread() {
         unsigned long long swapCnt = g_p0SwapCount.exchange(0);
         double swapAvgUs = swapCnt ? (double)swapSum / (double)swapCnt : 0.0;
         fprintf(stderr,
-                "[p0-present] presents/s=%.1f gap_avg=%.2fms swap_avg=%.1fus swap_max=%lldus "
+                "[p0-present] disp=0 guest=0 presents/s=%.1f gap_avg=%.2fms swap_avg=%.1fus swap_max=%lldus "
                 "total=%llu\n",
                 rate, gapMs, swapAvgUs, swapMax, cur);
         fflush(stderr);

@@ -26,8 +26,11 @@
 
 #include <map>
 #include <string>
+#include <vector>
+#include <cstring>
 
 #include "EncoderDebug.h"
+#include "gl2_opcodes.h"
 #include "GLESTextureUtils.h"
 #include "GLESv2Validation.h"
 #include "gfxstream/common/logging.h"
@@ -1942,59 +1945,194 @@ void GL2Encoder::s_glFinish(void *self)
     ctx->glFinishRoundTrip(self);
 }
 
+static void queryProgramReflectionCounts(GL2Encoder* ctx, GLuint program, bool queryV2,
+                                         uint32_t out[7]) {
+    IOStream* stream = ctx->m_stream;
+    ChecksumCalculator* cc = ctx->m_checksumCalculator;
+    const bool useChecksum = cc->getVersion() > 0;
+    const size_t checksumSize = cc->checksumByteSize();
+    const size_t sizeWithoutChecksum = 8 + 4 + 4;
+    const size_t totalSize = sizeWithoutChecksum + checksumSize;
+    unsigned char* buf = stream->alloc(totalSize);
+    unsigned char* ptr = buf;
+    int op = OP_glGetProgramReflectionCountsAEMU;
+    memcpy(ptr, &op, 4); ptr += 4;
+    uint32_t total32 = (uint32_t)totalSize;
+    memcpy(ptr, &total32, 4); ptr += 4;
+    uint32_t prog = program;
+    memcpy(ptr, &prog, 4); ptr += 4;
+    uint32_t v2 = queryV2 ? 1u : 0u;
+    memcpy(ptr, &v2, 4); ptr += 4;
+    if (useChecksum) cc->addBuffer(buf, ptr - buf);
+    if (useChecksum) cc->writeChecksum(ptr, checksumSize);
+    stream->readback(out, 7 * 4);
+    if (useChecksum) cc->addBuffer(out, 7 * 4);
+    if (useChecksum) {
+        unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+        unsigned char* p = checksumSize > 0 ? &checksumBuf[0] : nullptr;
+        stream->readback(p, checksumSize);
+        if (!cc->validate(p, checksumSize)) {
+            GFXSTREAM_FATAL("queryProgramReflectionCounts: GL communication error\n");
+        }
+    }
+}
+
+static void queryProgramReflectionData(GL2Encoder* ctx, GLuint program,
+                                       std::vector<unsigned char>& out) {
+    IOStream* stream = ctx->m_stream;
+    ChecksumCalculator* cc = ctx->m_checksumCalculator;
+    const bool useChecksum = cc->getVersion() > 0;
+    const size_t checksumSize = cc->checksumByteSize();
+    const size_t sizeWithoutChecksum = 8 + 4 + 4;
+    const size_t totalSize = sizeWithoutChecksum + checksumSize;
+    unsigned char* buf = stream->alloc(totalSize);
+    unsigned char* ptr = buf;
+    int op = OP_glGetProgramReflectionDataAEMU;
+    memcpy(ptr, &op, 4); ptr += 4;
+    uint32_t total32 = (uint32_t)totalSize;
+    memcpy(ptr, &total32, 4); ptr += 4;
+    uint32_t prog = program;
+    memcpy(ptr, &prog, 4); ptr += 4;
+    uint32_t outSize32 = (uint32_t)out.size();
+    memcpy(ptr, &outSize32, 4); ptr += 4;
+    if (useChecksum) cc->addBuffer(buf, ptr - buf);
+    if (useChecksum) cc->writeChecksum(ptr, checksumSize);
+    stream->readback(out.data(), out.size());
+    if (useChecksum) cc->addBuffer(out.data(), out.size());
+    if (useChecksum) {
+        unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+        unsigned char* p = checksumSize > 0 ? &checksumBuf[0] : nullptr;
+        stream->readback(p, checksumSize);
+        if (!cc->validate(p, checksumSize)) {
+            GFXSTREAM_FATAL("queryProgramReflectionData: GL communication error\n");
+        }
+    }
+}
+
+static void addUniformLocationCacheEntry(std::unordered_map<std::string, GLint>& cache,
+                                         const char* name, GLint location) {
+    std::string uniformName(name);
+    cache[uniformName] = location;
+    // GL reports array uniforms as "name[0]"; applications commonly query
+    // the base name as well.  Other explicit elements still fall back to
+    // the host so array stride rules remain exactly as the driver defines.
+    static const char kArrayZeroSuffix[] = "[0]";
+    const size_t suffixLen = sizeof(kArrayZeroSuffix) - 1;
+    if (uniformName.size() > suffixLen &&
+        uniformName.compare(uniformName.size() - suffixLen, suffixLen,
+                            kArrayZeroSuffix) == 0) {
+        cache[uniformName.substr(0, uniformName.size() - suffixLen)] = location;
+    }
+}
+
 void GL2Encoder::updateProgramInfoAfterLink(GLuint program) {
     GL2Encoder* ctx = this;
 
-    GLint linkStatus = 0;
-    ctx->m_glGetProgramiv_enc(ctx, program, GL_LINK_STATUS, &linkStatus);
+    ctx->m_uniformLocCache.erase(program);
+    ctx->m_attribLocCache.erase(program);
+
+    uint32_t counts[7] = {0, 0, 0, 0, 0, 0, 0};
+    queryProgramReflectionCounts(ctx, program, ctx->majorVersion() > 2, counts);
+
+    GLint linkStatus = (GLint)counts[0];
     ctx->m_shared->setProgramLinkStatus(program, linkStatus);
     if (!linkStatus) {
         return;
     }
 
-    // get number of active uniforms and attributes in the program
-    GLint numUniforms=0;
-    GLint numAttributes=0;
-    ctx->m_glGetProgramiv_enc(ctx, program, GL_ACTIVE_UNIFORMS, &numUniforms);
-    ctx->m_glGetProgramiv_enc(ctx, program, GL_ACTIVE_ATTRIBUTES, &numAttributes);
-    ctx->m_shared->initProgramData(program,numUniforms,numAttributes);
-
-    //get the length of the longest uniform name
-    GLint maxLength=0;
-    GLint maxAttribLength=0;
-    ctx->m_glGetProgramiv_enc(ctx, program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLength);
-    ctx->m_glGetProgramiv_enc(ctx, program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxAttribLength);
-
-    GLint size;
-    GLenum type;
-    size_t bufLen = maxLength > maxAttribLength ? maxLength : maxAttribLength;
-    GLchar *name = new GLchar[bufLen + 1];
-    GLint location;
-    //for each active uniform, get its size and starting location.
-    for (GLint i=0 ; i<numUniforms ; ++i)
-    {
-        ctx->m_glGetActiveUniform_enc(ctx, program, i, maxLength, NULL, &size, &type, name);
-        location = ctx->m_glGetUniformLocation_enc(ctx, program, name);
-        ctx->m_shared->setProgramIndexInfo(program, i, location, size, type, name);
-    }
-
-    for (GLint i = 0; i < numAttributes; ++i) {
-        ctx->m_glGetActiveAttrib_enc(ctx, program, i, maxAttribLength, NULL, &size, &type, name);
-        location = ctx->m_glGetAttribLocation_enc(ctx, program, name);
-        ctx->m_shared->setProgramAttribInfo(program, i, location, size, type, name);
-    }
+    GLint numUniforms = (GLint)counts[1];
+    GLint numAttributes = (GLint)counts[2];
+    GLint maxLength = (GLint)counts[3];
+    GLint maxAttribLength = (GLint)counts[4];
+    ctx->m_shared->initProgramData(program, numUniforms, numAttributes);
 
     if (ctx->majorVersion() > 2) {
-        GLint numBlocks;
-        ctx->m_glGetProgramiv_enc(ctx, program, GL_ACTIVE_UNIFORM_BLOCKS, &numBlocks);
-        ctx->m_shared->setActiveUniformBlockCountForProgram(program, numBlocks);
-
-        GLint tfVaryingsCount;
-        ctx->m_glGetProgramiv_enc(ctx, program, GL_TRANSFORM_FEEDBACK_VARYINGS, &tfVaryingsCount);
-        ctx->m_shared->setTransformFeedbackVaryingsCountForProgram(program, tfVaryingsCount);
+        ctx->m_shared->setActiveUniformBlockCountForProgram(program, (GLint)counts[5]);
+        ctx->m_shared->setTransformFeedbackVaryingsCountForProgram(program, (GLint)counts[6]);
     }
 
-    delete[] name;
+    auto& uniformLocCache = ctx->m_uniformLocCache[program];
+    auto& attribLocCache = ctx->m_attribLocCache[program];
+
+    size_t uniformNameBudget = (size_t)(maxLength > 0 ? maxLength : 1) + 4;
+    size_t attribNameBudget = (size_t)(maxAttribLength > 0 ? maxAttribLength : 1) + 4;
+    size_t outSize = 24 +
+        (size_t)(numUniforms > 0 ? numUniforms : 0) * (16 + uniformNameBudget) +
+        (size_t)(numAttributes > 0 ? numAttributes : 0) * (16 + attribNameBudget) + 16;
+    std::vector<unsigned char> data(outSize, 0);
+    queryProgramReflectionData(ctx, program, data);
+
+    uint32_t hdrStatus = 0, hdrLink = 0, hdrNumU = 0, hdrNumA = 0;
+    if (data.size() >= 24) {
+        memcpy(&hdrStatus, data.data() + 0, 4);
+        memcpy(&hdrLink, data.data() + 4, 4);
+        memcpy(&hdrNumU, data.data() + 8, 4);
+        memcpy(&hdrNumA, data.data() + 12, 4);
+    }
+
+    bool parsed = (hdrStatus == 1 && hdrLink == (uint32_t)linkStatus &&
+                   hdrNumU == (uint32_t)numUniforms &&
+                   hdrNumA == (uint32_t)numAttributes &&
+                   data.size() >= 24);
+    size_t pos = 24;
+    if (parsed) {
+        for (GLint i = 0; i < numUniforms; ++i) {
+            if (pos + 16 > data.size()) { parsed = false; break; }
+            int32_t location = 0, size = 0;
+            uint32_t type = 0, nameLen = 0;
+            memcpy(&location, data.data() + pos, 4);
+            memcpy(&size, data.data() + pos + 4, 4);
+            memcpy(&type, data.data() + pos + 8, 4);
+            memcpy(&nameLen, data.data() + pos + 12, 4);
+            pos += 16;
+            if (nameLen == 0 || pos + nameLen > data.size()) { parsed = false; break; }
+            const char* name = reinterpret_cast<const char*>(data.data() + pos);
+            if (name[nameLen - 1] != '\0') { parsed = false; break; }
+            ctx->m_shared->setProgramIndexInfo(program, i, location, size, (GLenum)type, name);
+            addUniformLocationCacheEntry(uniformLocCache, name, location);
+            pos += nameLen;
+        }
+        for (GLint i = 0; i < numAttributes && parsed; ++i) {
+            if (pos + 16 > data.size()) { parsed = false; break; }
+            int32_t location = 0, size = 0;
+            uint32_t type = 0, nameLen = 0;
+            memcpy(&location, data.data() + pos, 4);
+            memcpy(&size, data.data() + pos + 4, 4);
+            memcpy(&type, data.data() + pos + 8, 4);
+            memcpy(&nameLen, data.data() + pos + 12, 4);
+            pos += 16;
+            if (nameLen == 0 || pos + nameLen > data.size()) { parsed = false; break; }
+            const char* name = reinterpret_cast<const char*>(data.data() + pos);
+            if (name[nameLen - 1] != '\0') { parsed = false; break; }
+            ctx->m_shared->setProgramAttribInfo(program, i, location, size, (GLenum)type, name);
+            attribLocCache[std::string(name)] = location;
+            pos += nameLen;
+        }
+    }
+
+    if (!parsed) {
+        // Fallback to individual synchronous reflection queries.
+        uniformLocCache.clear();
+        attribLocCache.clear();
+        GLint size;
+        GLenum type;
+        size_t bufLen = maxLength > maxAttribLength ? maxLength : maxAttribLength;
+        GLchar* name = new GLchar[bufLen + 1];
+        GLint location;
+        for (GLint i = 0; i < numUniforms; ++i) {
+            ctx->m_glGetActiveUniform_enc(ctx, program, i, maxLength, NULL, &size, &type, name);
+            location = ctx->m_glGetUniformLocation_enc(ctx, program, name);
+            ctx->m_shared->setProgramIndexInfo(program, i, location, size, type, name);
+            addUniformLocationCacheEntry(uniformLocCache, name, location);
+        }
+        for (GLint i = 0; i < numAttributes; ++i) {
+            ctx->m_glGetActiveAttrib_enc(ctx, program, i, maxAttribLength, NULL, &size, &type, name);
+            location = ctx->m_glGetAttribLocation_enc(ctx, program, name);
+            ctx->m_shared->setProgramAttribInfo(program, i, location, size, type, name);
+            attribLocCache[std::string(name)] = location;
+        }
+        delete[] name;
+    }
 }
 
 void GL2Encoder::s_glLinkProgram(void* self, GLuint program) {
@@ -2045,6 +2183,8 @@ void GL2Encoder::s_glDeleteProgram(void *self, GLuint program)
 
     ctx->m_glDeleteProgram_enc(self, program);
 
+    ctx->m_uniformLocCache.erase(program);
+    ctx->m_attribLocCache.erase(program);
     ctx->m_shared->deleteProgramData(program);
 }
 
@@ -2073,8 +2213,11 @@ GLuint GL2Encoder::s_glCreateProgram(void * self)
 {
     GL2Encoder *ctx = (GL2Encoder*)self;
     GLuint program = ctx->m_glCreateProgram_enc(self);
-    if (program!=0)
+    if (program!=0) {
+        ctx->m_uniformLocCache.erase(program);
+        ctx->m_attribLocCache.erase(program);
         ctx->m_shared->addProgramData(program);
+    }
     return program;
 }
 
@@ -2222,6 +2365,20 @@ int GL2Encoder::s_glGetUniformLocation(void *self, GLuint program, const GLchar 
     RET_AND_SET_ERROR_IF(!isShaderOrProgramObject, GL_INVALID_VALUE, -1);
     RET_AND_SET_ERROR_IF(!isProgram, GL_INVALID_OPERATION, -1);
     RET_AND_SET_ERROR_IF(!ctx->m_shared->getProgramLinkStatus(program), GL_INVALID_OPERATION, -1);
+
+    auto progIt = ctx->m_uniformLocCache.find(program);
+    if (progIt != ctx->m_uniformLocCache.end()) {
+        const auto& cache = progIt->second;
+        auto it = cache.find(name);
+        if (it != cache.end()) {
+            return it->second;
+        }
+        // A linked program's active uniform set is fixed.  Non-array names
+        // absent from the reflection cache are simply inactive.
+        if (strchr(name, '[') == nullptr) {
+            return -1;
+        }
+    }
 
     return ctx->m_glGetUniformLocation_enc(self, program, name);
 }
@@ -6538,6 +6695,13 @@ int GL2Encoder::s_glGetAttribLocation(void *self , GLuint program, const GLchar*
     RET_AND_SET_ERROR_IF(!isShaderOrProgramObject, GL_INVALID_VALUE, -1);
     RET_AND_SET_ERROR_IF(!isProgram, GL_INVALID_OPERATION, -1);
     RET_AND_SET_ERROR_IF(!ctx->m_shared->getProgramLinkStatus(program), GL_INVALID_OPERATION, -1);
+
+    auto progIt = ctx->m_attribLocCache.find(program);
+    if (progIt != ctx->m_attribLocCache.end()) {
+        const auto& cache = progIt->second;
+        auto it = cache.find(name);
+        return it != cache.end() ? it->second : -1;
+    }
 
     return ctx->m_glGetAttribLocation_enc(ctx, program, name);
 }

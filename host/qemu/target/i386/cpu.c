@@ -3578,6 +3578,7 @@ static const X86CPUDefinition builtin_x86_defs[] = {
             CPUID_EXT2_LM | CPUID_EXT2_SYSCALL | CPUID_EXT2_NX,
         .features[FEAT_8000_0001_ECX] =
             CPUID_EXT3_LAHF_LM | CPUID_EXT3_ABM,
+        .features[FEAT_8000_0007_EDX] = CPUID_APM_INVTSC,
         .xlevel = 0x8000000A,
         .model_id = "Android virtual processor",
     },
