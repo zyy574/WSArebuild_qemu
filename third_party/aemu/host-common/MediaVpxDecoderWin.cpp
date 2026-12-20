@@ -183,6 +183,7 @@ public:
         mId = param.id;
         mFrames.clear();
         mUserPrivBySeq.clear();
+        mPendingUserPriv.clear();
         mNextSampleSeq = 1;
         mMf.destroy();
         mDecodeCount = 0;
@@ -198,6 +199,7 @@ public:
         mMf.destroy();
         mFrames.clear();
         mUserPrivBySeq.clear();
+        mPendingUserPriv.clear();
     }
 
     void decodeFrame(void* ptr) override {
@@ -240,6 +242,11 @@ public:
         const uint64_t seq = mNextSampleSeq++;
         mUserPrivBySeq[seq] = param.user_priv;
         bool ok = mMf.decode(param.p_data, param.size, seq);
+        if (ok) {
+            mPendingUserPriv.emplace_back(seq, param.user_priv);
+        } else {
+            mUserPrivBySeq.erase(seq);
+        }
         if (mDecodeCount <= 5 || (mDecodeCount % 100) == 0) {
             WLOG("VPX id=%llu decode #%d size=%zu seq=%llu user_priv=0x%llx ok=%d\n",
                  (unsigned long long)mId, mDecodeCount, param.size,
@@ -247,11 +254,7 @@ public:
         }
         MfDecodedFrame fr;
         while (mMf.popFrame(&fr)) {
-            auto it = mUserPrivBySeq.find(fr.pts);
-            if (it != mUserPrivBySeq.end()) {
-                fr.pts = it->second;
-                mUserPrivBySeq.erase(it);
-            }
+            resolveUserPriv(fr);
             mFrames.push_back(std::move(fr));
         }
     }
@@ -262,11 +265,7 @@ public:
         mMf.flush();
         MfDecodedFrame fr;
         while (mMf.popFrame(&fr)) {
-            auto it = mUserPrivBySeq.find(fr.pts);
-            if (it != mUserPrivBySeq.end()) {
-                fr.pts = it->second;
-                mUserPrivBySeq.erase(it);
-            }
+            resolveUserPriv(fr);
             mFrames.push_back(std::move(fr));
         }
     }
@@ -332,6 +331,31 @@ public:
     }
 
 private:
+    // VP8 MFT on Windows quantizes small sample times to 0, so its output timestamps
+    // cannot identify the guest token. Prefer exact timestamp matches and fall back to
+    // decode-order FIFO mapping for outputs whose timestamp was lost or rewritten.
+    void resolveUserPriv(MfDecodedFrame& fr) {
+        auto it = mUserPrivBySeq.find(fr.pts);
+        if (it != mUserPrivBySeq.end()) {
+            const uint64_t seq = it->first;
+            fr.pts = it->second;
+            for (auto qit = mPendingUserPriv.begin(); qit != mPendingUserPriv.end(); ++qit) {
+                if (qit->first == seq) {
+                    mPendingUserPriv.erase(qit);
+                    break;
+                }
+            }
+            mUserPrivBySeq.erase(it);
+            return;
+        }
+        if (!mPendingUserPriv.empty()) {
+            const auto p = mPendingUserPriv.front();
+            mPendingUserPriv.pop_front();
+            mUserPrivBySeq.erase(p.first);
+            fr.pts = p.second;
+        }
+    }
+
     VpxPingInfoParser mParser;
     MediaCodecType mType = MediaCodecType::VP8Codec;
     int mHostOrder = 0;
@@ -343,6 +367,7 @@ private:
     MfH264Decoder mMf;
     std::deque<MfDecodedFrame> mFrames;
     std::unordered_map<uint64_t, uint64_t> mUserPrivBySeq;
+    std::deque<std::pair<uint64_t, uint64_t>> mPendingUserPriv;
     uint64_t mNextSampleSeq = 1;
 };
 

@@ -9,6 +9,8 @@
 #include <mfobjects.h>
 #include <mftransform.h>
 #include <mferror.h>
+#include <d3d11.h>
+#include <dxgi.h>
 
 #include <cstdint>
 #include <deque>
@@ -54,15 +56,28 @@ public:
 
 private:
     bool createTransform();
+    bool initD3D();
+    void releaseD3D();
     bool configureTypes(uint32_t inputW, uint32_t inputH, uint32_t prefW, uint32_t prefH);
     bool selectOutputType();
     void drainOutputs();
     bool extractFrame(IMFSample* sample);
+    bool extractD3DFrame(IMFSample* sample, IMFMediaBuffer* buffer, const uint64_t pts);
     void releaseTransform();
 
     IMFTransform* mTransform = nullptr;
     MfCodecType mCodec = MfCodecType::H264;
     GUID mOutputSubtype = {};
+    bool mD3DRequested = false;
+    bool mHardwareDecode = false;
+    ID3D11Device* mD3DDevice = nullptr;
+    ID3D11DeviceContext* mD3DContext = nullptr;
+    IMFDXGIDeviceManager* mD3DManager = nullptr;
+    UINT mD3DResetToken = 0;
+    ID3D11Texture2D* mStagingTexture = nullptr;
+    DXGI_FORMAT mStagingFormat = DXGI_FORMAT_UNKNOWN;
+    int mStagingWidth = 0;
+    int mStagingHeight = 0;
     int mOutputWidth = 0;
     int mOutputHeight = 0;
     int mCodedWidth = 0;

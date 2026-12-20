@@ -11,6 +11,8 @@
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 namespace android {
 namespace emulation {
@@ -115,6 +117,10 @@ MfH264Decoder::~MfH264Decoder() { destroy(); }
 
 void MfH264Decoder::releaseTransform() {
     if (mTransform) {
+        if (mD3DManager || mHardwareDecode) {
+            HRESULT hr = mTransform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            MLOG("detach D3D manager hr=0x%08lX\n", (unsigned long)hr);
+        }
         mTransform->Release();
         mTransform = nullptr;
     }
@@ -123,6 +129,95 @@ void MfH264Decoder::releaseTransform() {
     mOutputWidth = 0;
     mOutputHeight = 0;
     mDefaultStride = 0;
+    mHardwareDecode = false;
+}
+
+void MfH264Decoder::releaseD3D() {
+    if (mStagingTexture) {
+        mStagingTexture->Release();
+        mStagingTexture = nullptr;
+    }
+    mStagingFormat = DXGI_FORMAT_UNKNOWN;
+    mStagingWidth = 0;
+    mStagingHeight = 0;
+    if (mD3DManager) {
+        mD3DManager->Release();
+        mD3DManager = nullptr;
+    }
+    if (mD3DContext) {
+        mD3DContext->Release();
+        mD3DContext = nullptr;
+    }
+    if (mD3DDevice) {
+        mD3DDevice->Release();
+        mD3DDevice = nullptr;
+    }
+    mD3DResetToken = 0;
+    mD3DRequested = false;
+}
+
+bool MfH264Decoder::initD3D() {
+    const char* env = getenv("P0_MEDIA_HWDEC");
+    if (env && strcmp(env, "0") == 0) {
+        MLOG("D3D11 hardware decode disabled by P0_MEDIA_HWDEC=0\n");
+        return false;
+    }
+    if (!mTransform) return false;
+
+    UINT32 d3dAware = 0;
+    IMFAttributes* attrs = nullptr;
+    if (SUCCEEDED(mTransform->GetAttributes(&attrs)) && attrs) {
+        attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3dAware);
+        attrs->Release();
+    }
+    if (!d3dAware) {
+        MLOG("decoder MFT is not MF_SA_D3D11_AWARE; keeping software decode\n");
+        return false;
+    }
+
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
+                                       D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   nullptr, 0, D3D11_SDK_VERSION, &mD3DDevice, nullptr,
+                                   &mD3DContext);
+    if (FAILED(hr) || !mD3DDevice || !mD3DContext) {
+        MLOG("D3D11CreateDevice(hardware) failed: 0x%08lX\n", (unsigned long)hr);
+        releaseD3D();
+        return false;
+    }
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(mD3DContext->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+    IDXGIDevice* dxgiDev = nullptr;
+    if (SUCCEEDED(mD3DDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+            DXGI_ADAPTER_DESC desc = {};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                MLOG("D3D11 adapter: %ls (vendor=0x%04X device=0x%04X)\n", desc.Description,
+                     (unsigned)desc.VendorId, (unsigned)desc.DeviceId);
+            }
+            adapter->Release();
+        }
+        dxgiDev->Release();
+    }
+    hr = MFCreateDXGIDeviceManager(&mD3DResetToken, &mD3DManager);
+    if (FAILED(hr) || !mD3DManager) {
+        MLOG("MFCreateDXGIDeviceManager failed: 0x%08lX\n", (unsigned long)hr);
+        releaseD3D();
+        return false;
+    }
+    hr = mD3DManager->ResetDevice(mD3DDevice, mD3DResetToken);
+    if (FAILED(hr)) {
+        MLOG("IMFDXGIDeviceManager::ResetDevice failed: 0x%08lX\n", (unsigned long)hr);
+        releaseD3D();
+        return false;
+    }
+    mD3DRequested = true;
+    MLOG("D3D11 hardware decode device ready\n");
+    return true;
 }
 
 void MfH264Decoder::destroy() {
@@ -131,6 +226,7 @@ void MfH264Decoder::destroy() {
         mTransform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         releaseTransform();
     }
+    releaseD3D();
     mFrames.clear();
 }
 
@@ -430,14 +526,42 @@ bool MfH264Decoder::init(uint32_t inputW, uint32_t inputH, uint32_t outW, uint32
     mLastError = 0;
     mFrames.clear();
     if (!createTransform()) return false;
-    if (!configureTypes(inputW, inputH, outW, outH)) {
-        releaseTransform();
-        return false;
+    // Microsoft's VP8 MFT has no D3D11 video decoder profile (no videodecode GPU engine,
+    // CPU decode into a DXGI texture); keep it on the software MF path so hardware=0 is honest.
+    if (mCodec != MfCodecType::VP8 && initD3D()) {
+        HRESULT dhr = mTransform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                                 (ULONG_PTR)mD3DManager);
+        MLOG("attach D3D manager before input hr=0x%08lX\n", (unsigned long)dhr);
+        if (SUCCEEDED(dhr)) {
+            mHardwareDecode = true;
+        } else {
+            releaseD3D();
+        }
     }
-    MLOG("decoder initialized: codec=%d in=%ux%u prefOut=%ux%u actual=%dx%d\n", (int)mCodec,
-         (unsigned)inputW, (unsigned)inputH, (unsigned)outW, (unsigned)outH, mOutputWidth,
-         mOutputHeight);
-    return true;
+    if (mCodec == MfCodecType::VP8) {
+        MLOG("VP8 has no MF D3D11 hardware decode profile; using software MF decoder\n");
+    }
+    if (configureTypes(inputW, inputH, outW, outH)) {
+        MLOG("decoder initialized: codec=%d in=%ux%u prefOut=%ux%u actual=%dx%d hardware=%d\n",
+             (int)mCodec, (unsigned)inputW, (unsigned)inputH, (unsigned)outW, (unsigned)outH,
+             mOutputWidth, mOutputHeight, mHardwareDecode ? 1 : 0);
+        return true;
+    }
+    if (mHardwareDecode || mD3DManager) {
+        MLOG("hardware decode init failed; retrying with software MF path\n");
+        releaseTransform();
+        releaseD3D();
+        if (!createTransform()) return false;
+        if (!configureTypes(inputW, inputH, outW, outH)) {
+            releaseTransform();
+            return false;
+        }
+        MLOG("decoder initialized (software fallback): codec=%d actual=%dx%d\n", (int)mCodec,
+             mOutputWidth, mOutputHeight);
+        return true;
+    }
+    releaseTransform();
+    return false;
 }
 
 bool MfH264Decoder::reset(uint32_t inputW, uint32_t inputH, uint32_t outW, uint32_t outH,
@@ -558,6 +682,130 @@ void MfH264Decoder::drainOutputs() {
     }
 }
 
+bool MfH264Decoder::extractD3DFrame(IMFSample* sample, IMFMediaBuffer* buffer,
+                                    const uint64_t defaultPts) {
+    if (!mD3DDevice || !mD3DContext) {
+        MLOG("DXGI output sample but D3D11 device is missing\n");
+        return false;
+    }
+    IMFDXGIBuffer* dxgiBuf = nullptr;
+    HRESULT hr = buffer->QueryInterface(__uuidof(IMFDXGIBuffer), (void**)&dxgiBuf);
+    if (FAILED(hr) || !dxgiBuf) {
+        MLOG("QueryInterface(IMFDXGIBuffer) failed: 0x%08lX\n", (unsigned long)hr);
+        return false;
+    }
+    ID3D11Texture2D* tex = nullptr;
+    hr = dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), (void**)&tex);
+    UINT subresource = 0;
+    dxgiBuf->GetSubresourceIndex(&subresource);
+    dxgiBuf->Release();
+    if (FAILED(hr) || !tex) {
+        MLOG("IMFDXGIBuffer::GetResource failed: 0x%08lX\n", (unsigned long)hr);
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td = {};
+    tex->GetDesc(&td);
+    if (td.Format != DXGI_FORMAT_NV12) {
+        MLOG("unsupported DXGI decoder output format=%u (%ux%u array=%u)\n",
+             (unsigned)td.Format, (unsigned)td.Width, (unsigned)td.Height, (unsigned)td.ArraySize);
+        tex->Release();
+        return false;
+    }
+    const int codedW = (int)td.Width;
+    const int codedH = (int)td.Height;
+    const int width = mVisibleWidth > 0 ? mVisibleWidth : codedW;
+    const int height = mVisibleHeight > 0 ? mVisibleHeight : codedH;
+    if (width <= 0 || height <= 0 || codedW < width || codedH < height || (width & 1) ||
+        (height & 1)) {
+        MLOG("invalid DXGI output size visible=%dx%d coded=%dx%d\n", width, height, codedW,
+             codedH);
+        tex->Release();
+        return false;
+    }
+
+    if (!mStagingTexture || mStagingWidth != codedW || mStagingHeight != codedH ||
+        mStagingFormat != td.Format) {
+        if (mStagingTexture) {
+            mStagingTexture->Release();
+            mStagingTexture = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC sd = td;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags = 0;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        hr = mD3DDevice->CreateTexture2D(&sd, nullptr, &mStagingTexture);
+        if (FAILED(hr) || !mStagingTexture) {
+            MLOG("CreateTexture2D(staging %dx%d) failed: 0x%08lX\n", codedW, codedH,
+                 (unsigned long)hr);
+            tex->Release();
+            return false;
+        }
+        mStagingWidth = codedW;
+        mStagingHeight = codedH;
+        mStagingFormat = td.Format;
+    }
+    mD3DContext->CopySubresourceRegion(mStagingTexture, 0, 0, 0, 0, tex, subresource, nullptr);
+    tex->Release();
+
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    hr = mD3DContext->Map(mStagingTexture, 0, D3D11_MAP_READ, 0, &map);
+    if (FAILED(hr) || !map.pData) {
+        MLOG("Map(staging NV12) failed: 0x%08lX\n", (unsigned long)hr);
+        return false;
+    }
+
+    MfDecodedFrame frame;
+    frame.width = width;
+    frame.height = height;
+    frame.data.resize((size_t)width * height * 3 / 2);
+    frame.colorPrimaries = mColorPrimaries;
+    frame.colorRange = mColorRange;
+    frame.colorTransfer = mColorTransfer;
+    frame.colorSpace = mColorSpace;
+    LONGLONG sampleTime = 0;
+    if (SUCCEEDED(sample->GetSampleTime(&sampleTime)) && sampleTime >= 0) {
+        frame.pts = (uint64_t)(sampleTime / 10);
+    } else {
+        frame.pts = defaultPts;
+    }
+
+    const BYTE* base = (const BYTE*)map.pData;
+    const int stride = (int)map.RowPitch;
+    if (stride < width) {
+        MLOG("invalid DXGI staging stride=%d width=%d\n", stride, width);
+        mD3DContext->Unmap(mStagingTexture, 0);
+        return false;
+    }
+    for (int y = 0; y < height; ++y) {
+        memcpy(frame.data.data() + (size_t)y * width, base + (ptrdiff_t)y * stride, width);
+    }
+    const size_t ySize = (size_t)width * height;
+    const size_t uvSize = (size_t)(width / 2) * (height / 2);
+    uint8_t* dstU = frame.data.data() + ySize;
+    uint8_t* dstV = dstU + uvSize;
+    const BYTE* uvStart = base + (ptrdiff_t)codedH * stride;
+    for (int y = 0; y < height / 2; ++y) {
+        const BYTE* src = uvStart + (ptrdiff_t)y * stride;
+        for (int x = 0; x < width / 2; ++x) {
+            dstU[(size_t)y * (width / 2) + x] = src[2 * x];
+            dstV[(size_t)y * (width / 2) + x] = src[2 * x + 1];
+        }
+    }
+    mD3DContext->Unmap(mStagingTexture, 0);
+
+    if (mFrames.size() >= 8) {
+        MLOG("frame queue full, dropping oldest\n");
+        mFrames.pop_front();
+    }
+    mFrames.push_back(std::move(frame));
+    MLOG("decoded DXGI frame %dx%d coded=%dx%d sub=%u pts=%llu queue=%zu\n", width, height,
+         codedW, codedH, subresource, (unsigned long long)mFrames.back().pts, mFrames.size());
+    return true;
+}
+
 bool MfH264Decoder::extractFrame(IMFSample* sample) {
     if (!sample) return false;
     IMFMediaBuffer* buffer = nullptr;
@@ -574,6 +822,15 @@ bool MfH264Decoder::extractFrame(IMFSample* sample) {
         MLOG("invalid output size visible=%dx%d coded=%dx%d\n", width, height, codedW, codedH);
         buffer->Release();
         return false;
+    }
+
+    IMFDXGIBuffer* dxgiBuf = nullptr;
+    if (SUCCEEDED(buffer->QueryInterface(__uuidof(IMFDXGIBuffer), (void**)&dxgiBuf)) &&
+        dxgiBuf) {
+        bool ok = extractD3DFrame(sample, buffer, mLastInputPts);
+        dxgiBuf->Release();
+        buffer->Release();
+        return ok;
     }
 
     BYTE* base = nullptr;
