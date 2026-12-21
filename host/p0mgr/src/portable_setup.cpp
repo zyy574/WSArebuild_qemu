@@ -554,7 +554,7 @@ std::wstring SetupUninstallKey(const std::wstring& root, const std::wstring& ver
         RegSetValueExW(h, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
     };
     setStr(L"DisplayName", L"WSArebuild");
-    setStr(L"DisplayVersion", version.empty() ? L"V0.5beta" : version);
+    setStr(L"DisplayVersion", version.empty() ? L"0.1.0" : version);
     setStr(L"Publisher", L"WSArebuild");
     setStr(L"InstallLocation", root);
     setStr(L"DisplayIcon", P0MgrPath(root));
@@ -600,10 +600,10 @@ std::wstring ReadVersion(const std::wstring& root, std::wstring& manifestArch) {
     Json j = Json::Obj();
     if (p0::ReadFileAll(Join(root, L"wsarebuild.json"), s) && Json::parse(s, j) && j.isObj()) {
         manifestArch = p0::Utf8ToWide(j["arch"].asStr(""));
-        return p0::Utf8ToWide(j["version"].asStr("V0.5beta"));
+        return p0::Utf8ToWide(j["version"].asStr("0.1.0"));
     }
     manifestArch.clear();
-    return L"V0.5beta";
+    return L"0.1.0";
 }
 
 std::wstring BuildReport(const std::wstring& root, const std::wstring& version, const Probe& p) {
@@ -611,7 +611,7 @@ std::wstring BuildReport(const std::wstring& root, const std::wstring& version, 
     const bool hybrid = p.pCores != p.physicalCores;
     swprintf_s(buf, _countof(buf),
                L"WSArebuild 便携版初始化\r\n"
-               L"版本/架构: %s %s\r\n"
+               L"版本/架构: v%s %s\r\n"
                L"解压根目录: %s\r\n\r\n"
                L"环境检测:\r\n"
                L"  %s Windows 虚拟机平台 / WHPX\r\n"
