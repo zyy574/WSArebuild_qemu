@@ -453,7 +453,14 @@ void Engine::PostStopInstance() {
     stopping_ = true;
     Enqueue(TaskKind::StopInstance);
 }
-void Engine::PostRestartInstance() { Enqueue(TaskKind::RestartInstance); }
+void Engine::PostRestartInstance() {
+    /* 重启 = 直接复用“停止实例 + 启动实例”两步；重启标记跨越两步，
+     * 让 UI 全程显示“正在重启”转圈并阻止重复点击。 */
+    restarting_ = true;
+    LogLine("INSTANCE restart requested: queue stop then start");
+    Enqueue(TaskKind::StopInstance, "restart");
+    Enqueue(TaskKind::StartInstance);
+}
 void Engine::PostSetFreezeMask(bool on) { Enqueue(TaskKind::SetFreezeMask, on ? "1" : "0"); }
 
 void Engine::PostSetVmConfig(const VmConfig& c) {
@@ -509,6 +516,7 @@ InstanceSnapshot Engine::GetInstanceSnapshot() {
         s.qemuPid = qemuPid_;
         s.sinceMs = instSinceMs_;
         s.stopping = stopping_;
+        s.restarting = restarting_;
         for (const auto& kv : owner_) {
             auto it = state_.find(kv.second);
             if (it == state_.end() || it->second.st != RunState::Live) continue;
@@ -713,7 +721,7 @@ void Engine::WorkerLoop() {
                 // 按需模式空闲自动关实例：所有受管屏都没有 Live/Snapshot 应用视为“无窗口”。
                 // Always 模式与 idleTimeoutSec=0 均禁用。冷启/启动命令在飞行中不计时。
                 VmConfig vc = GetVmConfig();
-                if (ready_ && !stopping_ && launching_.empty() && vc.runMode == RunMode::OnDemand &&
+                if (ready_ && !stopping_ && !restarting_ && launching_.empty() && vc.runMode == RunMode::OnDemand &&
                     vc.idleTimeoutSec > 0) {
                     bool anyWindow = false;
                     {
@@ -774,23 +782,16 @@ void Engine::Handle(const Task& t) {
                 LogLine("INSTANCE start failed");
                 if (ui_) PostMessageW(ui_, WM_P0_ERROR, 0, 0);
             }
+            if (restarting_.exchange(false)) LogLine("INSTANCE restart finished (stop + start)");
             if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
             break;
         case TaskKind::StopInstance:
-            StopQemu("user", 15000);
+            StopQemu(t.arg.empty() ? "user" : t.arg.c_str(), 15000);
             {
                 std::lock_guard<std::mutex> lk(exitMu_);
                 exitStopDone_ = true;
             }
             exitCv_.notify_all();
-            break;
-        case TaskKind::RestartInstance:
-            StopQemu("restart", 15000);
-            if (!EnsureInstance()) {
-                LogLine("INSTANCE restart: start step failed");
-                if (ui_) PostMessageW(ui_, WM_P0_ERROR, 0, 0);
-            }
-            if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
             break;
         case TaskKind::SetFreezeMask: {
             bool on = (t.arg == "1");
@@ -843,7 +844,7 @@ void Engine::Handle(const Task& t) {
             break;
         }
         case TaskKind::IdleStop:
-            if (ready_ && !stopping_) StopQemu("idle-timeout-explicit", 15000);
+            if (ready_ && !stopping_ && !restarting_) StopQemu("idle-timeout-explicit", 15000);
             break;
         case TaskKind::InstallApk:
             InstallApk(t.arg);
@@ -2128,11 +2129,11 @@ bool Engine::AnyAppWindow() {
 bool Engine::InterruptibleSleep(int ms) {
     uint64_t end = NowMs() + (uint64_t)(ms > 0 ? ms : 0);
     while (NowMs() < end) {
-        if (stop_ || stopping_ || !ready_ || HasPendingWork()) return false;
+        if (stop_ || stopping_ || restarting_ || !ready_ || HasPendingWork()) return false;
         uint64_t left = end - NowMs();
         Sleep((DWORD)(left > 80 ? 80 : left));
     }
-    return !(stop_ || stopping_ || !ready_ || HasPendingWork());
+    return !(stop_ || stopping_ || restarting_ || !ready_ || HasPendingWork());
 }
 
 void Engine::ConfigureGuestZram() {
@@ -2171,9 +2172,9 @@ bool Engine::RunMemoryReclaim(const char* reason) {
         Logf("RECLAIM skip reason=%s disabled", reason);
         return false;
     }
-    if (!ready_ || stopping_ || !serial_.alive()) {
-        Logf("RECLAIM skip reason=%s ready=%d stopping=%d serial=%d", reason,
-             ready_ ? 1 : 0, stopping_ ? 1 : 0, serial_.alive() ? 1 : 0);
+    if (!ready_ || stopping_ || restarting_ || !serial_.alive()) {
+        Logf("RECLAIM skip reason=%s ready=%d stopping=%d restarting=%d serial=%d", reason,
+             ready_ ? 1 : 0, stopping_ ? 1 : 0, restarting_ ? 1 : 0, serial_.alive() ? 1 : 0);
         return false;
     }
     int cooldownMs = EnvInt("P0MGR_RECLAIM_COOLDOWN_SEC", 15) * 1000;
@@ -2360,7 +2361,7 @@ bool Engine::RunMemoryReclaim(const char* reason) {
 }
 
 void Engine::MaybeMemoryPolicyTriggers() {
-    if (!ready_ || !startupDone_ || stopping_ || !serial_.alive()) return;
+    if (!ready_ || !startupDone_ || stopping_ || restarting_ || !serial_.alive()) return;
     if (EnvStr("P0MGR_RECLAIM", "1") == "0") return;
     VmConfig vc = GetVmConfig();
     bool pending = HasPendingWork();
@@ -2408,9 +2409,9 @@ void Engine::MaybeRunScheduledDropCache() {
     dropCacheDueMs_ = 0;
     std::string pkg = dropCachePkg_;
     dropCachePkg_.clear();
-    if (!ready_ || stopping_ || !serial_.alive()) {
-        Logf("DROPCACHE skip ready=%d stopping=%d serial=%d", ready_ ? 1 : 0,
-             stopping_ ? 1 : 0, serial_.alive() ? 1 : 0);
+    if (!ready_ || stopping_ || restarting_ || !serial_.alive()) {
+        Logf("DROPCACHE skip ready=%d stopping=%d restarting=%d serial=%d", ready_ ? 1 : 0,
+             stopping_ ? 1 : 0, restarting_ ? 1 : 0, serial_.alive() ? 1 : 0);
         return;
     }
     RunDropCache();
@@ -2450,7 +2451,7 @@ void Engine::MaybeRunScheduledDropCache() {
  * not stable) and run online resize2fs. Idempotent: resize2fs is a fast no-op
  * when the filesystem already fills the device. */
 void Engine::MaybeResizeData() {
-    if (!dataResizePending_ || !ready_ || stopping_) return;
+    if (!dataResizePending_ || !ready_ || stopping_ || restarting_) return;
     if (NowMs() < dataResizeNextMs_) return;
     std::string bv = serial_.Run("getprop sys.boot_completed", 8000, false, 0);
     if (Trim(bv) != "1") {

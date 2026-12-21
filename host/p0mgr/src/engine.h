@@ -61,6 +61,7 @@ struct InstanceSnapshot {
     uint64_t sinceMs = 0;         // 首次观测到该 pid 的时刻（NowMs 尺度），仅展示用
     bool pidAlive = false;
     bool stopping = false;        // 用户已点击“停止实例”，优雅关机流程进行中
+    bool restarting = false;      // 用户已点击“重启实例”，停止+启动流程进行中
     std::map<int, std::string> screens;  // guest disp -> 应用 label（Live 占用）
 };
 
@@ -132,7 +133,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, RestartInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, Shutdown };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, Shutdown };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -224,6 +225,7 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     std::atomic<bool> abortBoot_{false};   /* task 3: host-exit stop aborts a cold boot wait */
     std::atomic<bool> ready_{false};
     std::atomic<bool> stopping_{false};    /* UI: user stop in flight -> show "正在停止" + spinner */
+    std::atomic<bool> restarting_{false};  /* UI: restart = stop then start in flight -> "正在重启" + spinner */
     bool freshColdBoot_ = false;           /* worker-only: current AttachAll follows a cold boot */
     std::atomic<bool> freezeMask_{false};  /* task 1: true = fixed mask (blank + icon), false = real frame */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */

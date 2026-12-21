@@ -7,7 +7,9 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <wincodec.h>
 
 #include <algorithm>
@@ -66,6 +68,13 @@ uint64_t g_frameCount = 0;
 uint64_t g_uiLoopStartMs = 0;
 int g_tab = 0;  // 0 应用 / 1 选项
 
+// 局部刷新：只重绘发生变化的矩形（实例状态卡 / 底部 toast / 头部），
+// 避免每秒时钟、加载转圈等小动画触发整窗填充与全屏 Present。
+RECT g_uiCardRect = {0, 0, 0, 0};
+RECT g_uiHeaderRect = {0, 0, 0, 0};
+RECT g_uiFooterRect = {0, 0, 0, 0};
+bool g_cardRectValid = false;
+
 UINT g_dpi = 96;
 float g_scale = 1.0f;
 
@@ -77,8 +86,14 @@ std::atomic<bool> g_selfStop{false};
 // D3D11
 ID3D11Device* g_dev = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
+ID3D11DeviceContext1* g_ctx1 = nullptr;
 IDXGISwapChain* g_swap = nullptr;
-ID3D11RenderTargetView* g_rtv = nullptr;
+IDXGISwapChain1* g_swap1 = nullptr;
+ID3D11RenderTargetView* g_rtv = nullptr;    // 持久场景纹理的 RTV（局部重绘画在这上面）
+ID3D11Texture2D* g_sceneTex = nullptr;      // 持久场景纹理：保留全窗内容，只更新脏矩形
+UINT g_sceneW = 0, g_sceneH = 0;
+bool g_swapFlip = false;                    // FLIP_SEQUENTIAL swapchain（支持脏矩形 Present1）
+bool g_dirtyPresent = false;                // Present1 脏矩形是否可用（失败自动降级全量 Present）
 bool g_backendReady = false;
 
 // ImGui 字体
@@ -120,6 +135,10 @@ size_t g_installSeenOutput = 0;
 InstallState g_installSeenState = InstallState::None;
 std::string g_toast;
 double g_toastUntil = 0.0;
+// 设置应用后：若改动含需重启生效项且实例正在运行，弹窗询问是否立即重启。
+bool g_restartAskPending = false;
+bool g_restartAskOpen = false;
+std::string g_restartAskFields;
 
 // 列表行的“双击打开”：自己按抬起事件计时，不用 ImGui 的 IsMouseDoubleClicked
 // （后者以按下事件计数，触摸滑动会被误判成双击）。
@@ -706,13 +725,29 @@ void ApplyStyleAndFonts(bool rebuildFonts) {
 }
 
 // ---------------- D3D11 ----------------
+// 持久场景纹理：所有 ImGui 绘制先落到它上面；局部刷新时只更新脏矩形，
+// 再拷贝到后台缓冲。这样动画/时钟只填充几块小区域，不再每帧全屏重绘。
 void CreateRenderTarget() {
     if (!g_swap || !g_dev) return;
-    ID3D11Texture2D* backBuffer = nullptr;
-    if (SUCCEEDED(g_swap->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
-        g_dev->CreateRenderTargetView(backBuffer, nullptr, &g_rtv);
-        backBuffer->Release();
-    }
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return;
+    D3D11_TEXTURE2D_DESC bd{};
+    bb->GetDesc(&bd);
+    bb->Release();
+    g_sceneW = bd.Width;
+    g_sceneH = bd.Height;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = bd.Width;
+    td.Height = bd.Height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = bd.Format;
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &g_sceneTex)) || !g_sceneTex) return;
+    if (FAILED(g_dev->CreateRenderTargetView(g_sceneTex, nullptr, &g_rtv))) return;
 }
 
 void CleanupRenderTarget() {
@@ -720,37 +755,78 @@ void CleanupRenderTarget() {
         g_rtv->Release();
         g_rtv = nullptr;
     }
+    if (g_sceneTex) {
+        g_sceneTex->Release();
+        g_sceneTex = nullptr;
+    }
+    g_sceneW = 0;
+    g_sceneH = 0;
 }
 
 bool CreateDeviceD3D(HWND hWnd) {
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 2;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = hWnd;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    // 优先 FLIP_SEQUENTIAL（保留后台缓冲并支持 Present1 脏矩形局部呈现）；
+    // 老驱动/环境不支持时回退到 DISCARD，仍可局部渲染（退化为全量拷贝+Present）。
+    bool created = false;
+    bool flip = false;
+    for (int attempt = 0; attempt < 2 && !created; ++attempt) {
+        const bool wantFlip = (attempt == 0);
+        DXGI_SWAP_CHAIN_DESC sd{};
+        sd.BufferCount = 2;
+        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferDesc.RefreshRate.Numerator = 60;
+        sd.BufferDesc.RefreshRate.Denominator = 1;
+        sd.Flags = wantFlip ? 0 : DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.OutputWindow = hWnd;
+        sd.SampleDesc.Count = 1;
+        sd.SampleDesc.Quality = 0;
+        sd.Windowed = TRUE;
+        sd.SwapEffect = wantFlip ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : DXGI_SWAP_EFFECT_DISCARD;
 
-    D3D_FEATURE_LEVEL featureLevel;
-    const D3D_FEATURE_LEVEL levels[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
-    HRESULT res = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
-                                                D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &featureLevel, &g_ctx);
-    if (res == DXGI_ERROR_UNSUPPORTED) {
-        res = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-                                            &sd, &g_swap, &g_dev, &featureLevel, &g_ctx);
+        D3D_FEATURE_LEVEL featureLevel;
+        const D3D_FEATURE_LEVEL levels[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+        HRESULT res = D3D11CreateDeviceAndSwapChain(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &sd, &g_swap,
+                &g_dev, &featureLevel, &g_ctx);
+        if (res == DXGI_ERROR_UNSUPPORTED) {
+            res = D3D11CreateDeviceAndSwapChain(
+                    nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &sd, &g_swap,
+                    &g_dev, &featureLevel, &g_ctx);
+        }
+        if (SUCCEEDED(res) && g_swap && g_dev && g_ctx) {
+            created = true;
+            flip = wantFlip;
+        } else {
+            if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+            if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+            if (g_swap) { g_swap->Release(); g_swap = nullptr; }
+        }
     }
-    if (FAILED(res) || !g_swap || !g_dev || !g_ctx) return false;
+    if (!created || !g_swap || !g_dev || !g_ctx) return false;
+    g_swapFlip = flip;
+    if (flip) {
+        g_swap->QueryInterface(IID_PPV_ARGS(&g_swap1));
+        g_dev->QueryInterface(IID_PPV_ARGS(&g_ctx1));
+        g_dirtyPresent = (g_swap1 != nullptr);
+    } else {
+        g_dirtyPresent = false;
+    }
+    Logf("UI D3D11 swapchain effect=%s present1=%d", flip ? "FLIP_SEQUENTIAL" : "DISCARD",
+         g_dirtyPresent ? 1 : 0);
     CreateRenderTarget();
-    return g_rtv != nullptr;
+    return g_rtv != nullptr && g_sceneTex != nullptr && g_sceneW != 0 && g_sceneH != 0;
 }
 
 void CleanupDeviceD3D() {
     CleanupRenderTarget();
+    if (g_swap1) {
+        g_swap1->Release();
+        g_swap1 = nullptr;
+    }
+    if (g_ctx1) {
+        g_ctx1->Release();
+        g_ctx1 = nullptr;
+    }
     if (g_swap) {
         g_swap->Release();
         g_swap = nullptr;
@@ -763,6 +839,82 @@ void CleanupDeviceD3D() {
         g_dev->Release();
         g_dev = nullptr;
     }
+}
+
+// ---------------- 局部重绘 / 脏矩形呈现 ----------------
+static RECT IntersectUiRect(const RECT& a, const RECT& b) {
+    RECT r;
+    r.left = std::max(a.left, b.left);
+    r.top = std::max(a.top, b.top);
+    r.right = std::min(a.right, b.right);
+    r.bottom = std::min(a.bottom, b.bottom);
+    return r;
+}
+
+static void MergeUiRects(std::vector<RECT>& rects) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < rects.size() && !changed; ++i) {
+            for (size_t j = i + 1; j < rects.size(); ++j) {
+                RECT inter = IntersectUiRect(rects[i], rects[j]);
+                if (inter.right >= inter.left && inter.bottom >= inter.top) {
+                    rects[i].left = std::min(rects[i].left, rects[j].left);
+                    rects[i].top = std::min(rects[i].top, rects[j].top);
+                    rects[i].right = std::max(rects[i].right, rects[j].right);
+                    rects[i].bottom = std::max(rects[i].bottom, rects[j].bottom);
+                    rects.erase(rects.begin() + (ptrdiff_t)j);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// 把 ImGui 的每个绘制命令裁剪到脏矩形内，只栅格化/填充该区域。
+// 修改的 ClipRect 在返回前完整恢复，不污染下一帧。
+static void RenderImGuiClippedToRects(ImDrawData* dd, const std::vector<RECT>& rects) {
+    struct ClipBackup {
+        ImDrawCmd* cmd;
+        ImVec4 clip;
+    };
+    std::vector<ClipBackup> backup;
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+        ImDrawList* dl = dd->CmdLists[n];
+        for (int i = 0; i < dl->CmdBuffer.Size; ++i) {
+            ImDrawCmd& cmd = dl->CmdBuffer[i];
+            backup.push_back(ClipBackup{&cmd, cmd.ClipRect});
+        }
+    }
+    for (const RECT& r : rects) {
+        const ImVec4 clip((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
+        for (ClipBackup& b : backup) {
+            ImVec4 c = b.clip;
+            c.x = std::max(c.x, clip.x);
+            c.y = std::max(c.y, clip.y);
+            c.z = std::min(c.z, clip.z);
+            c.w = std::min(c.w, clip.w);
+            b.cmd->ClipRect = c;
+        }
+        ImGui_ImplDX11_RenderDrawData(dd);
+    }
+    for (ClipBackup& b : backup) b.cmd->ClipRect = b.clip;
+}
+
+static void CopySceneToBackBuffer(const std::vector<RECT>* dirtyRects) {
+    if (!g_swap || !g_ctx || !g_sceneTex) return;
+    ID3D11Texture2D* dst = nullptr;
+    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&dst))) || !dst) return;
+    if (!dirtyRects) {
+        g_ctx->CopyResource(dst, g_sceneTex);
+    } else {
+        for (const RECT& r : *dirtyRects) {
+            D3D11_BOX box{(UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1};
+            g_ctx->CopySubresourceRegion(dst, 0, (UINT)r.left, (UINT)r.top, 0, g_sceneTex, 0, &box);
+        }
+    }
+    dst->Release();
 }
 
 // ---------------- 绘制小件 ----------------
@@ -864,6 +1016,9 @@ void RenderHome() {
         const ImVec2 cpos = ImGui::GetCursorScreenPos();
         const float cw = ImGui::GetContentRegionAvail().x;
         const float ch = 76 * s;
+        g_uiCardRect = RECT{(LONG)std::floor(cpos.x - 3 * s), (LONG)std::floor(cpos.y - 3 * s),
+                            (LONG)std::ceil(cpos.x + cw + 3 * s), (LONG)std::ceil(cpos.y + ch + 3 * s)};
+        g_cardRectValid = true;
         dl->AddRectFilled(cpos, ImVec2(cpos.x + cw, cpos.y + ch), ToU32(g_pal.card), 10 * s);
         dl->AddRect(cpos, ImVec2(cpos.x + cw, cpos.y + ch), ToU32(g_pal.cardBorder), 10 * s, 0, 1.0f);
 
@@ -892,15 +1047,22 @@ void RenderHome() {
                 break;
             }
         }
+        if (snap.restarting) {
+            title = "实例重启中…";
+            sub = "正在停止旧实例并重新启动…";
+            dotCol = g_pal.amber;
+        }
         dl->AddCircleFilled(ImVec2(cpos.x + 24 * s, cpos.y + ch * 0.5f), 5 * s, ToU32(dotCol));
         dl->AddText(g_fontBody, g_fontBody->FontSize, ImVec2(cpos.x + 40 * s, cpos.y + 14 * s), ToU32(g_pal.text),
                     title);
         dl->AddText(g_fontBody, 12.5f * s, ImVec2(cpos.x + 40 * s, cpos.y + 42 * s), ToU32(g_pal.dim), sub.c_str());
 
         const bool stopping = snap.stopping;
-        const bool canStart = (snap.state == InstanceState::Stopped || snap.state == InstanceState::Running) && !stopping;
+        const bool restarting = snap.restarting;
+        const bool busy = stopping || restarting;
+        const bool canStart = (snap.state == InstanceState::Stopped || snap.state == InstanceState::Running) && !busy;
         const bool canStop = ((snap.state == InstanceState::Ready || snap.state == InstanceState::Running) ||
-                              (snap.qemuPid != 0 && snap.pidAlive)) && !stopping;
+                              (snap.qemuPid != 0 && snap.pidAlive)) && !busy;
         const float bw = 92 * s, bh = 32 * s, gap = 8 * s;
         float bx = cpos.x + cw - 16 * s - (bw * 3 + gap * 2);
         const float by = cpos.y + (ch - bh) * 0.5f;
@@ -914,7 +1076,8 @@ void RenderHome() {
             g_eng->PostStopInstance();
         bx += bw + gap;
         ImGui::SetCursorScreenPos(ImVec2(bx, by));
-        if (InstanceButton("重启实例", "##instrestart", ImVec2(bw, bh), canStop, false, s) && g_eng)
+        if (InstanceButton(restarting ? "正在重启" : "重启实例", "##instrestart", ImVec2(bw, bh), canStop, restarting, s) &&
+            g_eng)
             g_eng->PostRestartInstance();
 
         ImGui::SetCursorScreenPos(ImVec2(cpos.x, cpos.y + ch + 12 * s));
@@ -1076,7 +1239,10 @@ void RenderOptions() {
     const float s = g_scale;
     const float pad = 22 * s;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 16 * s));
-    ImGui::BeginChild("##options", ImVec2(0, ImGui::GetContentRegionAvail().y),
+    const float actionsH = 78 * s;
+    float scrollH = ImGui::GetContentRegionAvail().y - actionsH;
+    if (scrollH < 120 * s) scrollH = 120 * s;
+    ImGui::BeginChild("##options", ImVec2(0, scrollH),
                       ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
 
     // 整页草稿：所有设置项先改本地，页尾“应用设置/放弃修改”对整页统一生效。
@@ -1216,47 +1382,88 @@ void RenderOptions() {
         }
     }
 
-    // 整页操作按钮：始终显示，对上面所有设置项（冻结画面 + 虚拟机配置）统一生效。
-    ImGui::Spacing();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+
+    // 整页操作按钮：固定在设置页底部，始终可见，不随设置项滚动。
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 10 * s));
+    ImGui::BeginChild("##options_actions", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::Separator();
-    SectionHeader("设置操作");
     {
-        if (!g_eng) {
-            DimWrapped("管理器引擎未就绪。");
+        const bool haveEng = (g_eng != nullptr);
+        ImGui::BeginDisabled(!haveEng || !dirty);
+        const bool applyClicked = ImGui::Button("应用设置", ImVec2(120 * s, 32 * s));
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 8 * s);
+        ImGui::BeginDisabled(!haveEng || !dirty);
+        const bool revertClicked = ImGui::Button("放弃修改", ImVec2(120 * s, 32 * s));
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 12 * s);
+        if (!haveEng) {
+            ImGui::TextColored(g_pal.dim, "管理器引擎未就绪。");
         } else if (dirty) {
-            if (ImGui::Button("应用设置", ImVec2(120 * s, 32 * s))) {
-                // 只在提交时规整到合法范围，并把草稿同步为实际提交值。
-                int mem = d.mem < 512 ? 512 : (d.mem > 16384 ? 16384 : d.mem);
-                int cpu = d.cpu < 1 ? 1 : (d.cpu > 64 ? 64 : d.cpu);
-                int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
-                int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
-                d.mem = mem; d.cpu = cpu; d.idle = idle; d.dataMax = dataMax;
-                VmConfig c;
-                c.memMb = mem;
-                c.cpuCores = cpu;
-                c.idleTimeoutSec = idle;
-                c.dataMaxGb = dataMax;
-                c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
-                c.zramAlg = (d.zram == "zstd") ? "zstd" : "lz4";
-                c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
-                c.vulkanEnabled = d.vulkan;
-                Logf("UI options apply freeze=%d maxMem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
-                     d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
-                     c.zramAlg.c_str(), c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                     c.vulkanEnabled ? 1 : 0);
-                g_eng->PostSetFreezeMask(d.freeze);
-                g_eng->PostSetVmConfig(c);
-            }
-            ImGui::SameLine(0, 8 * s);
-            if (ImGui::Button("放弃修改", ImVec2(120 * s, 32 * s))) {
-                reloadFromEngine();
-                Logf("UI options revert");
-            }
+            ImGui::TextColored(g_pal.dim, "有未应用的修改");
         } else {
             ImGui::TextColored(g_pal.dim, "已应用（无待提交的修改）");
         }
-    }
 
+        if (applyClicked && haveEng) {
+            // 只在提交时规整到合法范围，并把草稿同步为实际提交值。
+            int mem = d.mem < 512 ? 512 : (d.mem > 16384 ? 16384 : d.mem);
+            int cpu = d.cpu < 1 ? 1 : (d.cpu > 64 ? 64 : d.cpu);
+            int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
+            int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
+            d.mem = mem; d.cpu = cpu; d.idle = idle; d.dataMax = dataMax;
+            VmConfig c;
+            c.memMb = mem;
+            c.cpuCores = cpu;
+            c.idleTimeoutSec = idle;
+            c.dataMaxGb = dataMax;
+            c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
+            c.zramAlg = (d.zram == "zstd") ? "zstd" : "lz4";
+            c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
+            c.vulkanEnabled = d.vulkan;
+            const VmConfig old = g_eng->GetVmConfig();
+            const bool oldFreeze = g_eng->FreezeMask();
+            std::string restartFields;
+            auto addRestartField = [&](const char* name) {
+                if (!restartFields.empty()) restartFields += "、";
+                restartFields += name;
+            };
+            if (c.memMb != old.memMb) addRestartField("最大内存");
+            if (c.cpuCores != old.cpuCores) addRestartField("CPU 核心数");
+            if (c.zramAlg != old.zramAlg) addRestartField("ZRAM 算法");
+            if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
+            if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
+                 d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
+                 c.zramAlg.c_str(), c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
+                 c.vulkanEnabled ? 1 : 0);
+            g_eng->PostSetFreezeMask(d.freeze);
+            g_eng->PostSetVmConfig(c);
+            const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
+            const bool active = (snap.state != InstanceState::Stopped) ||
+                                (snap.qemuPid != 0 && snap.pidAlive);
+            if (!restartFields.empty() && active) {
+                g_restartAskFields = restartFields;
+                g_restartAskPending = true;
+                g_uiDirty = true;
+                Logf("UI options ask restart fields=%s (freeze=%d)", restartFields.c_str(),
+                     oldFreeze == d.freeze ? 0 : 1);
+            } else if (!restartFields.empty()) {
+                ShowToast("设置已保存，将在下次启动实例时生效");
+                Logf("UI options saved pending-restart fields=%s (instance stopped)", restartFields.c_str());
+            } else {
+                ShowToast(oldFreeze == d.freeze ? "设置已应用并立即生效" : "设置已应用并立即生效（冻结遮罩已更新）");
+                Logf("UI options applied immediate-only");
+            }
+        }
+        if (revertClicked && haveEng) {
+            reloadFromEngine();
+            Logf("UI options revert");
+        }
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
@@ -1289,6 +1496,11 @@ void RenderUi() {
         ImGui::OpenPopup("安装 APK");
         g_installPending = false;
     }
+    if (g_restartAskPending) {
+        ImGui::OpenPopup("重启实例确认");
+        g_restartAskOpen = true;
+        g_restartAskPending = false;
+    }
 
     const ImVec2 wp = ImGui::GetWindowPos();
     const float ww = ImGui::GetWindowWidth();
@@ -1296,6 +1508,8 @@ void RenderUi() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float headerH = 60 * s;
     const float footH = 26 * s;
+    g_uiHeaderRect = RECT{0, 0, (LONG)std::ceil(ww), (LONG)std::ceil(headerH) + 1};
+    g_uiFooterRect = RECT{0, (LONG)std::floor(wh - footH) - 1, (LONG)std::ceil(ww), (LONG)std::ceil(wh) + 1};
 
     // 顶部栏：左侧标签页（应用 / 选项），右侧连接状态
     dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + headerH), ToU32(g_pal.header));
@@ -1329,7 +1543,10 @@ void RenderUi() {
         if (g_eng) snap = g_eng->GetInstanceSnapshot();
         std::string stShow = "实例未启动";
         ImVec4 stCol = g_pal.gray;
-        if (snap.state == InstanceState::Ready) {
+        if (snap.restarting) {
+            stShow = "实例重启中…";
+            stCol = g_pal.amber;
+        } else if (snap.state == InstanceState::Ready) {
             stShow = snap.qemuPid ? ("已连接 · PID " + std::to_string(snap.qemuPid)) : "已连接";
             stCol = g_pal.green;
         } else if (snap.state == InstanceState::Starting) {
@@ -1355,8 +1572,10 @@ void RenderUi() {
     ImGui::BeginChild("##content", ImVec2(0, contentH), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     if (g_tab == 0)
         RenderHome();
-    else
+    else {
+        g_cardRectValid = false;
         RenderOptions();
+    }
     ImGui::EndChild();
 
     // 底部提示
@@ -1420,6 +1639,71 @@ void RenderUi() {
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleVar(3);
+    }
+
+    // 设置应用后的重启询问模态框：仅在含“需重启生效”改动且实例正在运行时弹出。
+    if (g_restartAskOpen) {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float modalW = std::max(360.0f * s, std::min(520.0f * s, vp->WorkSize.x - 40.0f * s));
+        const float modalH = std::max(190.0f * s, std::min(240.0f * s, vp->WorkSize.y - 40.0f * s));
+        ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(
+                ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * s, 20.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f * s, 10.0f * s));
+        bool open = true;
+        if (ImGui::BeginPopupModal("重启实例确认", &open,
+                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+            ImGui::PushFont(g_fontBold);
+            ImGui::TextColored(g_pal.accent, "是否重启实例以应用设置？");
+            ImGui::PopFont();
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, g_pal.dim);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted("以下修改已保存，但需要重启实例后才能生效：");
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            ImGui::PushStyleColor(ImGuiCol_Text, g_pal.accent);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(g_restartAskFields.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::TextUnformatted("是否立即重启实例？");
+            ImGui::Spacing();
+            const float btnW = 104.0f * s;
+            const float gap = 8.0f * s;
+            float bx = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - btnW * 2 - gap;
+            if (bx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(bx);
+            if (ImGui::Button("稍后", ImVec2(btnW, 30.0f * s)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ImGui::CloseCurrentPopup();
+                g_restartAskOpen = false;
+                open = false;
+                ShowToast("设置已保存，实例未重启；需重启生效项将在下次启动时生效");
+                Logf("UI options ask restart: deferred");
+            }
+            ImGui::SameLine(0, gap);
+            ImGui::PushStyleColor(ImGuiCol_Button, g_pal.accent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, g_pal.accentHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, g_pal.accentPressed);
+            ImGui::PushStyleColor(ImGuiCol_Text, g_pal.onAccent);
+            if (ImGui::Button("立即重启", ImVec2(btnW, 30.0f * s))) {
+                ImGui::PopStyleColor(4);
+                ImGui::CloseCurrentPopup();
+                g_restartAskOpen = false;
+                open = false;
+                if (g_eng) g_eng->PostRestartInstance();
+                ShowToast("正在重启实例…");
+                Logf("UI options ask restart: accepted");
+            } else {
+                ImGui::PopStyleColor(4);
+            }
+            ImGui::EndPopup();
+        }
+        if (!open) g_restartAskOpen = false;
         ImGui::PopStyleVar(3);
     }
 
@@ -1596,6 +1880,7 @@ uint64_t UiStateHash() {
     mix((uint64_t)snap.state);
     mix((uint64_t)snap.qemuPid);
     mix(snap.stopping ? 1 : 0);
+    mix(snap.restarting ? 1 : 0);
     mix(snap.pidAlive ? 1 : 0);
     mix((uint64_t)snap.screens.size());
     for (const auto& kv : snap.screens) {
@@ -1616,7 +1901,10 @@ uint64_t UiStateHash() {
 bool UiContinuousFrames(uint64_t nowMs) {
     if (g_touch.inertia) return true;
     if (nowMs < g_forceFramesUntilMs) return true;
-    if (g_eng && g_eng->GetInstanceSnapshot().stopping) return true;
+    if (g_eng) {
+        const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
+        if ((snap.stopping || snap.restarting) && g_tab == 0) return true;
+    }
     if (g_eng && g_eng->GetInstallSnapshot().state == InstallState::Running) return true;
     if (g_touch.active) return false;  // 手指按住不动时无需刷帧；移动/松手会置 dirty
     if (ImGui::IsAnyItemActive()) return true;
@@ -1872,12 +2160,18 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             continue;
         }
         const uint64_t now = NowMs();
-        bool needFrame = g_uiDirty;
+        bool frameFull = g_uiDirty;
         g_uiDirty = false;
-        if (TouchTick(now)) needFrame = true;
+        std::vector<RECT> frameRects;
+        auto addPartial = [&](const RECT& r) {
+            if (frameFull) return;
+            if (r.right <= r.left || r.bottom <= r.top) return;
+            frameRects.push_back(r);
+        };
+        if (TouchTick(now)) frameFull = true;  // 触摸拖动/惯性涉及列表滚动，整页更新
         if (g_toastWallUntilMs && now >= g_toastWallUntilMs) {
             g_toastWallUntilMs = 0;
-            needFrame = true;  // 到点重绘一次让 toast 消失
+            addPartial(g_uiFooterRect);  // 到点只重绘底部 toast 条，让 toast 消失
         }
         if (now - lastPollMs >= 1000) {
             lastPollMs = now;
@@ -1885,23 +2179,51 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             if (!haveSig || sig != lastSig) {
                 lastSig = sig;
                 haveSig = true;
-                needFrame = true;  // 无消息兜底：发现引擎/应用状态变化
+                frameFull = true;  // 无消息兜底：发现引擎/应用状态变化，整页更新
             } else if (g_eng && g_tab == 0) {
                 const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
-                if (snap.state == InstanceState::Ready) needFrame = true;  // 已运行时间每秒刷新
+                if (snap.state == InstanceState::Ready) {
+                    if (g_cardRectValid) addPartial(g_uiCardRect);  // 已运行时间只刷新实例卡片
+                    else frameFull = true;
+                }
             }
         }
         const bool continuous = UiContinuousFrames(now);
-        if (needFrame || continuous) {
+        if (continuous) {
+            bool spinnerOnly = false;
+            if (g_eng && g_tab == 0 && g_cardRectValid) {
+                const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
+                const bool spinner = snap.stopping || snap.restarting;
+                const bool otherAnim = g_touch.inertia || g_touch.active || now < g_forceFramesUntilMs ||
+                                       ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput ||
+                                       g_eng->GetInstallSnapshot().state == InstallState::Running;
+                spinnerOnly = spinner && !otherAnim;
+            }
+            if (spinnerOnly) addPartial(g_uiCardRect);  // 停止/重启转圈只重绘实例卡片
+            else frameFull = true;
+        }
+        std::vector<RECT> drawRects;
+        if (!frameFull) {
+            const RECT client{0, 0, (LONG)g_sceneW, (LONG)g_sceneH};
+            for (const RECT& r : frameRects) {
+                RECT c = IntersectUiRect(r, client);
+                if (c.right > c.left && c.bottom > c.top) drawRects.push_back(c);
+            }
+            MergeUiRects(drawRects);
+            if (continuous && drawRects.empty()) frameFull = true;
+        }
+        const bool needRender = frameFull || !drawRects.empty();
+        if (needRender) {
             static int frameDebug = -1;
             if (frameDebug < 0) frameDebug = EnvFlag("P0MGR_FRAME_DEBUG") ? 1 : 0;
             if (frameDebug && (g_frameCount < 3 || (g_frameCount % 30) == 0)) {
-                Logf("UI frame n=%llu elapsedMs=%llu need=%d cont=%d dirty=%d forceRemain=%lld active=%d text=%d touchA=%d touchI=%d stopping=%d",
-                     (unsigned long long)g_frameCount, (unsigned long long)(now - g_uiLoopStartMs), needFrame ? 1 : 0,
-                     continuous ? 1 : 0, g_uiDirty ? 1 : 0,
+                Logf("UI frame n=%llu elapsedMs=%llu full=%d rects=%zu cont=%d forceRemain=%lld active=%d text=%d touchA=%d touchI=%d stopping=%d restarting=%d",
+                     (unsigned long long)g_frameCount, (unsigned long long)(now - g_uiLoopStartMs),
+                     frameFull ? 1 : 0, drawRects.size(), continuous ? 1 : 0,
                      (long long)g_forceFramesUntilMs - (long long)now, ImGui::IsAnyItemActive() ? 1 : 0,
                      ImGui::GetIO().WantTextInput ? 1 : 0, g_touch.active ? 1 : 0, g_touch.inertia ? 1 : 0,
-                     (g_eng && g_eng->GetInstanceSnapshot().stopping) ? 1 : 0);
+                     (g_eng && g_eng->GetInstanceSnapshot().stopping) ? 1 : 0,
+                     (g_eng && g_eng->GetInstanceSnapshot().restarting) ? 1 : 0);
             }
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
@@ -1909,11 +2231,41 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             ImGui::NewFrame();
             RenderUi();
             ImGui::Render();
+            ImDrawData* dd = ImGui::GetDrawData();
             const float clear[4] = {g_pal.bg.x, g_pal.bg.y, g_pal.bg.z, 1.0f};
-            g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-            g_ctx->ClearRenderTargetView(g_rtv, clear);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-            g_swap->Present(1, 0);
+            ID3D11RenderTargetView* rt = g_rtv;
+            g_ctx->OMSetRenderTargets(1, &rt, nullptr);
+            if (frameFull) {
+                g_ctx->ClearRenderTargetView(g_rtv, clear);
+                ImGui_ImplDX11_RenderDrawData(dd);
+                CopySceneToBackBuffer(nullptr);
+            } else {
+                if (g_ctx1) {
+                    for (const RECT& r : drawRects) {
+                        D3D11_RECT dr{r.left, r.top, r.right, r.bottom};
+                        g_ctx1->ClearView(g_rtv, clear, &dr, 1);
+                    }
+                }
+                RenderImGuiClippedToRects(dd, drawRects);
+                CopySceneToBackBuffer(&drawRects);
+            }
+            if (!frameFull && g_swapFlip && g_swap1 && g_dirtyPresent) {
+                DXGI_PRESENT_PARAMETERS pp{};
+                pp.DirtyRectsCount = (UINT)drawRects.size();
+                pp.pDirtyRects = drawRects.data();
+                HRESULT hr = g_swap1->Present1(1, 0, &pp);
+                if (FAILED(hr)) {
+                    Logf("UI Present1 dirty rects failed hr=0x%08lX; degrade to full present",
+                         (unsigned long)hr);
+                    g_dirtyPresent = false;
+                    CopySceneToBackBuffer(nullptr);
+                    g_swap->Present(1, 0);
+                }
+            } else {
+                // 无 FLIP_SEQUENTIAL 保留后台缓冲时：仍只局部渲染，但要全量拷贝场景纹理再 Present。
+                if (!frameFull) CopySceneToBackBuffer(nullptr);
+                g_swap->Present(1, 0);
+            }
             ++g_frameCount;
             continue;  // 连续动画直接下一帧（Present(1,0) 已按 vsync 节流）
         }
