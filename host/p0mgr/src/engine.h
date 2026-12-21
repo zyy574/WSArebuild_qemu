@@ -30,8 +30,10 @@ enum class RunState { NotRunning, Live, Snapshot };
 enum class RunMode { OnDemand, Always };
 
 // 内存管理偏好（UI 可选项，立即生效；持久化到 data\settings.json 的 memPolicy）
-//   Smart   ：智能管理，无窗口启动完成 / 三分钟无窗口 / 关窗后内存压力高时执行完整压缩回收（默认）
-//   Minimize：最小化内存占用，每次用户关闭应用后都执行完整压缩回收
+//   Smart   ：智能管理（默认）。关窗 / 无窗口启动完成 / 连续 3 分钟无窗口时只做
+//             drop_caches + FPR；完整压缩回收只在宿主可用内存低于低水位时执行。
+//   Minimize：最小化内存占用。每次用户关闭应用后都执行 drop_caches + 完整压缩回收
+//             （FPR 随该次回收一并完成，不单独再发）。
 enum class MemPolicy { Smart, Minimize };
 
 // 实例/VM 配置（选项页编辑，写入 data\settings.json）
@@ -193,6 +195,8 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     void RunDropCache();
     void ConfigureGuestZram();
     bool RunMemoryReclaim(const char* reason);
+    bool RunFpr(const char* reason);            /* 独立 FPR 动作：确认 balloon/FPR 可用并等待一次上报窗口 */
+    void PollHostMemoryPressure();              /* 宿主低内存检测（通知 + 可用物理内存水位，带迟滞） */
     void MaybeMemoryPolicyTriggers();
     bool AnyAppWindow();
     bool HasPendingWork();
@@ -233,6 +237,10 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     uint64_t dropCacheDueMs_ = 0;          /* worker-only: D 的延迟 drop_caches 到期时刻；0=无待办 */
     std::string dropCachePkg_;             /* worker-only: 排队中的关窗应用包名 */
     uint64_t lastReclaimEndMs_ = 0;        /* worker-only: 上次完整内存回收结束时刻 */
+    bool hostPressure_ = false;            /* worker-only: 宿主处于低内存压力状态（迟滞后的状态位） */
+    uint64_t hostPressureSinceMs_ = 0;     /* worker-only: 进入宿主低内存压力状态的时刻 */
+    uint64_t hostReclaimNextMs_ = 0;       /* worker-only: 下次允许因宿主低内存触发回收的时刻（重试节流） */
+    HANDLE lowMemNotify_ = nullptr;        /* CreateMemoryResourceNotification(LowMemoryResourceNotification) */
     bool bootReclaimPending_ = false;      /* worker-only: 本次实例启动后尚未做“无窗口启动完成”回收 */
     uint64_t noWindowSinceMs_ = 0;         /* worker-only: 本次连续无应用窗口起点（用于智能管理 3 分钟空闲触发） */
     bool idleReclaimDone_ = false;         /* worker-only: 本次连续无窗口期间已触发过空闲回收 */

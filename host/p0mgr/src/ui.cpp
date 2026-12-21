@@ -1376,12 +1376,14 @@ void RenderOptions() {
             DimWrapped("guest 内压缩换出匿名页所用算法；需内核支持 zram，管理器在冷启完成后按此重配 zram，下次启动实例时生效。");
 
             ImGui::TextUnformatted("内存管理偏好");
-            ImGui::RadioButton("最小化内存占用（每次关闭应用后都压缩回收）", &d.policy, 0);
-            ImGui::RadioButton("智能管理（无窗口启动/空闲 3 分钟/内存紧张时压缩回收）", &d.policy, 1);
-            DimWrapped("立即生效。两种模式都在用户关窗 5 秒去抖后执行 drop_caches；完整回收按动态反馈逐步压 balloon，"
-                       "试探到不再释放即停并回满，保留 MemAvailable 安全下限。"
-                       "智能管理仅在启动完成无窗口、连续 3 分钟无窗口或关窗后 MemAvailable 低于阈值时执行完整回收；"
-                       "最小化内存占用在每次关窗后都执行完整回收。");
+            ImGui::RadioButton("最小化内存占用（每次关闭应用后都执行 drop_caches + 完整压缩回收）", &d.policy, 0);
+            ImGui::RadioButton("智能管理（关窗后仅 drop_caches + FPR；宿主内存不足时才完整压缩回收）", &d.policy, 1);
+            DimWrapped("立即生效。两种模式都在用户关窗 5 秒去抖后执行 drop_caches（清空 guest 页缓存）。"
+                       "智能管理随后执行独立 FPR（自由页上报，随 drop_caches 之后的一个上报周期完成），"
+                       "仅在宿主可用物理内存低于低水位（默认 1024 MB，回满到高水位后解除）时执行完整压缩回收；"
+                       "没有窗口时启动完成/空闲 3 分钟也只做 drop_caches + FPR。"
+                       "最小化内存占用在每次关窗后都执行完整压缩回收，FPR 随该次回收一起完成，不单独再发。"
+                       "完整回收按动态反馈逐步压 balloon，试探到不再释放即停并回满，保留 MemAvailable 安全下限。");
 
             ImGui::TextUnformatted("data 分区容量上限 (GiB)");
             ImGui::SetNextItemWidth(180 * s);

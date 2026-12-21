@@ -12,6 +12,12 @@
 
 namespace p0 {
 
+// BUG-01: 带标记的整数命令（如 wc -c）。shell 用 printf '__P0SZ_%s__\n' B / E
+// 拼接标记，回显的命令行里只有 '%s' 不会出现完整标记字面量；解析只认两条
+// 标记行之间唯一的纯数字行，内核日志/回声/噪声行一律忽略。
+std::string BuildMarkedSizeCmd(const std::string& shellExpr);
+bool ParseMarkedSize(const std::string& out, long long& value);
+
 class SerialConsole {
 public:
     ~SerialConsole();

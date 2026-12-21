@@ -12,6 +12,19 @@ static const char* kTail = "__M1END__";
 // 这样串口终端回显的整条命令里不会出现连续 kTail，避免误判命令已完成。
 static const char* SplitTailEcho() { return "__M1\"\"END__"; }
 
+// BUG-01: 尺寸标记。命令里写成 printf '__P0SZ_%s__\n' B，回显命令行中只含
+// '%s' 占位，不含完整标记字面量；实际输出才是 __P0SZ_B__ / __P0SZ_E__。
+static const char* kSizeBegin = "__P0SZ_B__";
+static const char* kSizeEnd = "__P0SZ_E__";
+
+std::string BuildMarkedSizeCmd(const std::string& shellExpr) {
+    return "printf '__P0SZ_%s__\\n' B; " + shellExpr + "; printf '__P0SZ_%s__\\n' E";
+}
+
+bool ParseMarkedSize(const std::string& out, long long& value) {
+    return ParseMarkedInt64(out, kSizeBegin, kSizeEnd, value);
+}
+
 SerialConsole::~SerialConsole() { Close(); }
 
 bool SerialConsole::Connect(int port, int waitMs) {
@@ -166,6 +179,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
             if (StartsWith(l, "console:")) continue;
             if (l.find("m1.out") != std::string::npos) continue;  // 回显的包装命令行
             if (l.find(kTail) != std::string::npos) continue;
+            if (IsKernelLogLine(l)) continue;  // BUG-01: 异步内核 printk 行不进入命令结果
             out += l;
             out += "\n";
         }

@@ -521,6 +521,80 @@ static void p0_whpx_soft_bind_big(unsigned cpu_index)
 }
 #endif
 
+#ifdef _WIN32
+/* P0 (v0.5 BUG-03, ARM64): On WoA WHPX, when the guest touches a GPA whose
+ * host page was decommitted by ram_block_discard_range() (free-page-reporting
+ * / balloon inflate), the exit is WHvRunVpExitReasonGpaIntercept with a zero
+ * Syndrome instead of a host access violation caught by the x64 VEH in
+ * physmem.c.  Recommit the backing page (256 KiB chunk, same policy as the
+ * VEH) and retry the instruction without advancing the PC. */
+static volatile LONG64 whpx_p0_recommit_calls;
+static volatile LONG64 whpx_p0_recommit_bytes;
+static volatile LONG64 whpx_p0_recommit_logs;
+
+static int p0_whpx_recommit_gpa(uint64_t gpa, size_t *len_out)
+{
+    const size_t hpage = qemu_real_host_page_size();
+    const size_t chunk = 256 * 1024;
+    hwaddr xlat = 0, plen = 0;
+    MemTxAttrs attrs = {};
+    MemoryRegion *mr;
+    uint8_t *ram;
+    uintptr_t lo, hi, host, base;
+    uint64_t mrsize;
+    SIZE_T len;
+    int ok = 0;
+
+    rcu_read_lock();
+    mr = address_space_translate(&address_space_memory, gpa, &xlat, &plen,
+                                 false, attrs);
+    if (!mr || !memory_region_is_ram(mr) || memory_region_is_ram_device(mr)) {
+        rcu_read_unlock();
+        return 0;
+    }
+    ram = memory_region_get_ram_ptr(mr);
+    mrsize = memory_region_size(mr);
+    lo = (uintptr_t)ram;
+    hi = lo + mrsize;
+    host = (uintptr_t)(ram + xlat);
+    if (xlat < mrsize && host >= lo && host < hi) {
+        base = host & ~(uintptr_t)(chunk - 1);
+        if (base < lo) {
+            base = lo & ~(uintptr_t)(hpage - 1);
+        }
+        len = chunk;
+        if (base + len > hi) {
+            len = hi - base;
+        }
+        if (len < hpage) {
+            base = host & ~(uintptr_t)(hpage - 1);
+            len = hpage;
+            if (base + len > hi) {
+                len = hi - base;
+            }
+        }
+        if (VirtualAlloc((void *)base, len, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+            base = host & ~(uintptr_t)(hpage - 1);
+            len = hpage;
+            if (VirtualAlloc((void *)base, len, MEM_COMMIT, PAGE_READWRITE) != NULL) {
+                ok = 1;
+            }
+        } else {
+            ok = 1;
+        }
+    }
+    rcu_read_unlock();
+    if (ok) {
+        InterlockedIncrement64(&whpx_p0_recommit_calls);
+        InterlockedExchangeAdd64(&whpx_p0_recommit_bytes, (LONG64)len);
+        if (len_out) {
+            *len_out = (size_t)len;
+        }
+    }
+    return ok;
+}
+#endif
+
 int whpx_vcpu_run(CPUState *cpu)
 {
     HRESULT hr;
@@ -573,7 +647,42 @@ int whpx_vcpu_run(CPUState *cpu)
         switch (vcpu->exit_ctx.ExitReason) {
         case WHvRunVpExitReasonGpaIntercept:
         case WHvRunVpExitReasonUnmappedGpa:
-            assert(syn_get_ec(vcpu->exit_ctx.MemoryAccess.Syndrome) == EC_DATAABORT);
+            if (syn_get_ec(vcpu->exit_ctx.MemoryAccess.Syndrome) != EC_DATAABORT) {
+                uint32_t p0syn = vcpu->exit_ctx.MemoryAccess.Syndrome;
+#ifdef _WIN32
+                if (p0syn == 0) {
+                    size_t p0len = 0;
+                    if (p0_whpx_recommit_gpa(vcpu->exit_ctx.MemoryAccess.Gpa, &p0len)) {
+                        LONG64 n = InterlockedIncrement64(&whpx_p0_recommit_logs);
+                        if (n <= 8 || (n & 1023) == 0) {
+                            fprintf(stderr, "WHPX-P0: gpa-intercept syn=0 gpa=0x%llx gva=0x%llx pc=0x%llx len=0x%zx -> recommitted (n=%lld)\n",
+                                    (unsigned long long)vcpu->exit_ctx.MemoryAccess.Gpa,
+                                    (unsigned long long)vcpu->exit_ctx.MemoryAccess.Gva,
+                                    (unsigned long long)vcpu->exit_ctx.MemoryAccess.Header.Pc,
+                                    p0len, (long long)n);
+                            fflush(stderr);
+                        }
+                        ret = 0;  /* retry the faulting instruction, PC unchanged */
+                        break;
+                    }
+                }
+#endif
+                fprintf(stderr, "WHPX-P0-DIAG: memexit reason=0x%x ec=0x%x syn=0x%08x gpa=0x%llx gva=0x%llx pc=0x%llx isv=%d wnr=%d sas=%d srt=%d sse=%d cm=%d vcpu=%d\n",
+                        (unsigned)vcpu->exit_ctx.ExitReason,
+                        (unsigned)syn_get_ec(p0syn), (unsigned)p0syn,
+                        (unsigned long long)vcpu->exit_ctx.MemoryAccess.Gpa,
+                        (unsigned long long)vcpu->exit_ctx.MemoryAccess.Gva,
+                        (unsigned long long)vcpu->exit_ctx.MemoryAccess.Header.Pc,
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, ISV),
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, WNR),
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, SAS),
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, SRT),
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, SSE),
+                        (int)FIELD_EX32(p0syn, DABORT_ISS, CM),
+                        (int)cpu->cpu_index);
+                fflush(stderr);
+                abort();
+            }
             advance_pc = true;
 
             if (vcpu->exit_ctx.MemoryAccess.Syndrome & BIT(8)) {

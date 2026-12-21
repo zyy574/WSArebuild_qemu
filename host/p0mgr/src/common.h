@@ -23,6 +23,15 @@ bool EndsWith(const std::string& s, const std::string& p);
 std::vector<std::string> SplitLines(const std::string& s);
 std::string ReplaceAll(std::string s, const std::string& from, const std::string& to);
 
+// ---- 串口/内核日志解析辅助（BUG-01） ----
+// 内核 printk 行：去掉前导空白后形如 "[  123.456789] ..."（时间戳为 秒.小数）。
+// 串口控制台输出里会随时插入这类行；解析命令结果前必须把它们滤掉。
+bool IsKernelLogLine(const std::string& line);
+// 在标记块 [beginMarker ... endMarker] 之间只接受“唯一一条纯十进制数字行”，
+// 其余噪声行（内核日志/空行/非纯数字行）忽略；缺标记、多数字行、非数字 → false。
+bool ParseMarkedInt64(const std::string& text, const std::string& beginMarker,
+                      const std::string& endMarker, long long& out);
+
 // ---- 文件 ----
 bool ReadFileAll(const std::wstring& path, std::string& out);
 bool WriteFileAll(const std::wstring& path, const void* data, size_t n);

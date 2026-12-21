@@ -278,12 +278,18 @@ bool AmHelperClient::Deploy(SerialConsole& serial, bool coldBoot) {
     auto pullVerified = [this, &serial](const std::string& bytes, const std::string& guestPath) {
         for (int attempt = 0; attempt < 4; ++attempt) {
             if (ServePull(serial, bytes, guestPath)) {
-                std::string sz = serial.Run("wc -c " + guestPath, 15000, false, 0);
+                // BUG-01: 标记块内只取唯一纯数字行，内核日志/噪声不会污染尺寸校验。
+                std::string sz = serial.Run(BuildMarkedSizeCmd("wc -c < " + guestPath), 15000, false, 0);
                 long long n = -1;
-                if (!sz.empty()) n = atoll(sz.c_str());
-                if (n == (long long)bytes.size()) return true;
-                Logf("AMHELPER pull verify %s size=%lld want=%zu attempt=%d", guestPath.c_str(), n,
-                     bytes.size(), attempt + 1);
+                if (!ParseMarkedSize(sz, n)) {
+                    Logf("AMHELPER pull verify %s size_parse_failed out=[%s] attempt=%d", guestPath.c_str(),
+                         sz.substr(0, 200).c_str(), attempt + 1);
+                } else if (n == (long long)bytes.size()) {
+                    return true;
+                } else {
+                    Logf("AMHELPER pull verify %s size=%lld want=%zu attempt=%d", guestPath.c_str(), n,
+                         bytes.size(), attempt + 1);
+                }
             }
             Sleep(300);
         }

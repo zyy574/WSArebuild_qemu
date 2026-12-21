@@ -155,7 +155,29 @@ public:
         a.sin_family = AF_INET;
         a.sin_port = htons((u_short)port);
         a.sin_addr.s_addr = inet_addr("127.0.0.1");
-        if (connect(s, (sockaddr*)&a, sizeof(a)) != 0) {
+        /* 非阻塞 connect + 400ms 超时：QMP 在本机回环，正常 <10ms；端口不存在时
+           Windows 默认要 ~2s 才返回 WSAECONNREFUSED，会拖慢 worker 对账节拍（BUG-01 回归
+           时实测 2s 阻塞把对账推后一轮）。失败快速返回，调用方记 skip 原因即可。 */
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, (sockaddr*)&a, sizeof(a));
+        bool connOk = (rc == 0);
+        if (!connOk && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wf;
+            FD_ZERO(&wf);
+            FD_SET(s, &wf);
+            timeval tv{0, 400 * 1000};
+            int sel = select(0, nullptr, &wf, nullptr, &tv);
+            if (sel > 0 && FD_ISSET(s, &wf)) {
+                int soerr = 0;
+                int sl = sizeof(soerr);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soerr, &sl);
+                connOk = (soerr == 0);
+            }
+        }
+        nb = 0;
+        ioctlsocket(s, FIONBIO, &nb);
+        if (!connOk) {
             closesocket(s);
             return false;
         }
@@ -325,7 +347,13 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
 }
 
-Engine::~Engine() { Stop(); }
+Engine::~Engine() {
+    Stop();
+    if (lowMemNotify_) {
+        CloseHandle(lowMemNotify_);
+        lowMemNotify_ = nullptr;
+    }
+}
 
 bool Engine::Start(HWND ui) {
     ui_ = ui;
@@ -502,10 +530,17 @@ void Engine::ApplyVmConfigAtBoot() {
     SetEnvironmentVariableW(L"P0_ZRAM_ALG", Utf8ToWide(c.zramAlg).c_str());
     SetEnvironmentVariableW(L"P0_MEM_POLICY", Utf8ToWide(MemPolicyName(c.memPolicy)).c_str());
     SetEnvironmentVariableW(L"P0_GFX_VULKAN", c.vulkanEnabled ? L"1" : L"0");
-    /* 内存优化默认关闭：virtio-balloon/free-page-reporting 在 WoA WHPX 上会触发
-       whpx-all.c data abort 断言（启动约 16 秒即崩），且此前已决定关闭内存优化。
-       这里显式清掉继承环境里的 P0_BALLOON，避免父进程残留导致重新启用。 */
-    SetEnvironmentVariableW(L"P0_BALLOON", nullptr);
+    /* 内存优化（virtio-balloon / free-page-reporting）默认仍关闭：
+       - WoA(ARM64) WHPX：开启后启动约 16 秒触发 whpx-all.c data abort 断言崩溃；
+       - x64：开启后冷启显著变慢（历史 73–140s，关闭时约 34s），且退出阶段有断言。
+       这里默认清掉继承环境里的 P0_BALLOON，避免父进程残留导致重新启用；
+       P0MGR_BALLOON=1 时显式注入 P0_BALLOON=1（稳定性验证后按平台启用用）。
+       FPR / RECLAIM 动作都会先探测 QMP balloon，缺失时日志给出明确 skip 原因。 */
+    if (EnvStr("P0MGR_BALLOON", "0") == "1") {
+        SetEnvironmentVariableW(L"P0_BALLOON", L"1");
+    } else {
+        SetEnvironmentVariableW(L"P0_BALLOON", nullptr);
+    }
 }
 
 InstanceSnapshot Engine::GetInstanceSnapshot() {
@@ -1056,10 +1091,18 @@ bool Engine::ColdBoot() {
         }
     }
     uint64_t nextBootCheck = 0;
+    uint64_t nextAliveCheck = 0;
+    bool qemuDied = false;
     while (NowMs() - t0 < (uint64_t)bootTimeout * 1000) {
         if (qemuPid_ == 0) {
             auto pids = FindQemuPids();
             if (!pids.empty()) NoteQemuPid(pids[0]);
+        }
+        /* Fail fast when QEMU dies mid-boot (e.g. startup crash): don't sit on
+         * a dead serial port until the 240s boot timeout. */
+        if (NowMs() >= nextAliveCheck) {
+            nextAliveCheck = NowMs() + 1000;
+            if (qemuPid_ != 0 && !IsPidAlive(qemuPid_)) { qemuDied = true; break; }
         }
         DrainPendingLoading();
         if (NowMs() >= nextBootCheck) {
@@ -1083,6 +1126,13 @@ bool Engine::ColdBoot() {
         }
         if (stop_ || abortBoot_) return false;
         Sleep(80);
+    }
+    if (qemuDied) {
+        Logf("COLD abort: qemu exited pid=%lu after %.1fs", (unsigned long)qemuPid_,
+             (double)(NowMs() - t0) / 1000.0);
+        std::lock_guard<std::mutex> g(mu_);
+        lastError_ = L"QEMU 进程已退出，冷启动失败（详见 log\\qemu-err.txt）。";
+        return false;
     }
     Logf("COLD boot timeout %.1fs", (double)(NowMs() - t0) / 1000.0);
     std::lock_guard<std::mutex> g(mu_);
@@ -1153,6 +1203,10 @@ bool Engine::EnsureInstance(const std::string& loadingPkg) {
     qemuPid_ = 0;
     instSinceMs_ = 0;
     abortBoot_ = false;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        lastError_.clear();  // 本次冷启的新错误由 ColdBoot/SpawnLauncher 写入
+    }
     coldLoadingPkg_ = loadingPkg;
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
     LogLine("INSTANCE cold boot (launch requested)");
@@ -1273,7 +1327,12 @@ void Engine::InstallApk(const std::string& pathUtf8) {
     setStatus("正在检查实例状态…");
     if (!EnsureInstance()) {
         fclose(fp);
-        fail(L"实例未就绪，无法安装 APK。");
+        std::wstring le;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            le = lastError_;
+        }
+        fail(le.empty() ? L"实例未就绪，无法安装 APK。" : L"实例未就绪，无法安装 APK：" + le);
         return;
     }
     if (!ready_) {
@@ -1391,17 +1450,19 @@ void Engine::InstallApk(const std::string& pathUtf8) {
         return;
     }
     appendLog("APK 已推送到设备（" + std::to_string(fsize) + " 字节）");
-    std::string sizeOut = serial_.Run("wc -c < " + gpath, 30000, true, 0);
+    std::string sizeOut = serial_.Run(BuildMarkedSizeCmd("wc -c < " + gpath), 30000, true, 0);
     long long guestSize = -1;
-    {
-        std::string digits;
-        for (char ch : sizeOut) {
-            if (ch >= '0' && ch <= '9') digits.push_back(ch);
-            else if (!digits.empty()) break;
-        }
-        if (!digits.empty()) guestSize = _strtoi64(digits.c_str(), nullptr, 10);
+    bool sizeParsed = ParseMarkedSize(sizeOut, guestSize);
+    if (!sizeParsed) {
+        Logf("INSTALL size check failed reason=parse host=%lld raw=[%s]", fsize,
+             sizeOut.substr(0, 400).c_str());
+        failDetail("APK 推送后无法确认设备端文件大小（串口输出异常，host " + std::to_string(fsize) +
+                   " 字节）。\n串口原始输出（截断）：\n" + sizeOut.substr(0, 300));
+        return;
     }
     if (guestSize != fsize) {
+        Logf("INSTALL size check failed reason=mismatch host=%lld guest=%lld raw=[%s]", fsize, guestSize,
+             sizeOut.substr(0, 400).c_str());
         fail(L"APK 推送后大小不一致（host " + std::to_wstring(fsize) + L" / guest " +
              std::to_wstring(guestSize) + L"）。");
         return;
@@ -2360,10 +2421,99 @@ bool Engine::RunMemoryReclaim(const char* reason) {
     return true;
 }
 
+/* 独立 FPR 动作（free-page-reporting）：与 DROPCACHE / RECLAIM 分开记日志。
+ * guest 侧 FPR 由 virtio_balloon + page_reporting 内核工作项周期性自动完成
+ * （主线 PAGE_REPORTING_DELAY=2s），没有用户态显式触发点；因此本动作：
+ *   1) QMP query-balloon 确认 balloon 设备存在（FPR 的前提，未挂 balloon 直接 skip）；
+ *   2) guest 侧确认 virtio_balloon 驱动已加载；
+ *   3) 等待一个上报周期窗口（可被用户新操作打断），记录宿主 QEMU WS 前后变化。 */
+bool Engine::RunFpr(const char* reason) {
+    if (EnvStr("P0MGR_FPR", "1") == "0") {
+        Logf("FPR skip reason=%s disabled", reason);
+        return false;
+    }
+    if (!ready_ || stopping_ || restarting_ || !serial_.alive()) {
+        Logf("FPR skip reason=%s ready=%d stopping=%d restarting=%d serial=%d", reason, ready_ ? 1 : 0,
+             stopping_ ? 1 : 0, restarting_ ? 1 : 0, serial_.alive() ? 1 : 0);
+        return false;
+    }
+    if (HasPendingWork() || !launching_.empty()) {
+        Logf("FPR skip reason=%s pending_user_task=1", reason);
+        return false;
+    }
+    uint64_t t0 = NowMs();
+    int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+    QmpBalloonClient qmp;
+    if (!qmp.Connect(qmpPort)) {
+        Logf("FPR skip reason=%s qmp_connect_failed port=%d (balloon device absent, free-page-reporting inactive)",
+             reason, qmpPort);
+        return false;
+    }
+    double actual0 = -1.0;
+    if (!qmp.QueryBalloonMb(actual0)) {
+        Logf("FPR skip reason=%s qmp_query_failed port=%d balloon_absent=1", reason, qmpPort);
+        return false;
+    }
+    std::string gdrvOut = serial_.Run(
+        SuPrefix() + " sh -c \"if [ -d /sys/module/virtio_balloon ]; then echo __P0_VB_YES__; else echo __P0_VB_NO__; fi\"",
+        8000, false, 0);
+    bool guestDriver = gdrvOut.find("__P0_VB_YES__") != std::string::npos;
+    double wsBefore = 0.0, wsAfter = 0.0;
+    bool haveWsBefore = ReadHostQemuWsMb(qemuPid_, wsBefore);
+    int waitMs = EnvInt("P0MGR_FPR_WAIT_MS", 3000);
+    if (waitMs < 0) waitMs = 0;
+    if (waitMs > 15000) waitMs = 15000;
+    bool interrupted = waitMs > 0 && !InterruptibleSleep(waitMs);
+    bool haveWsAfter = ReadHostQemuWsMb(qemuPid_, wsAfter);
+    Logf("FPR run reason=%s balloon_present=1 balloon_mb=%.1f guest_driver=%d wait_ms=%d interrupted=%d elapsed_ms=%llu ws_before=%.1f ws_after=%.1f d_ws=%.1f",
+         reason, actual0, guestDriver ? 1 : 0, waitMs, interrupted ? 1 : 0,
+         (unsigned long long)(NowMs() - t0), haveWsBefore ? wsBefore : -1.0,
+         haveWsAfter ? wsAfter : -1.0, (haveWsBefore && haveWsAfter) ? (wsBefore - wsAfter) : 0.0);
+    if (!guestDriver)
+        Logf("FPR note reason=%s guest_driver_missing (virtio_balloon module not loaded in guest)", reason);
+    return true;
+}
+
+/* 宿主低内存检测：Windows 低内存通知 + 可用物理内存水位双判，带迟滞避免抖动。
+ * 低水位 P0MGR_HOST_LOW_MB（默认 1024，<=0 关闭）；恢复高水位 P0MGR_HOST_HIGH_MB（默认 低+1024）。 */
+void Engine::PollHostMemoryPressure() {
+    int lowMb = EnvInt("P0MGR_HOST_LOW_MB", 1024);
+    if (lowMb <= 0) {
+        if (hostPressure_) {
+            Logf("HOSTMEM pressure off held_ms=%llu (P0MGR_HOST_LOW_MB=%d disabled)",
+                 (unsigned long long)(NowMs() - hostPressureSinceMs_), lowMb);
+            hostPressure_ = false;
+        }
+        return;
+    }
+    int highMb = EnvInt("P0MGR_HOST_HIGH_MB", lowMb + 1024);
+    if (highMb < lowMb) highMb = lowMb;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return;
+    double availMb = (double)ms.ullAvailPhys / 1048576.0;
+    BOOL lowEvt = FALSE;
+    if (!lowMemNotify_) lowMemNotify_ = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    if (lowMemNotify_ && !QueryMemoryResourceNotification(lowMemNotify_, &lowEvt)) lowEvt = FALSE;
+    bool low = lowEvt || availMb <= (double)lowMb;
+    if (!hostPressure_ && low) {
+        hostPressure_ = true;
+        hostPressureSinceMs_ = NowMs();
+        hostReclaimNextMs_ = 0;
+        Logf("HOSTMEM pressure enter avail_mb=%.0f low_mb=%d high_mb=%d low_event=%d", availMb, lowMb,
+             highMb, lowEvt ? 1 : 0);
+    } else if (hostPressure_ && !low && availMb >= (double)highMb) {
+        Logf("HOSTMEM pressure exit avail_mb=%.0f high_mb=%d low_event=%d held_ms=%llu", availMb, highMb,
+             lowEvt ? 1 : 0, (unsigned long long)(NowMs() - hostPressureSinceMs_));
+        hostPressure_ = false;
+    }
+}
+
 void Engine::MaybeMemoryPolicyTriggers() {
     if (!ready_ || !startupDone_ || stopping_ || restarting_ || !serial_.alive()) return;
-    if (EnvStr("P0MGR_RECLAIM", "1") == "0") return;
+    PollHostMemoryPressure();
     VmConfig vc = GetVmConfig();
+    bool reclaimEnabled = EnvStr("P0MGR_RECLAIM", "1") != "0";
     bool pending = HasPendingWork();
     bool launching = !launching_.empty();
     if (bootReclaimPending_) {
@@ -2372,13 +2522,22 @@ void Engine::MaybeMemoryPolicyTriggers() {
             Logf("RECLAIM cancel reason=boot-no-window (window_or_launch present)");
         } else if (!pending) {
             bootReclaimPending_ = false;
-            Logf("RECLAIM trigger reason=boot-no-window policy=%s", MemPolicyName(vc.memPolicy));
-            RunDropCache();
-            RunMemoryReclaim("boot-no-window");
+            if (vc.memPolicy == MemPolicy::Minimize) {
+                Logf("RECLAIM trigger reason=boot-no-window policy=minimize action=dropcache+reclaim");
+                RunDropCache();
+                if (reclaimEnabled) RunMemoryReclaim("boot-no-window");
+                else Logf("RECLAIM skip reason=boot-no-window disabled");
+            } else {
+                Logf("MEM_POLICY trigger reason=boot-no-window policy=smart action=dropcache+fpr");
+                RunDropCache();
+                Logf("FPR trigger reason=boot-no-window policy=smart (independent)");
+                RunFpr("boot-no-window");
+            }
         }
         return;
     }
     if (pending || launching) return;
+    bool idleDoneThisTick = false;
     bool anyWindow = AnyAppWindow();
     if (anyWindow) {
         if (noWindowSinceMs_) {
@@ -2386,21 +2545,44 @@ void Engine::MaybeMemoryPolicyTriggers() {
             noWindowSinceMs_ = 0;
         }
         idleReclaimDone_ = false;
-        return;
+    } else {
+        int idleSec = EnvInt("P0MGR_SMART_IDLE_SEC", 180);
+        if (idleSec > 0) {
+            if (noWindowSinceMs_ == 0) {
+                noWindowSinceMs_ = NowMs();
+                Logf("MEM_IDLE start idle_sec=%d policy=%s", idleSec, MemPolicyName(vc.memPolicy));
+            } else if (!idleReclaimDone_ && NowMs() - noWindowSinceMs_ >= (uint64_t)idleSec * 1000) {
+                idleReclaimDone_ = true;
+                idleDoneThisTick = true;
+                if (vc.memPolicy == MemPolicy::Minimize) {
+                    Logf("RECLAIM trigger reason=idle-no-window idle_sec=%d policy=minimize action=dropcache+reclaim",
+                         idleSec);
+                    RunDropCache();
+                    if (reclaimEnabled) RunMemoryReclaim("idle-no-window");
+                    else Logf("RECLAIM skip reason=idle-no-window disabled");
+                } else {
+                    Logf("MEM_POLICY trigger reason=idle-no-window idle_sec=%d policy=smart action=dropcache+fpr",
+                         idleSec);
+                    RunDropCache();
+                    Logf("FPR trigger reason=idle-no-window policy=smart (independent)");
+                    RunFpr("idle-no-window");
+                }
+            }
+        }
     }
-    int idleSec = EnvInt("P0MGR_SMART_IDLE_SEC", 180);
-    if (idleSec <= 0) return;
-    if (noWindowSinceMs_ == 0) {
-        noWindowSinceMs_ = NowMs();
-        Logf("MEM_IDLE start idle_sec=%d policy=%s", idleSec, MemPolicyName(vc.memPolicy));
-        return;
-    }
-    if (!idleReclaimDone_ && NowMs() - noWindowSinceMs_ >= (uint64_t)idleSec * 1000) {
-        idleReclaimDone_ = true;
-        Logf("RECLAIM trigger reason=idle-no-window idle_sec=%d policy=%s", idleSec,
-             MemPolicyName(vc.memPolicy));
+    /* 宿主低内存（仅智能管理）：与窗口/空闲状态无关；压力持续期间按重试间隔反复尝试，
+     * 直到迟滞退出或用户回来操作（pending/launching 时跳过本轮）。 */
+    if (vc.memPolicy == MemPolicy::Smart && hostPressure_ && !idleDoneThisTick) {
+        if (!reclaimEnabled) return;
+        if (NowMs() < hostReclaimNextMs_) return;
+        int retrySec = EnvInt("P0MGR_HOST_RECLAIM_RETRY_SEC", 30);
+        if (retrySec < 5) retrySec = 5;
+        hostReclaimNextMs_ = NowMs() + (uint64_t)retrySec * 1000;
+        int lowMb = EnvInt("P0MGR_HOST_LOW_MB", 1024);
+        Logf("RECLAIM trigger reason=host-low-pressure policy=smart low_mb=%d held_ms=%llu retry_sec=%d",
+             lowMb, (unsigned long long)(NowMs() - hostPressureSinceMs_), retrySec);
         RunDropCache();
-        RunMemoryReclaim("idle-no-window");
+        RunMemoryReclaim("host-low-pressure");
     }
 }
 
@@ -2416,33 +2598,24 @@ void Engine::MaybeRunScheduledDropCache() {
     }
     RunDropCache();
     VmConfig vc = GetVmConfig();
-    if (EnvStr("P0MGR_RECLAIM", "1") == "0") return;
     if (vc.memPolicy == MemPolicy::Minimize) {
+        /* 最小化：每次关窗后完整回收；FPR 合并进该次回收期间一起完成，不单独再发。 */
+        if (EnvStr("P0MGR_RECLAIM", "1") == "0") {
+            Logf("RECLAIM skip reason=close-minimize disabled");
+            return;
+        }
         if (HasPendingWork() || !launching_.empty()) {
             Logf("RECLAIM skip reason=close-minimize pending_user_task=1 pkg=%s", pkg.c_str());
             return;
         }
-        Logf("RECLAIM trigger reason=close-minimize policy=minimize pkg=%s", pkg.c_str());
+        Logf("FPR merged reason=close-minimize policy=minimize pkg=%s (during reclaim)", pkg.c_str());
+        Logf("RECLAIM trigger reason=close-minimize policy=minimize pkg=%s fpr=merged", pkg.c_str());
         RunMemoryReclaim("close-minimize");
     } else {
-        GuestMemInfo gm = ParseGuestMemInfo(serial_.Run("cat /proc/meminfo", 8000, false, 0));
-        int threshold = EnvInt("P0MGR_RECLAIM_PRESSURE_MB", 512);
-        if (!gm.ok) {
-            Logf("RECLAIM skip reason=close-smart guest_meminfo_unavailable pkg=%s", pkg.c_str());
-            return;
-        }
-        if (gm.availMb < threshold) {
-            Logf("RECLAIM trigger reason=close-pressure policy=smart pkg=%s memAvail=%.1f threshold=%d",
-                 pkg.c_str(), gm.availMb, threshold);
-            if (HasPendingWork() || !launching_.empty()) {
-                Logf("RECLAIM skip reason=close-pressure pending_user_task=1 pkg=%s", pkg.c_str());
-                return;
-            }
-            RunMemoryReclaim("close-pressure");
-        } else {
-            Logf("RECLAIM skip reason=close-smart memAvail=%.1f threshold=%d pkg=%s",
-                 gm.availMb, threshold, pkg.c_str());
-        }
+        /* 智能：关窗后只做独立 FPR；完整回收仅在宿主低内存时由 MaybeMemoryPolicyTriggers 触发。 */
+        Logf("FPR trigger reason=close-smart policy=smart pkg=%s (independent; reclaim only on host low memory)",
+             pkg.c_str());
+        RunFpr("close-smart");
     }
 }
 

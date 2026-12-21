@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <share.h>
@@ -76,6 +77,54 @@ std::string ReplaceAll(std::string s, const std::string& from, const std::string
         pos += to.size();
     }
     return s;
+}
+
+bool IsKernelLogLine(const std::string& line) {
+    size_t i = 0, n = line.size();
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= n || line[i] != '[') return false;
+    ++i;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) ++i;
+    size_t d0 = i;
+    while (i < n && line[i] >= '0' && line[i] <= '9') ++i;
+    if (i == d0 || i >= n || line[i] != '.') return false;
+    ++i;
+    size_t f0 = i;
+    while (i < n && line[i] >= '0' && line[i] <= '9') ++i;
+    if (i == f0 || i >= n || line[i] != ']') return false;
+    return true;
+}
+
+bool ParseMarkedInt64(const std::string& text, const std::string& beginMarker,
+                      const std::string& endMarker, long long& out) {
+    bool in = false, endSeen = false, found = false;
+    long long val = 0;
+    for (const auto& raw : SplitLines(text)) {
+        std::string l = Trim(raw);
+        if (!in) {
+            if (l == beginMarker) in = true;
+            continue;
+        }
+        if (l == endMarker) {
+            endSeen = true;
+            break;
+        }
+        if (l.empty() || IsKernelLogLine(l)) continue;
+        bool digits = true;
+        for (char c : l) {
+            if (c < '0' || c > '9') {
+                digits = false;
+                break;
+            }
+        }
+        if (!digits) continue;  // 噪声行（非纯数字）忽略
+        if (found) return false;  // 标记块内出现多个数字行：不可信
+        val = strtoll(l.c_str(), nullptr, 10);
+        found = true;
+    }
+    if (!in || !endSeen || !found) return false;
+    out = val;
+    return true;
 }
 
 bool ReadFileAll(const std::wstring& path, std::string& out) {
