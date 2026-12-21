@@ -489,6 +489,37 @@ static hwc_transform_t p0MultiTransformForRot(int rot) {
     return kTable[((rot % 4) + 4) % 4];
 }
 
+/* Free-size host window: fit the rotated guest frame inside the current GL
+ * child preserving aspect (letterbox) instead of stretching it.  For a 1:1
+ * window this returns the full window rect. P0_MULTI_NO_LETTERBOX=1 opts
+ * back into the old stretch behavior for A/B diagnosis. */
+static void p0MultiLetterbox(int rot, int cbWidth, int cbHeight, int winW, int winH,
+                             int* outX, int* outY, int* outW, int* outH) {
+    int dstX = 0, dstY = 0, dstW = winW, dstH = winH;
+    static const bool s_noLetterbox = getenv("P0_MULTI_NO_LETTERBOX") != nullptr;
+    if (!s_noLetterbox) {
+        const double srcW = (rot & 1) ? (double)cbHeight : (double)cbWidth;
+        const double srcH = (rot & 1) ? (double)cbWidth : (double)cbHeight;
+        if (srcW > 0.0 && srcH > 0.0 && winW > 0 && winH > 0) {
+            const double sx = (double)winW / srcW;
+            const double sy = (double)winH / srcH;
+            const double sc = sx < sy ? sx : sy;
+            dstW = (int)(srcW * sc + 0.5);
+            dstH = (int)(srcH * sc + 0.5);
+            if (dstW < 1) dstW = 1;
+            if (dstH < 1) dstH = 1;
+            if (dstW > winW) dstW = winW;
+            if (dstH > winH) dstH = winH;
+            dstX = (winW - dstW) / 2;
+            dstY = (winH - dstH) / 2;
+        }
+    }
+    *outX = dstX;
+    *outY = dstY;
+    *outW = dstW;
+    *outH = dstH;
+}
+
 bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
                                     int cbWidth, int cbHeight, int rotation) {
     if (!hwnd || !tex || cbWidth <= 0 || cbHeight <= 0) return false;
@@ -590,10 +621,15 @@ bool DisplayGl::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t hei
     /* The cb texture is GL-oriented; the received frame must be flipped once
      * (P0_MULTI_NO_FLIP=1 selects the unflipped quad for A/B). */
     lc.transform = p0MultiTransformForRot(t->rot);
-    lc.displayFrame.left = 0;
-    lc.displayFrame.top = 0;
-    lc.displayFrame.right = (int32_t)t->width;
-    lc.displayFrame.bottom = (int32_t)t->height;
+    {
+        int dx = 0, dy = 0, dw = 0, dh = 0;
+        p0MultiLetterbox(t->rot, cbWidth, cbHeight, (int)t->width, (int)t->height,
+                         &dx, &dy, &dw, &dh);
+        lc.displayFrame.left = dx;
+        lc.displayFrame.top = dy;
+        lc.displayFrame.right = dx + dw;
+        lc.displayFrame.bottom = dy + dh;
+    }
     lc.crop.left = 0.0f;
     lc.crop.top = 0.0f;
     lc.crop.right = (float)cbWidth;
@@ -925,10 +961,15 @@ bool DisplayGl::p0CaptureMultiPixels(uintptr_t hwnd,
     lc.blendMode = HWC2_BLEND_MODE_NONE;
     lc.alpha = 1.0f;
     lc.transform = p0MultiTransformForRot(t->rot);
-    lc.displayFrame.left = 0;
-    lc.displayFrame.top = 0;
-    lc.displayFrame.right = (int32_t)t->width;
-    lc.displayFrame.bottom = (int32_t)t->height;
+    {
+        int dx = 0, dy = 0, dw = 0, dh = 0;
+        p0MultiLetterbox(t->rot, t->lastCbW, t->lastCbH, (int)t->width, (int)t->height,
+                         &dx, &dy, &dw, &dh);
+        lc.displayFrame.left = dx;
+        lc.displayFrame.top = dy;
+        lc.displayFrame.right = dx + dw;
+        lc.displayFrame.bottom = dy + dh;
+    }
     lc.crop.left = 0.0f;
     lc.crop.top = 0.0f;
     lc.crop.right = (float)t->lastCbW;
@@ -962,6 +1003,142 @@ bool DisplayGl::p0ResetMultiSurface(uintptr_t hwnd)
         }
     }
     return false;
+}
+
+bool DisplayGl::p0SuspendMultiSurface(uintptr_t hwnd)
+{
+    if (!hwnd) return false;
+    std::lock_guard<std::mutex> lk(mP0Mx);
+    for (P0MultiTarget& c : mP0MultiWindows) {
+        if (c.hwnd != hwnd) continue;
+        if (c.surface) {
+            c.surface.reset();
+            fprintf(stderr, "[p0-multi] suspend surface hwnd=%llx (keep lastTex=%u %dx%d)\n",
+                    (unsigned long long)hwnd, (unsigned)c.lastTex, c.lastCbW, c.lastCbH);
+            fflush(stderr);
+        }
+        c.attempts = 0;
+        return true;
+    }
+    return false;
+}
+
+bool DisplayGl::p0RepaintMultiDisplay(uintptr_t hwnd)
+{
+    if (!hwnd) return false;
+    auto p0t0 = std::chrono::steady_clock::now();
+    auto p0tBind = p0t0;
+    auto p0tDraw = p0t0;
+    const auto* mainSurface = getBoundSurface();
+    if (!mainSurface) return false;
+    const auto* mainGl = static_cast<const DisplaySurfaceGl*>(mainSurface->getImpl());
+    if (!mainGl) return false;
+
+    std::lock_guard<std::mutex> lk(mP0Mx);
+    P0MultiTarget* t = nullptr;
+    for (P0MultiTarget& c : mP0MultiWindows) {
+        if (c.hwnd == hwnd) { t = &c; break; }
+    }
+    if (!t || !t->lastTex || t->lastCbW <= 0 || t->lastCbH <= 0) return false;
+    if (t->width < 16 || t->width > 4096 || t->height < 16 || t->height > 4096) return false;
+    bool fresh = false;
+    if (!t->surface) {
+        if (t->attempts >= 3) return false;
+        ++t->attempts;
+        if (!mP0Emulation) return false;
+        t->surface = mP0Emulation->createWindowSurface(t->width, t->height,
+                                                       (EGLNativeWindowType)hwnd);
+        if (!t->surface) {
+            fprintf(stderr, "[p0-multi] repaint surface create failed hwnd=%llx %ux%u attempt=%u\n",
+                    (unsigned long long)hwnd, t->width, t->height, t->attempts);
+            fflush(stderr);
+            return false;
+        }
+        fresh = true;
+    }
+    const auto* sg = static_cast<const DisplaySurfaceGl*>(t->surface->getImpl());
+    if (!sg) return false;
+    ContextHelper* helper = sg->getContextHelper();
+    if (!helper || !helper->setupContext()) return false;
+    p0tBind = std::chrono::steady_clock::now();
+    if (fresh) {
+        static const int s_swapInt =
+            getenv("P0_MULTI_SWAPINT") ? atoi(getenv("P0_MULTI_SWAPINT")) : 1;
+        int readback = -999;
+        const bool ok = p0SetMultiSwapInterval(sg->mDisplay, s_swapInt, &readback);
+        fprintf(stderr,
+                "[p0-multi] repaint surface created hwnd=%llx %ux%u swapint_req=%d ok=%d readback=%d\n",
+                (unsigned long long)hwnd, t->width, t->height, s_swapInt, ok ? 1 : 0, readback);
+        fflush(stderr);
+    }
+
+    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    s_gles2.glDisable(GL_SCISSOR_TEST);
+    s_gles2.glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
+    s_gles2.glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
+    s_gles2.glClear(GL_COLOR_BUFFER_BIT);
+
+    ComposeLayer lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.composeMode = HWC2_COMPOSITION_DEVICE;
+    lc.blendMode = HWC2_BLEND_MODE_NONE;
+    lc.alpha = 1.0f;
+    lc.transform = p0MultiTransformForRot(t->rot);
+    {
+        int dx = 0, dy = 0, dw = 0, dh = 0;
+        p0MultiLetterbox(t->rot, t->lastCbW, t->lastCbH, (int)t->width, (int)t->height,
+                         &dx, &dy, &dw, &dh);
+        lc.displayFrame.left = dx;
+        lc.displayFrame.top = dy;
+        lc.displayFrame.right = dx + dw;
+        lc.displayFrame.bottom = dy + dh;
+    }
+    lc.crop.left = 0.0f;
+    lc.crop.top = 0.0f;
+    lc.crop.right = (float)t->lastCbW;
+    lc.crop.bottom = (float)t->lastCbH;
+    mTextureDraw->drawLayer(lc, (int)t->width, (int)t->height, t->lastCbW, t->lastCbH, t->lastTex,
+                            std::nullopt);
+    mTextureDraw->cleanupForDrawLayer();
+    p0tDraw = std::chrono::steady_clock::now();
+    s_egl.eglSwapBuffers(sg->mDisplay, sg->mSurface);
+    const uint64_t n = ++t->presented;
+    {
+        static const bool s_presTiming = getenv("P0_PRESENT_TIMING") != nullptr;
+        if (s_presTiming && (t->width == 1024 || t->width == 800)) {
+            auto p0t1 = std::chrono::steady_clock::now();
+            long long tms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                p0t1.time_since_epoch()).count();
+            long long bindUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                p0tBind - p0t0).count();
+            long long drawUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                p0tDraw - p0tBind).count();
+            long long swapUs = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                p0t1 - p0tDraw).count();
+            fprintf(stderr, "[p0-present7] repaint t=%lld w=%u n=%llu bind=%lld draw=%lld swap=%lld\n",
+                    tms, t->width, (unsigned long long)n, bindUs, drawUs, swapUs);
+            fflush(stderr);
+        }
+    }
+    fprintf(stderr, "[p0-multi] repaint hwnd=%llx %ux%u tex=%u cb=%dx%d n=%llu\n",
+            (unsigned long long)hwnd, t->width, t->height, (unsigned)t->lastTex,
+            t->lastCbW, t->lastCbH, (unsigned long long)n);
+    fflush(stderr);
+
+    helper->teardownContext();
+    if (s_egl.eglGetCurrentContext() != mainGl->getContextForShareContext() ||
+        s_egl.eglGetCurrentSurface(EGL_DRAW) != mainGl->mSurface) {
+        if (!s_egl.eglMakeCurrent(mainGl->mDisplay, mainGl->mSurface, mainGl->mSurface,
+                                  mainGl->getContextForShareContext())) {
+            fprintf(stderr, "[p0-multi] repaint restore main context failed err=0x%x\n",
+                    (unsigned)s_egl.eglGetError());
+            fflush(stderr);
+            return false;
+        }
+    }
+    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
+    return true;
 }
 
 void DisplayGl::p0MultiWindowRemove(uintptr_t hwnd) {

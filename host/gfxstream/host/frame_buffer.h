@@ -127,6 +127,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation, int targetW,
                              int targetH);
     void p0MultiWindowRemove(uintptr_t hwnd);
+    bool p0SuspendMultiSurface(uintptr_t hwnd);
+    bool p0RepaintMultiDisplay(uintptr_t hwnd);
 
     /* TK-S4-D: on-demand capture of the last painted frame to BMP. */
     bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);

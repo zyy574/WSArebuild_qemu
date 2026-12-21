@@ -16,7 +16,7 @@ namespace p0 {
  * tombstone_06) -- the zygote-namespace linker already resolves apex. */
 static const char* kRunSh =
     "#!/system/bin/sh\n"
-    "ZPID=$(pidof zygote64)\n"
+    "set -- $(pidof zygote64); ZPID=$1\n"
     "BCP=$(tr '\\0' '\\n' < /proc/$ZPID/environ | grep '^BOOTCLASSPATH=' | cut -d= -f2-)\n"
     "DCP=$(tr '\\0' '\\n' < /proc/$ZPID/environ | grep '^DEX2OATBOOTCLASSPATH=' | cut -d= -f2-)\n"
     "export BOOTCLASSPATH=$BCP\n"
@@ -199,8 +199,9 @@ bool AmHelperClient::ServePull(SerialConsole& serial, const std::string& bytes,
                                const std::string& guestPath) {
     std::atomic<bool> ready{false};
     std::atomic<bool> sentOk{false};
+    std::atomic<bool> cancel{false};
     int port = servePort_;
-    std::thread th([bytes, port, &ready, &sentOk]() {
+    std::thread th([bytes, port, &ready, &sentOk, &cancel]() {
         SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (ls == INVALID_SOCKET) return;
         int one = 1;
@@ -215,19 +216,23 @@ bool AmHelperClient::ServePull(SerialConsole& serial, const std::string& bytes,
             return;
         }
         ready = true;
-        fd_set rf;
-        FD_ZERO(&rf);
-        FD_SET(ls, &rf);
-        timeval tv{};
-        tv.tv_sec = 15;  /* §45: was 25s; cold-boot first pulls miss anyway, fail fast to retry */
-        int sel = select(0, &rf, nullptr, nullptr, &tv);
-        if (sel > 0) {
-            SOCKET cs = accept(ls, nullptr, nullptr);
-            if (cs != INVALID_SOCKET) {
-                sentOk = SendAll(cs, bytes.data(), bytes.size());
-                shutdown(cs, SD_SEND);
-                closesocket(cs);
+        while (!cancel.load()) {
+            fd_set rf;
+            FD_ZERO(&rf);
+            FD_SET(ls, &rf);
+            timeval tv{};
+            tv.tv_usec = 200 * 1000;  /* wake every 200ms so a failed guest nc returns immediately */
+            int sel = select(0, &rf, nullptr, nullptr, &tv);
+            if (sel > 0) {
+                SOCKET cs = accept(ls, nullptr, nullptr);
+                if (cs != INVALID_SOCKET) {
+                    sentOk = SendAll(cs, bytes.data(), bytes.size());
+                    shutdown(cs, SD_SEND);
+                    closesocket(cs);
+                }
+                break;
             }
+            if (sel < 0) break;
         }
         closesocket(ls);
     });
@@ -237,22 +242,25 @@ bool AmHelperClient::ServePull(SerialConsole& serial, const std::string& bytes,
     std::string out = serial.Run(cmd, 30000, false, 0);
     Logf("AMHELPER pull %s serial out=[%s]", guestPath.c_str(),
          out.substr(0, 200).c_str());
+    cancel.store(true);
     th.join();
     Logf("AMHELPER serve-pull %s bytes=%zu ok=%d", guestPath.c_str(), bytes.size(),
          sentOk.load() ? 1 : 0);
     return sentOk.load();
 }
 
-bool AmHelperClient::Deploy(SerialConsole& serial) {
+bool AmHelperClient::Deploy(SerialConsole& serial, bool coldBoot) {
     InitEnv();
     if (disabled_) {
         Logf("AMHELPER disabled by P0MGR_DISABLE_AMHELPER");
         return false;
     }
     /* Fast path: helper already resident in the guest (e.g. manager
-     * restarted against a live instance; it redials every 3s). */
+     * restarted against a live instance; it redials every 3s).  Skip on a
+     * fresh cold boot: guest just restarted so no helper can be resident,
+     * and waiting out the 3s accept window only delays attach. */
     std::string info;
-    if (EnsureConnected(3000) && Ping(info, 3000)) {
+    if (!coldBoot && EnsureConnected(3000) && Ping(info, 3000)) {
         Logf("AMHELPER reuse resident helper: %s", info.c_str());
         return true;
     }
@@ -277,7 +285,7 @@ bool AmHelperClient::Deploy(SerialConsole& serial) {
                 Logf("AMHELPER pull verify %s size=%lld want=%zu attempt=%d", guestPath.c_str(), n,
                      bytes.size(), attempt + 1);
             }
-            Sleep(1000);
+            Sleep(300);
         }
         return false;
     };
@@ -285,13 +293,26 @@ bool AmHelperClient::Deploy(SerialConsole& serial) {
     if (!pullVerified(std::string(kRunSh), "/data/local/tmp/p0am-run.sh")) return false;
     const std::string su = SuPrefix();
     Logf("AMHELPER su prefix [%s]", su.c_str());
-    std::string r = serial.Run(
-        su + " pkill -f AmHelper; ZPID=$(" + su + " pidof zygote64); " +
-        su + " nsenter -t $ZPID -m -- nohup sh /data/local/tmp/p0am-run.sh "
-        ">/data/local/tmp/p0am.log 2>&1 & echo P0AMSTARTED",
-        20000, false, 0);
-    Logf("AMHELPER start cmd out=[%s]", r.c_str());
-    if (!EnsureConnected(25000)) {
+    /* Start the helper through one root shell so pidof/nsenter and the
+     * background job share the same expansion; retry once when the zygote
+     * mount namespace is not ready yet right after boot_completed (eth0
+     * control path lets attach land ~7s earlier than the WiFi path). */
+    const std::string startCmd = su +
+        " sh -c 'pkill -f AmHelpe[r]; set -- $(pidof zygote64); ZPID=$1; echo P0ZPID=$ZPID; "
+        "nsenter -t $ZPID -m -- /system/bin/sh /data/local/tmp/p0am-run.sh "
+        "</dev/null >/data/local/tmp/p0am.log 2>&1 & echo P0AMSTARTED'";
+    bool connected = false;
+    for (int attempt = 0; attempt < 2 && !connected; ++attempt) {
+        std::string r = serial.Run(startCmd, 20000, false, 0);
+        Logf("AMHELPER start attempt=%d out=[%s]", attempt + 1, r.c_str());
+        connected = EnsureConnected(attempt == 0 ? 6000 : 25000);
+        if (!connected) {
+            std::string gl = serial.Run("cat /data/local/tmp/p0am.log", 8000, false, 0);
+            Logf("AMHELPER attempt=%d p0am.log=[%s]", attempt + 1, gl.c_str());
+            Sleep(400);
+        }
+    }
+    if (!connected) {
         Logf("AMHELPER connect timeout after start (see guest /data/local/tmp/p0am.log)");
         return false;
     }

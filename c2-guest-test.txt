@@ -1,0 +1,282 @@
+
+console:/ $ 
+console:/ $ 
+
+===== props =====
+echo __C2T_START__; getprop | grep -E 'hwcodec|sys.boot_completed'ART__; getprop | grep -E 'hwcodec|sys.boot_completed'                         <; cat /proc/uptime; echo 'hwcodec|sys.boot_completed'; cat /proc/uptime; echo                          <__C2T_props__
+__C2T_START__
+[ro.boot.qemu.hwcodec.avcdec]: [2]
+[ro.boot.qemu.hwcodec.hevcdec]: [2]
+[ro.boot.qemu.hwcodec.vpxdec]: [2]
+[sys.boot_completed]: [1]
+110.45 294.77
+__C2T_props__
+console:/ $ 
+
+===== codecs =====
+echo __C2T_START__; dumpsys media.player </dev/null >/data/local/tART__; dumpsys media.player </dev/null >/data/local/t                         <mp/c2_mp.txt 2>&1; echo Ger </dev/null >/data/local/tmp/c2_mp.txt 2>&1; echo G                         <F_COUNT=$(grep -c 'c2.goll/tmp/c2_mp.txt 2>&1; echo GF_COUNT=$(grep -c 'c2.gol                         <dfish' /data/local/tmp/c2o GF_COUNT=$(grep -c 'c2.goldfish' /data/local/tmp/c2                         <_mp.txt); grep -n -A6 -E goldfish' /data/local/tmp/c2_mp.txt); grep -n -A6 -E                          <'c2.goldfish.h264|Media t/c2_mp.txt); grep -n -A6 -E 'c2.goldfish.h264|Media t                         <ype .video/avc' /data/loc-E 'c2.goldfish.h264|Media type .video/avc' /data/loc                         <al/tmp/c2_mp.txt | head -a type .video/avc' /data/local/tmp/c2_mp.txt | head -                         <80; echo __C2T_codecs__
+__C2T_START__
+GF_COUNT=8
+368:Media type 'video/avc':
+369:  Decoder "c2.goldfish.h264.decoder" supports
+370-    aliases: []
+371-    attributes: 0xa: [
+372-      encoder: 0,
+373-      vendor: 1,
+374-      software-only: 0,
+375-      hw-accelerated: 1 ]
+--
+377:    hal name: "c2.goldfish.h264.decoder"
+378-    rank: 512
+379-    profile/levels: [
+380-      65536/65536 (ConstrainedBaseline/5.2),
+381-          1/65536 (Baseline/5.2),
+382-          2/65536 (Main/5.2),
+383-      524288/65536 (ConstrainedHigh/5.2),
+--
+934:Media type 'video/avc':
+935-  Encoder "c2.android.avc.encoder" supports
+936-    aliases: [
+937-      "OMX.google.h264.encoder" ]
+938-    attributes: 0x5: [
+939-      encoder: 1,
+940-      vendor: 0,
+__C2T_codecs__
+console:/ $ 
+
+===== record =====
+echo __C2T_START__; rm -f /data/local/tmp/c2_clip.mp4; screenrecorART__; rm -f /data/local/tmp/c2_clip.mp4; screenrecor                         <d --time-limit 3 --size 6tmp/c2_clip.mp4; screenrecord --time-limit 3 --size 6                         <40x360 /data/local/tmp/c2cord --time-limit 3 --size 640x360 /data/local/tmp/c2                         <_clip.mp4 </dev/null >/dae 640x360 /data/local/tmp/c2_clip.mp4 </dev/null >/da                         <ta/local/tmp/c2_sr.log 2>/c2_clip.mp4 </dev/null >/data/local/tmp/c2_sr.log 2>                         <&1; echo SR_RC=$?; ls -l /data/local/tmp/c2_sr.log 2>&1; echo SR_RC=$?; ls -l                          </data/local/tmp/c2_clip.m 2>&1; echo SR_RC=$?; ls -l /data/local/tmp/c2_clip.m                         <p4; cp -f /data/local/tmp-l /data/local/tmp/c2_clip.mp4; cp -f /data/local/tmp                         </c2_clip.mp4 /sdcard/Movip.mp4; cp -f /data/local/tmp/c2_clip.mp4 /sdcard/Movi                         <es/c2_clip.mp4; am broadctmp/c2_clip.mp4 /sdcard/Movies/c2_clip.mp4; am broadc                         <ast -a android.intent.actovies/c2_clip.mp4; am broadcast -a android.intent.act                         <ion.MEDIA_SCANNER_SCAN_FIadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FI                         <LE -d file:///sdcard/Moviaction.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Movi                         <es/c2_clip.mp4 </dev/null_FILE -d file:///sdcard/Movies/c2_clip.mp4 </dev/null                         < >/dev/null 2>&1; sleep 2ovies/c2_clip.mp4 </dev/null >/dev/null 2>&1; sleep 2                         <; content query --uri conull >/dev/null 2>&1; sleep 2; content query --uri con                         <tent://media/external/vidp 2; content query --uri content://media/external/vid                         <eo/media --projection _idcontent://media/external/video/media --projection _id                         <:_display_name:_data </devideo/media --projection _id:_display_name:_data </de                         <v/null 2>&1 | tail -10; e_id:_display_name:_data </dev/null 2>&1 | tail -10; e                         <cho __C2T_record__
+__C2T_START__
+[  111.819810] servicemanager: VINTF HALs require names in the format type/instance (e.g. some.package.foo.IFoo/default) but got: media_quality
+[  111.846941] servicemanager: Caller(pid=2150,uid=2000,sid=u:r:shell:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  111.850423] servicemanager: Caller(pid=2150,uid=2000,sid=u:r:shell:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  111.854074] servicemanager: Caller(pid=2150,uid=2000,sid=u:r:shell:s0) Found mapper/ranchu in device VINTF manifest.
+[  111.905297] servicemanager: Caller(pid=585,uid=1046,sid=u:r:mediaswcodec:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  111.908801] servicemanager: Caller(pid=585,uid=1046,sid=u:r:mediaswcodec:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  111.912544] servicemanager: Caller(pid=585,uid=1046,sid=u:r:mediaswcodec:s0) Found mapper/ranchu in device VINTF manifest.
+
+
+===== play =====
+echo __C2T_START__; logcat -c </dev/null; am start -W -n com.android.gallery3d/.app.MovieActivity -a android.intent.action.VIEW -d content://media/external/video/media/25 </dev/null 2>&1 | head -30; echo __C2T_play__
+
+
+===== after =====
+[  114.986225] type=1400 audit(1797512227.177:233): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+[  114.989446] logd: start watching /data/system/packages.list ...
+[  114.992720] type=1400 audit(1797512227.177:234): avc:  denied  { getattr } for  comm=4173796E635461736B202331 path="/data/local/tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+[  114.994343] logd: ReadPackageList, total packages: 120
+[  114.999991] type=1400 audit(1797512227.177:235): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+SR_RC=0
+[  115.005599] type=1400 audit(1797512227.177:236): avc:  denied  { getattr } for  comm=4173796E635461736B202331 path="/data/local/tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+[  115.012063] type=1400 audit(1797512227.177:237): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+[  115.017806] type=1400 audit(1797512227.177:238): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+-rw------- 1 shell shell 9674 20[  115.023117] type=1400 audit(1797512227.177:239): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+26-12-17 12:57 /[  115.028727] type=1400 audit(1797512227.177:240): avc:  denied  { search } for  comm=4173796E635461736B202331 name="tmp" dev="dm-52" ino=262156 scontext=u:r:mediaprovider_app:s0:c85,c256,c512,c768 tcontext=u:object_r:shell_data_file:s0 tclass=dir permissive=0 app=com.android.providers.media.module
+data/local/tmp/c2_clip.mp4
+Row: 0 _id=25, _display_name=c1_clip.mp4, _data=/storage/emulated/0/Movies/c1_clip.mp4
+Row: 1 _id=26, _display_name=c2_clip.mp4, _data=/storage/emulated/0/Movies/c2_clip.mp4
+__C2T_record__
+console:/ $ echo __C2T_START__; logcat -c </dev/null; am start -W -n com.androART__; logcat -c </dev/null; am start -W -n com.andro                         <id.gallery3d/.app.MovieAcll; am start -W -n com.android.gallery3d/.app.MovieAc                         <tivity -a android.intent.droid.gallery3d/.app.MovieActivity -a android.intent.                         <action.VIEW -d content://eActivity -a android.intent.action.VIEW -d content://                         <media/external/video/medint.action.VIEW -d content://media/external/video/medi                         <a/25 </dev/null 2>&1 | he://media/external/video/media/25 </dev/null 2>&1 | he                         <ad -30; echo __C2T_play__edia/25 </dev/null 2>&1 | head -30; echo __C2T_play__                         <
+__C2T_START__
+Starting: Intent { act=android.intent.action.VIEW dat=content://media/... cmp=com.android.gallery3d/.app.MovieActivity }
+[  118.323490] servicemanager: Caller(pid=2204,uid=10067,sid=u:r:untrusted_app_27:s0:c67,c256,c512,c768) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.327353] servicemanager: Caller(pid=2204,uid=10067,sid=u:r:untrusted_app_27:s0:c67,c256,c512,c768) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.331804] servicemanager: Caller(pid=2204,uid=10067,sid=u:r:untrusted_app_27:s0:c67,c256,c512,c768) Found mapper/ranchu in device VINTF manifest.
+Status: ok
+LaunchState: COLD
+Activity: com.android.gallery3d/.app.MovieActivity
+TotalTime: 260
+WaitTime: 261
+Complete
+__C2T_play__
+console:/ $ [  118.470147] SELinux: avc:  denied  { find } for pid=571 uid=1013 name=media_quality scontext=u:r:mediaserver:s0 tcontext=u:object_r:media_quality_service:s0 tclass=service_manager permissive=0
+[  118.490817] servicemanager: Caller(pid=485,uid=1013,sid=u:r:mediacodec:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.494734] servicemanager: Caller(pid=485,uid=1013,sid=u:r:mediacodec:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.499966] servicemanager: Caller(pid=485,uid=1013,sid=u:r:mediacodec:s0) Found mapper/ranchu in device VINTF manifest.
+[  118.530265] servicemanager: Caller(pid=571,uid=1013,sid=u:r:mediaserver:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.537102] servicemanager: Caller(pid=571,uid=1013,sid=u:r:mediaserver:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.542926] servicemanager: Caller(pid=571,uid=1013,sid=u:r:mediaserver:s0) Found mapper/ranchu in device VINTF manifest.
+[  118.759468] servicemanager: Caller(pid=632,uid=1000,sid=u:r:system_server:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.763065] servicemanager: Caller(pid=632,uid=1000,sid=u:r:system_server:s0) Found android.hardware.graphics.allocator.IAllocator/default in device VINTF manifest.
+[  118.768253] servicemanager: Caller(pid=632,uid=1000,sid=u:r:system_server:s0) Found mapper/ranchu in device VINTF manifest.
+echo __C2T_START__; dumpsys activity activities </dev/null 2>&1 | ART__; dumpsys activity activities </dev/null 2>&1 |                          <grep -E 'mResumedActivityctivities </dev/null 2>&1 | grep -E 'mResumedActivity                         <|topResumedActivity|galle | grep -E 'mResumedActivity|topResumedActivity|galle                         <ry' | head -10; ps -A | gity|topResumedActivity|gallery' | head -10; ps -A | g                         <rep -iE 'gallery|media.swllery' | head -10; ps -A | grep -iE 'gallery|media.sw                         <codec|codec'; logcat -d <| grep -iE 'gallery|media.swcodec|codec'; logcat -d <                         </dev/null 2>&1 | grep -iE.swcodec|codec'; logcat -d </dev/null 2>&1 | grep -iE                         < 'c2\.goldfish|c2\.android </dev/null 2>&1 | grep -iE 'c2\.goldfish|c2\.androi                         <d|CCodec|Codec2|MediaCode-iE 'c2\.goldfish|c2\.android|CCodec|Codec2|MediaCode                         <c|goldfish|Gallery|MovieAroid|CCodec|Codec2|MediaCodec|goldfish|Gallery|MovieA                         <ctivity|MediaPlayer|p0-meodec|goldfish|Gallery|MovieActivity|MediaPlayer|p0-me                         <dia' | tail -220; echo __ieActivity|MediaPlayer|p0-media' | tail -220; echo __                         <C2T_after__
+__C2T_START__
+      topResumedActivity=ActivityRecord{238319474 u0 com.android.launcher3/.uioverrides.QuickstepLauncher t96}
+  * Task{321cd8f #97 type=standard A=10067:com.android.gallery3d U=0 visible=false visibleRequested=false mode=fullscreen translucent=true sz=1}
+    mLastPausedActivity: ActivityRecord{248972526 u0 com.android.gallery3d/.app.MovieActivity t97 f}}
+    * Hist  #0: ActivityRecord{248972526 u0 com.android.gallery3d/.app.MovieActivity t97 f}}
+      packageName=com.android.gallery3d processName=com.android.gallery3d
+      app=ProcessRecord{bfbdf87 2204:com.android.gallery3d/u0a67}
+      Intent { act=android.intent.action.VIEW dat=content://media/external/video/media/25 flg=0x10000000 xflg=0x4 cmp=com.android.gallery3d/.app.MovieActivity }
+      rootOfTask=true task=Task{321cd8f #97 type=standard A=10067:com.android.gallery3d}
+      taskAffinity=10067:com.android.gallery3d
+      mActivityComponent=com.android.gallery3d/.app.MovieActivity
+mediacodec     585     1   11388464  45848 0                   0 S media.swcodec
+u0_a67        2204   467   17446948 153044 0                   0 S com.android.gallery3d
+[  119.107183] logd: logdr: UID=2000 GID=2000 PID=2261 n tail=0 logMask=99 pid=0 start=0ns deadline=0ns
+12-17 12:57:10.369   632   721 I ActivityTaskManager: START u0 {act=android.intent.action.VIEW dat=content://media/... flg=0x10000000 xflg=0x4 cmp=com.android.gallery3d/.app.MovieActivity} with LAUNCH_MULTIPLE from uid 2000 (BAL_ALLOW_PERMISSION) result code=0
+12-17 12:57:10.370   898   938 V WindowManagerShell: Transition requested (#3): android.os.BinderProxy@9873050 TransitionRequestInfo { type = OPEN, triggerTask = TaskInfo{userId=0 taskId=97 effectiveUid=10067 displayId=0 isRunning=true baseIntent=Intent { act=android.intent.action.VIEW dat=content://media/... flg=0x10000000 cmp=com.android.gallery3d/.app.MovieActivity } baseActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} topActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} origActivity=null realActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} numActivities=1 lastActiveTime=118075 supportsMultiWindow=true resizeMode=1 isResizeable=true minWidth=-1 minHeight=-1 defaultMinSize=220 token=WCT{android.window.IWindowContainerToken$Stub$Proxy@d282249} topActivityType=1 pictureInPictureParams=null shouldDockBigOverlays=false launchIntoPipHostTaskId=-1 lastParentTaskIdBeforePip=-1 displayCutoutSafeInsets=Rect(0, 0 - 0, 0) topActivityInfo=ActivityInfo{1ff074e com.android.gallery3d.app.MovieActivity} launchCookies=[] positionInParent=Point(0, 0) parentTaskId=-1 isFocused=false isVisible=false isVisibleRequested=false isTopActivityNoDisplay=false isSleeping=false locusId=null displayAreaFeatureId=1 isTopActivityTransparent=false isActivityStackTransparent=false lastNonFullscreenBounds=Rect(506, 68 - 774, 620) capturedLink=null capturedLinkTimestamp=0 requestedVisibleTypes=-9 topActivityRequestOpenInBrowserEducationTimestamp=0 appCompatTaskInfo=AppCompatTaskInfo { topActivityInSizeCompat=false eligibleForLetterboxEducation= false isLetterboxEducationEnabled= false isLetterboxDoubleTapEnabled= false eligibleForUserAspectRatioButton= false topActivityBoundsLetterboxed= false isFromLetterboxDoubleTap= false topActivityLetterboxVerticalPosition= -1 topActivityLetterboxHorizontalPosition= -1 topActivityLetterboxWidth=-1 topActivityLetterboxHeight=-1 topActivityAppBounds=Rect(0, 0 - 1280, 656) isUserFullscreenOverrideEnabled=false isSystemFullscreenOverrideEnabled=false hasMinAspectRatioOverride=false topActivityLetterboxBounds=null cameraCompatTaskInfo=CameraCompatTaskInfo { freeformCameraCompatMode=inactive}} topActivityMainWindowFrame=null}, pipChange = null, remoteTransition = null, displayChange = null, flags = 0, debugId = 3 }
+12-17 12:57:10.379   632   688 I ActivityManager: Start proc 2204:com.android.gallery3d/u0a67 for next-top-activity {com.android.gallery3d/com.android.gallery3d.app.MovieActivity}
+12-17 12:57:10.390   632   943 D CoreBackPreview: Window{52ced23 u0 Splash Screen com.android.gallery3d}: Setting back callback OnBackInvokedCallbackInfo{mCallback=android.window.IOnBackInvokedCallback$Stub$Proxy@804859e, mPriority=0, mIsAnimationCallback=false, mOverrideBehavior=0}
+12-17 12:57:10.410  2204  2204 I droid.gallery3d: Using CollectorTypeCMC GC.
+12-17 12:57:10.410  2204  2204 W droid.gallery3d: Unexpected CPU variant for x86: x86_64.
+12-17 12:57:10.410  2204  2204 W droid.gallery3d: Known variants: atom, sandybridge, silvermont, goldmont, goldmont-plus, goldmont-without-sha-xsaves, tremont, kabylake, alderlake, default
+12-17 12:57:10.411  2204  2204 E droid.gallery3d: Not starting debugger since process cannot load the jdwp agent.
+12-17 12:57:10.412   632   678 V WindowManager: Sent Transition (#3) createdAt=12-17 12:57:10.364 via request=TransitionRequestInfo { type = OPEN, triggerTask = TaskInfo{userId=0 taskId=97 effectiveUid=10067 displayId=0 isRunning=true baseIntent=Intent { act=android.intent.action.VIEW dat=content://media/... flg=0x10000000 cmp=com.android.gallery3d/.app.MovieActivity } baseActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} topActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} origActivity=null realActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} numActivities=1 lastActiveTime=118075 supportsMultiWindow=true resizeMode=1 isResizeable=true minWidth=-1 minHeight=-1 defaultMinSize=220 token=WCT{RemoteToken{eb0dd9b Task{321cd8f #97 type=standard A=10067:com.android.gallery3d}}} topActivityType=1 pictureInPictureParams=null shouldDockBigOverlays=false launchIntoPipHostTaskId=-1 lastParentTaskIdBeforePip=-1 displayCutoutSafeInsets=Rect(0, 0 - 0, 0) topActivityInfo=ActivityInfo{5b5c538 com.android.gallery3d.app.MovieActivity} launchCookies=[] positionInParent=Point(0, 0) parentTaskId=-1 isFocused=false isVisible=false isVisibleRequested=false isTopActivityNoDisplay=false isSleeping=false locusId=null displayAreaFeatureId=1 isTopActivityTransparent=false isActivityStackTransparent=false lastNonFullscreenBounds=Rect(506, 68 - 774, 620) capturedLink=null capturedLinkTimestamp=0 requestedVisibleTypes=-9 topActivityRequestOpenInBrowserEducationTimestamp=0 appCompatTaskInfo=AppCompatTaskInfo { topActivityInSizeCompat=false eligibleForLetterboxEducation= false isLetterboxEducationEnabled= false isLetterboxDoubleTapEnabled= false eligibleForUserAspectRatioButton= false topActivityBoundsLetterboxed= false isFromLetterboxDoubleTap= false topActivityLetterboxVerticalPosition= -1 topActivityLetterboxHorizontalPosition= -1 topActivityLetterboxWidth=-1 topActivityLetterboxHeight=-1 topActivityAppBounds=Rect(0, 0 - 1280, 656) isUserFullscreenOverrideEnabled=false isSystemFullscreenOverrideEnabled=false hasMinAspectRatioOverride=false topActivityLetterboxBounds=null cameraCompatTaskInfo=CameraCompatTaskInfo { freeformCameraCompatMode=inactive}} topActivityMainWindowFrame=null}, pipChange = null, remoteTransition = null, displayChange = null, flags = 0, debugId = 3 }
+12-17 12:57:10.412   632   678 V WindowManager:         {WCT{RemoteToken{eb0dd9b Task{321cd8f #97 type=standard A=10067:com.android.gallery3d}}} m=OPEN f=NONE leash=Surface(name=Task=97)/@0x27ca895 sb=Rect(0, 0 - 1280, 720) eb=Rect(0, 0 - 1280, 720) epz=Point(1280, 720) d=0 taskParent=-1},
+12-17 12:57:10.423  2204  2204 D nativeloader: Configuring product-clns-9 for unbundled product apk /system/product/app/Gallery2/Gallery2.apk. target_sdk_version=28, uses_libraries=, library_path=/system/product/app/Gallery2/lib/x86_64:/system/product/app/Gallery2/Gallery2.apk!/lib/x86_64:/product/lib64:/system/product/lib64, permitted_path=/data:/mnt/expand:/data/user/0/com.android.gallery3d:/product/lib64:/system/product/lib64
+12-17 12:57:10.426  2204  2204 I droid.gallery3d: AssetManager2(0x791f54c407b8) locale list changing from [] to [en-US]
+12-17 12:57:10.427  2204  2204 V GraphicsEnvironment: com.android.gallery3d is not listed in per-application setting
+12-17 12:57:10.427  2204  2204 V GraphicsEnvironment: com.android.gallery3d is not listed in ANGLE allowlist or settings, returning default
+12-17 12:57:10.435  2204  2204 I droid.gallery3d: AssetManager2(0x791f54c426f8) locale list changing from [] to [en-US]
+12-17 12:57:10.508   632   868 I MediaFocusControl: requestAudioFocus() from uid/pid 10067/2204 AA=USAGE_MEDIA/CONTENT_TYPE_UNKNOWN clientId=android.media.AudioManager@1fe04d9 callingPack=com.android.gallery3d req=2 flags=0x0 sdk=28
+12-17 12:57:10.524   632   868 D CoreBackPreview: Window{466f90a u0 com.android.gallery3d/com.android.gallery3d.app.MovieActivity}: Setting back callback OnBackInvokedCallbackInfo{mCallback=android.window.IOnBackInvokedCallback$Stub$Proxy@3c3f98, mPriority=0, mIsAnimationCallback=false, mOverrideBehavior=0}
+12-17 12:57:10.551   632   868 I MediaFocusControl: requestAudioFocus() from uid/pid 10067/2204 AA=USAGE_MEDIA/CONTENT_TYPE_MOVIE clientId=android.media.AudioManager@1fe04d9 callingPack=com.android.gallery3d req=1 flags=0x0 sdk=28
+12-17 12:57:10.562   571   571 D MediaPlayerService: OMX service is not available
+12-17 12:57:10.620   632   678 I ActivityTaskManager: Displayed com.android.gallery3d/.app.MovieActivity for user 0: +260ms
+12-17 12:57:10.628  2204  2204 I droid.gallery3d: AssetManager2(0x791f54c3d5b8) locale list changing from [] to [en-US]
+12-17 12:57:10.637  2204  2204 D MediaPlayerNative: getMetadata
+12-17 12:57:10.648   571  2237 D CCodec  : allocate(c2.goldfish.h264.decoder)
+12-17 12:57:10.649   571  2237 I CCodec  : setting up 'default' as default (vendor) store
+12-17 12:57:10.649   485   975 I GoldfishComponentStore: in init
+12-17 12:57:10.649   485   975 I GoldfishComponentStore: loading dll of path libcodec2_goldfish_avcdec.so
+12-17 12:57:10.649   485   975 I GoldfishComponentStore: Create()
+12-17 12:57:10.650   485   975 I android.hardware.media.c2@1.0-service-goldfish: missing struct descriptor #Param::CoreIndex(--005) for field values of struct #Param::CoreIndex(F-10821)
+12-17 12:57:10.650   485   975 I GoldfishComponentStore: created interface
+12-17 12:57:10.650   485   975 I android.hardware.media.c2@1.0-service-goldfish: missing struct descriptor #Param::CoreIndex(--005) for field values of struct #Param::CoreIndex(F-10821)
+12-17 12:57:10.650   485   975 I GoldfishComponentStore: created component
+12-17 12:57:10.651   571  2237 I CCodec  : Created component [c2.goldfish.h264.decoder] for [c2.goldfish.h264.decoder]
+12-17 12:57:10.651   571  2237 D CCodecConfig: read media type: video/avc
+12-17 12:57:10.658   571  2237 D CCodecConfig: ignoring local param raw.size (0xd2001800) as it is already supported
+12-17 12:57:10.658   571  2237 D CCodecConfig: ignoring local param default.color (0x5200180b) as it is already supported
+12-17 12:57:10.659   571  2237 I CCodecConfig: query failed after returning 12 values (BAD_INDEX)
+12-17 12:57:10.659   571  2237 D CCodecConfig: c2 config diff is Dict {
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.pl.level = 20496
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.pl.profile = 20481
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.vui.color.matrix = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.vui.color.primaries = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.vui.color.range = 2
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 coded.vui.color.transfer = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 default.color.matrix = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 default.color.primaries = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 default.color.range = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 default.color.transfer = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 input.buffers.max-size.value = 6291456
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 input.delay.value = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   string input.media-type.value = "video/avc"
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 output.delay.value = 8
+12-17 12:57:10.659   571  2237 D CCodecConfig:   string output.media-type.value = "video/raw"
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.color.matrix = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.color.primaries = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.color.range = 2
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.color.transfer = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.max-size.height = 240
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.max-size.width = 320
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.pixel-format.value = 35
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::i32 raw.rotation.flip = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::i32 raw.rotation.value = 0
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.sar.height = 1
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.sar.width = 1
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.size.height = 240
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2::u32 raw.size.width = 320
+12-17 12:57:10.659   571  2237 D CCodecConfig:   c2:
+12-17 12:57:10.659   632   765 I ImeTracker: com.android.gallery3d:21733794: onRequestHide at ORIGIN_SERVER reason HIDE_UNSPECIFIED_WINDOW fromUser false
+12-17 12:57:10.666  2204  2204 I ImeTracker: com.android.gallery3d:21733794: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+12-17 12:57:10.667   571  2235 E MediaCodec: Media Quality Service not found.
+12-17 12:57:10.667   571  2236 I MediaCodec: [c2.goldfish.h264.decoder] setting surface generation to 584705
+12-17 12:57:10.669   571  2237 I CCodecBufferChannel: Using latch times for frame rendered signals - present fences not supported
+12-17 12:57:10.669   571  2237 D CCodec  : [c2.goldfish.h264.decoder] buffers are bound to CCodec for this session
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for frame-count
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for track-id
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for language
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for display-width
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for display-height
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for color-standard
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for csd-1
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for native-window
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for native-window-generation
+12-17 12:57:10.669   571  2237 D CCodecConfig: no c2 equivalents for flags
+12-17 12:57:10.669   571  2237 D CCodecConfig: config failed => CORRUPTED
+12-17 12:57:10.669   571  2237 D CCodecConfig: c2 config diff is   c2::u32 coded.pl.level = 20492
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 default.color.matrix = 3
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 default.color.primaries = 4
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 default.color.range = 2
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 default.color.transfer = 3
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 raw.size.height = 360
+12-17 12:57:10.669   571  2237 D CCodecConfig:   c2::u32 raw.size.width = 640
+12-17 12:57:10.670   571  2237 W Codec2Client: query -- param skipped: index = 1107298332.
+12-17 12:57:10.670   571  2237 D CCodec  : client requested max input size 6223, which is smaller than what component recommended (6291456); overriding with component recommendation.
+12-17 12:57:10.670   571  2237 W CCodec  : This behavior is subject to change. It is recommended that app developers double check whether the requested max input size is in reasonable range.
+12-17 12:57:10.670   571  2237 D CCodec  : encoding statistics level = 0
+12-17 12:57:10.670   571  2237 D CCodec  : setup formats input: AMessage(what = 0x00000000) = {
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t height = 360
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t level = 4096
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t max-input-size = 6291456
+12-17 12:57:10.670   571  2237 D CCodec  :   string mime = "video/avc"
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t profile = 65536
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t width = 640
+12-17 12:57:10.670   571  2237 D CCodec  :   Rect crop(0, 0, 639, 359)
+12-17 12:57:10.670   571  2237 D CCodec  : }
+12-17 12:57:10.670   571  2237 D CCodec  : setup formats output: AMessage(what = 0x00000000) = {
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t android._color-format = 2135033992
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t android._video-scaling = 1
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t rotation-degrees = 0
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t color-standard = 4
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t color-range = 2
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t color-transfer = 3
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t sar-height = 1
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t sar-width = 1
+12-17 12:57:10.670   571  2237 D CCodec  :   Rect crop(0, 0, 639, 359)
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t width = 640
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t height = 360
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t max-height = 240
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t max-width = 320
+12-17 12:57:10.670   571  2237 D CCodec  :   string mime = "video/raw"
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t android._dataspace = 259
+12-17 12:57:10.670   571  2237 D CCodec  :   int32_t color-format = 2130708361
+12-17 12:57:10.670   571  2237 D CCodec  : }
+12-17 12:57:10.670   571  2237 I CCodecConfig: query failed after returning 12 values (BAD_INDEX)
+12-17 12:57:10.670   571  2237 D CCodecConfig: c2 config diff is   c2::u32 raw.color.matrix = 3
+12-17 12:57:10.670   571  2237 D CCodecConfig:   c2::u32 raw.color.primaries = 4
+12-17 12:57:10.670   571  2237 D CCodecConfig:   c2::u32 raw.color.transfer = 3
+12-17 12:57:10.670   571  2237 D CCodecConfig:   c2::u32 raw.max-size.height = 360
+12-17 12:57:10.670   571  2237 D CCodecConfig:   c2::u32 raw.max-size.width = 640
+12-17 12:57:10.670   571  2236 I MediaCodec: MediaCodec will operate in async mode
+12-17 12:57:10.670   571  2235 D MediaCodec: keep callback message for reclaim
+12-17 12:57:10.671   485  2241 D C2GoldfishAvcDec: calling onInit
+12-17 12:57:10.671   571  2237 W Codec2Client: query -- param skipped: index = 1342179345.
+12-17 12:57:10.671   571  2237 W Codec2Client: query -- param skipped: index = 2415921170.
+12-17 12:57:10.673   571  2237 W Codec2Client: query -- param skipped: index = 1610614798.
+12-17 12:57:10.673   571  2237 W Codec2Client: query -- param skipped: index = 2684356609.
+12-17 12:57:10.674   571  2237 D CCodecBufferChannel: [c2.goldfish.h264.decoder#882] Created input block pool with allocatorID 16 => poolID 17 - OK (0)
+12-17 12:57:10.675   571  2237 D CCodecBufferChannel: [c2.goldfish.h264.decoder#882] Query output surface allocator returned 0 params => BAD_INDEX (6)
+12-17 12:57:10.675   571  2237 I CCodecBufferChannel: [c2.goldfish.h264.decoder#882] Created output block pool with allocatorID 18 => poolID 17 - OK
+12-17 12:57:10.675   571  2237 D CCodecBufferChannel: [c2.goldfish.h264.decoder#882] Configured output block pool ids 17 => OK
+12-17 12:57:10.675   571  2237 D Codec2-OutputBufferQueue: remote graphic buffer migration 0/0
+12-17 12:57:10.675   571  2237 D Codec2Client: setOutputSurface -- failed to set consumer usage (6/BAD_INDEX)
+12-17 12:57:10.675   571  2237 D Codec2Client: setOutputSurface -- generation=584705 consumer usage=0x900
+12-17 12:57:10.686   485   532 W android.hardware.media.c2@1.0-service-goldfish: Thread Pool max thread count is 0. Cannot cache binder as linkToDeath cannot be implemented. serviceName: android.hardware.graphics.allocator.IAllocator/default
+12-17 12:57:10.691   485   532 W android.hardware.media.c2@1.0-service-goldfish: Thread Pool max thread count is 0. Cannot cache binder as linkToDeath cannot be implemented. serviceName: android.hardware.graphics.allocator.IAllocator/default
+12-17 12:57:10.769   571  2237 D Codec2Client: Surface configure completed
+12-17 12:57:10.829   485  2241 D android.hardware.media.c2@1.0-service-goldfish: isMinigbmFromProperty:codecs: minigbm query prop value is: ranchu
+12-17 12:57:10.829   485  2241 D android.hardware.media.c2@1.0-service-goldfish: isMinigbmFromProperty:codecs: Is not using minigbm, in goldfish mode.
+12-17 12:57:10.834   485  2241 I android.hardware.media.c2@1.0-service-goldfish: successfully allocated 33558528 bytes in goldfish_address_block
+12-17 12:57:10.834   485  2241 I android.hardware.media.c2@1.0-service-goldfish: guest address is 0x758f355e1000
+12-17 12:57:10.842   485  2241 I android.hardware.media.c2@1.0-service-goldfish: successfully pinged host to allocate memory
+12-17 12:57:10.873  2204  2242 W MediaPlayerNative: info/warning (3, 0)
+12-17 12:57:10.890   898   938 V WindowManagerShell: Transition requested (#4): android.os.BinderProxy@7a31c74 TransitionRequestInfo { type = CLOSE, triggerTask = TaskInfo{userId=0 taskId=97 effectiveUid=10067 displayId=0 isRunning=false baseIntent=Intent { act=android.intent.action.VIEW dat=content://media/... flg=0x10000000 cmp=com.android.gallery3d/.app.MovieActivity } baseActivity=null topActivity=null origActivity=null realActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} numActivities=0 lastActiveTime=118140 supportsMultiWindow=true resizeMode=1 isResizeable=true minWidth=-1 minHeight=-1 defaultMinSize=220 token=WCT{android.window.IWindowContainerToken$Stub$Proxy@8d6a59d} topActivityType=1 pictureInPictureParams=null shouldDockBigOverlays=false launchIntoPipHostTaskId=-1 lastParentTaskIdBeforePip=-1 displayCutoutSafeInsets=Rect(0, 0 - 0, 0) topActivityInfo=null launchCookies=[] positionInParent=Point(0, 0) parentTaskId=-1 isFocused=true isVisible=true isVisibleRequested=true isTopActivityNoDisplay=false isSleeping=false locusId=null displayAreaFeatureId=1 isTopActivityTransparent=false isActivityStackTransparent=true lastNonFullscreenBounds=Rect(506, 68 - 774, 620) capturedLink=null capturedLinkTimestamp=0 requestedVisibleTypes=-9 topActivityRequestOpenInBrowserEducationTimestamp=0 appCompatTaskInfo=AppCompatTaskInfo { topActivityInSizeCompat=false eligibleForLetterboxEducation= false isLetterboxEducationEnabled= false isLetterboxDoubleTapEnabled= false eligibleForUserAspectRatioButton= false topActivityBoundsLetterboxed= false isFromLetterboxDoubleTap= false topActivityLetterboxVerticalPosition= -1 topActivityLetterboxHorizontalPosition= -1 topActivityLetterboxWidth=-1 topActivityLetterboxHeight=-1 topActivityAppBounds=Rect(0, 0 - 0, 0) isUserFullscreenOverrideEnabled=false isSystemFullscreenOverrideEnabled=false hasMinAspectRatioOverride=false topActivityLetterboxBounds=null cameraCompatTaskInfo=CameraCompatTaskInfo { freeformCameraCompatMode=undefined}} topActivityMainWindowFrame=null}, pipChange = null, remoteTransition = null, displayChange = null, flags = 0, debugId = 4 }
+12-17 12:57:10.892   632   721 I MediaFocusControl: abandonAudioFocus() from uid/pid 10067/2204 clientId=android.media.AudioManager@1fe04d9 callingPack=com.android.gallery3d
+12-17 12:57:10.894   571   956 E MediaPlayerService: getDuration returned -2147483648
+12-17 12:57:10.899   485   485 I GoldfishComponentStore: in ~ComponentModule
+12-17 12:57:10.899   485   485 I GoldfishComponentStore: unloading dll
+12-17 12:57:10.900  2204  2204 V MediaPlayer: resetDrmState:  mDrmInfo=null mDrmProvisioningThread=null mPrepareDrmInProgress=false mActiveDrmScheme=false
+12-17 12:57:10.900  2204  2204 V MediaPlayer: cleanDrmObj: mDrmObj=null mDrmSessionId=null
+12-17 12:57:10.900  2204  2204 V MediaPlayer: resetDrmState:  mDrmInfo=null mDrmProvisioningThread=null mPrepareDrmInProgress=false mActiveDrmScheme=false
+12-17 12:57:10.900  2204  2204 V MediaPlayer: cleanDrmObj: mDrmObj=null mDrmSessionId=null
+12-17 12:57:10.901   632   721 I MediaFocusControl: abandonAudioFocus() from uid/pid 10067/2204 clientId=android.media.AudioManager@1fe04d9 callingPack=com.android.gallery3d
+12-17 12:57:10.938  2204  2233 W InteractionJankMonitor: Initializing without READ_DEVICE_CONFIG permission. enabled=false, interval=1, missedFrameThreshold=3, frameTimeThreshold=64, package=com.android.gallery3d
+12-17 12:57:10.982   632   678 V WindowManager: Sent Transition (#4) createdAt=12-17 12:57:10.888 via request=TransitionRequestInfo { type = CLOSE, triggerTask = TaskInfo{userId=0 taskId=97 effectiveUid=10067 displayId=0 isRunning=false baseIntent=Intent { act=android.intent.action.VIEW dat=content://media/... flg=0x10000000 cmp=com.android.gallery3d/.app.MovieActivity } baseActivity=null topActivity=null origActivity=null realActivity=ComponentInfo{com.android.gallery3d/com.android.gallery3d.app.MovieActivity} numActivities=0 lastActiveTime=118140 supportsMultiWindow=true resizeMode=1 isResizeable=true minWidth=-1 minHeight=-1 defaultMinSize=220 token=WCT{RemoteToken{eb0dd9b Task{321cd8f #97 type=standard A=10067:com.android.gallery3d}}} topActivityType=1 pictureInPictureParams=null shouldDockBigOverlays=false launchIntoPipHostTaskId=-1 lastParentTaskIdBeforePip=-1 displayCutoutSafeInsets=Rect(0, 0 - 0, 0) topActivityInfo=null launchCookies=[] positionInParent=Point(0, 0) parentTaskId=-1 isFocused=true isVisible=true isVisibleRequested=true isTopActivityNoDisplay=false isSleeping=false locusId=null displayAreaFeatureId=1 isTopActivityTransparent=false isActivityStackTransparent=true lastNonFullscreenBounds=Rect(506, 68 - 774, 620) capturedLink=null capturedLinkTimestamp=0 requestedVisibleTypes=-9 topActivityRequestOpenInBrowserEducationTimestamp=0 appCompatTaskInfo=AppCompatTaskInfo { topActivityInSizeCompat=false eligibleForLetterboxEducation= false isLetterboxEducationEnabled= false isLetterboxDoubleTapEnabled= false eligibleForUserAspectRatioButton= false topActivityBoundsLetterboxed= false isFromLetterboxDoubleTap= false topActivityLetterboxVerticalPosition= -1 topActivityLetterboxHorizontalPosition= -1 topActivityLetterboxWidth=-1 topActivityLetterboxHeight=-1 topActivityAppBounds=Rect(0, 0 - 0, 0) isUserFullscreenOverrideEnabled=false isSystemFullscreenOverrideEnabled=false hasMinAspectRatioOverride=false topActivityLetterboxBounds=null cameraCompatTaskInfo=CameraCompatTaskInfo { freeformCameraCompatMode=undefined}} topActivityMainWindowFrame=null}, pipChange = null, remoteTransition = null, displayChange = null, flags = 0, debugId = 4 }
+12-17 12:57:10.983   632   678 V WindowManager:         {WCT{RemoteToken{eb0dd9b Task{321cd8f #97 type=standard A=10067:com.android.gallery3d}}} m=CLOSE f=NONE leash=Surface(name=Task=97)/@0x27ca895 sb=Rect(0, 0 - 1280, 720) eb=Rect(0, 0 - 1280, 720) epz=Point(1280, 720) d=0 taskParent=-1},
+12-17 12:57:11.019   632   868 D CoreBackPreview: Window{52ced23 u0 Splash Screen com.android.gallery3d EXITING}: Setting back callback null
+__C2T_after__
+console:/ $ 

@@ -24,7 +24,7 @@ class AmHelperClient {
 public:
     /* Attach 时调用：已连接且版本匹配直接复用；否则经串口拉文件部署并
      * 起助手、等连入。best-effort：任何失败返回 false，引擎走串口回退。 */
-    bool Deploy(SerialConsole& serial);
+    bool Deploy(SerialConsole& serial, bool coldBoot = false);
     bool Ping(std::string& info, int timeoutMs = 5000);
     bool Start(const std::string& component, int disp, int* resultOut = nullptr);
     bool MoveTask(const std::string& pkg, int disp);  /* §45: move existing task to display */

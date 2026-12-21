@@ -26,6 +26,7 @@
  * 宿主在此建立该 guest 进程的图形资源表（gfxstream 的 ProcessResources）。 */
 extern "C" void p0_gfx_process_create(unsigned long long id);
 extern "C" void p0_gfx_process_cleanup(unsigned long long id);
+extern "C" void p0_gfx_on_last_color_buffer_ref(unsigned int handle);
 
 namespace {
 
@@ -172,6 +173,68 @@ public:
     }
 };
 
+/* 照 aemu RefcountPipe：guest gralloc 每块 host ColorBuffer 打开一个 refcount
+ * pipe 并写入 4 字节 hostHandle，GraphicBuffer 释放时关闭 fd。宿主在管道
+ * 析构时必须通知 gfxstream 做 onLastColorBufferRef，否则旧 ColorBuffer 永不释放。 */
+class RefcountPipe : public android::AndroidPipe {
+public:
+    RefcountPipe(void *hwPipe, Service *svc) : android::AndroidPipe(hwPipe, svc) {}
+
+    ~RefcountPipe() override
+    {
+        if (mHandle) {
+            svc_log("[pipe-svc] refcount close handle=0x%x", mHandle);
+            p0_gfx_on_last_color_buffer_ref(mHandle);
+        }
+    }
+    void onGuestClose(PipeCloseReason reason) override
+    {
+        svc_log("[pipe-svc] refcount close reason=%d handle=0x%x", (int)reason, mHandle);
+        delete this;
+    }
+    unsigned onGuestPoll() const override { return PIPE_POLL_OUT; }
+    void onGuestWantWakeOn(int flags) override { (void)flags; }
+    int onGuestRecv(AndroidPipeBuffer *buffers, int numBuffers) override
+    {
+        (void)buffers;
+        (void)numBuffers;
+        return PIPE_ERROR_IO;
+    }
+    int onGuestSend(const AndroidPipeBuffer *buffers, int numBuffers,
+                    void **newPipePtr) override
+    {
+        (void)newPipePtr;
+        int result = 0;
+        char forRecv[4] = {};
+        while (numBuffers > 0 && (int)sizeof(forRecv) - result >= (int)buffers->size) {
+            memcpy(forRecv + result, buffers->data, buffers->size);
+            result += (int)buffers->size;
+            buffers++;
+            numBuffers--;
+        }
+        if (result == (int)sizeof(forRecv)) {
+            memcpy(&mHandle, forRecv, sizeof(forRecv));
+            svc_log("[pipe-svc] refcount set handle=0x%x", mHandle);
+        }
+        return result;
+    }
+
+private:
+    uint32_t mHandle = 0;
+};
+
+class RefcountPipeService : public android::AndroidPipe::Service {
+public:
+    RefcountPipeService() : Service("refcount") {}
+    android::AndroidPipe *create(void *hwPipe, const char *args,
+                                 enum AndroidPipeFlags flags) override
+    {
+        (void)args;
+        (void)flags;
+        return new RefcountPipe(hwPipe, this);
+    }
+};
+
 }  // namespace
 
 extern "C" void p0_pipe_services_register(void)
@@ -187,7 +250,7 @@ extern "C" void p0_pipe_services_register(void)
 
     /* 官方 AndroidPipe::Service 名字（见 RefcountPipe.cpp / GLProcessPipe.cpp / LogcatPipe.cpp） */
     android::AndroidPipe::Service::add(
-        std::unique_ptr<android::AndroidPipe::Service>(new SinkService("refcount")));
+        std::unique_ptr<android::AndroidPipe::Service>(new RefcountPipeService()));
     android::AndroidPipe::Service::add(
         std::unique_ptr<android::AndroidPipe::Service>(new ProcessPipeService()));
     android::AndroidPipe::Service::add(

@@ -1014,6 +1014,21 @@ VG_EXPORT void stream_renderer_p0_multi_window_remove(void* hwnd) {
     fb->p0MultiWindowRemove((uintptr_t)hwnd);
 }
 
+/* P0 P3.5: drop only the EGL window surface on hide/minimize while keeping
+ * the last painted frame reference; repaint recreates the surface and redraws
+ * that frame immediately on restore (static apps do not post new frames). */
+VG_EXPORT int stream_renderer_p0_suspend_multi_surface(void* hwnd) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb || !hwnd) return 0;
+    return fb->p0SuspendMultiSurface((uintptr_t)hwnd) ? 1 : 0;
+}
+
+VG_EXPORT int stream_renderer_p0_repaint_multi_display(void* hwnd) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb || !hwnd) return 0;
+    return fb->p0RepaintMultiDisplay((uintptr_t)hwnd) ? 1 : 0;
+}
+
 /* Lifecycle v2: after the VMM reparents a display window (per-app frames),
  * drop its EGL surface so the next paint recreates it under the new parent
  * (the old surface's DWM redirection is orphaned by the reparent). */

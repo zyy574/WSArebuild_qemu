@@ -132,6 +132,12 @@ class DisplayGl : public Display {
     bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t width, uint32_t height, GLuint tex,
                              int cbWidth, int cbHeight, int rotation);
     void p0MultiWindowRemove(uintptr_t hwnd);
+    /* P0 P3.5: hide/minimize/close lifecycle.  Suspend drops only the EGL
+     * window surface/backbuffers while keeping the last painted texture
+     * reference so Repaint can redraw a static app immediately on restore
+     * (without waiting for a new guest frame). */
+    bool p0SuspendMultiSurface(uintptr_t hwnd);
+    bool p0RepaintMultiDisplay(uintptr_t hwnd);
 
     /* TK-S4-D: on-demand capture of the last painted frame to a BMP file.
      * Multi: direct redraw of the stored texture on the caller thread

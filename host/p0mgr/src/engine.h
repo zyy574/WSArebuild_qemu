@@ -176,6 +176,9 @@ private:
                  bool holdReveal = false);
     bool ApplyFrameLogicalSize(int disp, int w, int h, int nativeW, int nativeH, bool userSized);
     bool ResetDisplayLogicalSize(int disp);
+    /* P0 H1: true physical 1:1 external display mode via guest HWC3 property. */
+    bool EnsureWmOverrideReset(int disp);
+    bool ApplyDisplayPhysicalSize(int disp, int w, int h, const char* why);
 bool SetDisplayPower(int disp, bool on); /* managed external display power on/off (guest SF skips OFF displays) */
     /* Host appframe minimized/restored: SF-only display power so the guest
      * activity stays resumed while SF/HWC stops composing that screen. */
@@ -221,6 +224,7 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     std::atomic<bool> abortBoot_{false};   /* task 3: host-exit stop aborts a cold boot wait */
     std::atomic<bool> ready_{false};
     std::atomic<bool> stopping_{false};    /* UI: user stop in flight -> show "正在停止" + spinner */
+    bool freshColdBoot_ = false;           /* worker-only: current AttachAll follows a cold boot */
     std::atomic<bool> freezeMask_{false};  /* task 1: true = fixed mask (blank + icon), false = real frame */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
     uint64_t idleSinceMs_ = 0;             /* worker-only: 首个“无任何应用窗口”的时刻；0=尚未进入空闲 */
@@ -293,7 +297,9 @@ std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display pow
     bool rotsSource_ = false;         /* true when rotsCache_ came from an AmHelper v4 scan */
     bool fixedOrientationActive_ = false; /* worker-only: attach confirmed ignore-orientation-request=true */
     std::set<std::string> compatApplied_; /* worker-only: pkgs already given OVERRIDE_ANY_ORIENTATION_TO_USER this instance */
-    std::map<int, std::pair<int, int>> h3GuestSize_; /* worker-only: applied guest wm size override per disp; {0,0}=native/reset */
+    std::map<int, std::pair<int, int>> h3GuestSize_; /* worker-only: applied guest physical display size per disp */
+    std::set<int> wmResetDone_;                       /* worker-only: wm size override cleared this session */
+    int resizeSeq_ = 0;                               /* worker-only: monotonic vendor.p0.display_resize seq */
 };
 
 }  // namespace p0

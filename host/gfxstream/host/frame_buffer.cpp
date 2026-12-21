@@ -638,6 +638,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rotation, int targetW,
                              int targetH);
     void p0MultiWindowRemove(uintptr_t hwnd);
+    bool p0SuspendMultiSurface(uintptr_t hwnd);
+    bool p0RepaintMultiDisplay(uintptr_t hwnd);
     bool p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath);
     bool p0CaptureMain(const char* bmpPath);
     void* p0CaptureMainBitmap();
@@ -5315,6 +5317,16 @@ void FrameBuffer::Impl::p0MultiWindowRemove(uintptr_t hwnd) {
     m_displayGl->p0MultiWindowRemove(hwnd);
 }
 
+bool FrameBuffer::Impl::p0SuspendMultiSurface(uintptr_t hwnd) {
+    if (!hwnd || !m_displayGl) return false;
+    return m_displayGl->p0SuspendMultiSurface(hwnd);
+}
+
+bool FrameBuffer::Impl::p0RepaintMultiDisplay(uintptr_t hwnd) {
+    if (!hwnd || !m_displayGl) return false;
+    return m_displayGl->p0RepaintMultiDisplay(hwnd);
+}
+
 bool FrameBuffer::Impl::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath) {
     if (!hwnd || !bmpPath || !m_displayGl) return false;
     return m_displayGl->p0CaptureMultiDisplay(hwnd, bmpPath);
@@ -5337,6 +5349,12 @@ bool FrameBuffer::p0PaintMultiDisplay(uintptr_t hwnd, uint32_t cbHandle, int rot
     return mImpl->p0PaintMultiDisplay(hwnd, cbHandle, rotation, targetW, targetH);
 }
 void FrameBuffer::p0MultiWindowRemove(uintptr_t hwnd) { mImpl->p0MultiWindowRemove(hwnd); }
+bool FrameBuffer::p0SuspendMultiSurface(uintptr_t hwnd) {
+    return mImpl->p0SuspendMultiSurface(hwnd);
+}
+bool FrameBuffer::p0RepaintMultiDisplay(uintptr_t hwnd) {
+    return mImpl->p0RepaintMultiDisplay(hwnd);
+}
 bool FrameBuffer::p0CaptureMultiDisplay(uintptr_t hwnd, const char* bmpPath) {
     return mImpl->p0CaptureMultiDisplay(hwnd, bmpPath);
 }

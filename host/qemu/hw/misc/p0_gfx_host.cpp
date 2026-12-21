@@ -124,6 +124,19 @@ static int g_dispDpi = 160;
 static gfxstream::RenderLibPtr sRenderLib;
 static gfxstream::RendererPtr sRenderer;
 
+/* P0 P3.5：guest gralloc 通过 refcount pipe 在 GraphicBuffer 释放时关闭 fd，
+ * host 侧的 RefcountPipe 必须在最后一个引用消失时通知 gfxstream 释放 ColorBuffer。 */
+extern "C" void p0_gfx_on_last_color_buffer_ref(unsigned int handle)
+{
+    if (!sRenderLib || handle == 0) {
+        return;
+    }
+    gfxstream::OnLastColorBufferRef cb = sRenderLib->getOnLastColorBufferRef();
+    if (cb) {
+        cb(handle);
+    }
+}
+
 /* 出画阶段崩溃定位：装一个只关心 0xC0000005 的向量异常处理器，把
  * 异常地址 + 所属模块 + 模块内偏移写到 log/p0-crash.txt（配合 llvm-objdump 定位）。 */
 static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
@@ -247,6 +260,16 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
 static HWND g_hwnd = nullptr;
 static DWORD g_uiTid = 0;
 static int g_clientW = 1280, g_clientH = 720;
+/* Set by the UI thread only after the frame client has been measured/adjusted
+ * and g_clientW/H are final.  p0_gfx_host_init must wait for this before
+ * snapshotting the size for showOpenGLSubwindow: g_hwnd becomes non-null
+ * right after CreateWindowEx, well before g_clientW/H reflect P0_DISPLAY_SIZE. */
+static volatile LONG g_winReady = 0;
+/* Configured single-screen content size.  WM_GETMINMAXINFO runs during
+ * CreateWindowEx, before the UI thread has measured g_clientW/H; using those
+ * defaults (1280x720) clamped large windows (e.g. 2560x1440) down to
+ * 1280x720.  Keep the requested size here and lock min=max to it. */
+static int g_mainWinW = 0, g_mainWinH = 0;
 
 /* ---- P0 M1: per-task HWND table (P0_M1=1 only) -------------------------
  * gfxstream's layer sink runs on the render thread; it only copies the layer
@@ -297,8 +320,12 @@ static P0SkipSetFn g_p0SkipSet = nullptr;
 typedef int (*P0PaintMultiFn)(void* hwnd, uint32_t cbHandle, int rotation, int targetW,
                               int targetH);
 typedef void (*P0MultiRemoveFn)(void* hwnd);
+typedef int (*P0SuspendMultiFn)(void* hwnd);
+typedef int (*P0RepaintMultiFn)(void* hwnd);
 static P0PaintMultiFn g_p0PaintMulti = nullptr;
 static P0MultiRemoveFn g_p0MultiRemove = nullptr;
+static P0SuspendMultiFn g_p0SuspendMulti = nullptr;
+static P0RepaintMultiFn g_p0RepaintMulti = nullptr;
 /* TK-S4-D capture exports (stream_renderer_p0_* pattern; loaded next to
  * g_p0PaintMulti). Null on old DLLs -> CAPTURE replies capture failed. */
 typedef int (*P0ResetMultiFn)(void* hwnd);
@@ -545,6 +572,48 @@ static HWND p0_pool_hwnd(int slot)
         if (e.displayId == (uint32_t)kP0SlotGfx[slot] && e.hwnd && IsWindow(e.hwnd)) return e.hwnd;
     }
     return nullptr;
+}
+
+/* P0 P3.5: drop the host-side EGL window surface/backbuffers of a hidden,
+ * minimized or closed GL child.  The next paint recreates the target/surface
+ * on the same HWND, so no guest-side state is lost. */
+static void p0_release_multi_surface(HWND child, const char* why)
+{
+    if (child && IsWindow(child) && g_p0MultiRemove) {
+        g_p0MultiRemove((void*)child);
+        LOGF_ALWAYS("[p0-life] release surface child=%p why=%s\n", (void*)child,
+                    why ? why : "?");
+    }
+}
+
+/* P0 P3.5 lifecycle v2: hide/minimize suspends only the EGL window surface
+ * (keeps lastTex/dims in gfxstream); show/restore repaints the cached frame
+ * immediately so a static app does not stay blank until its next guest frame. */
+static void p0_suspend_multi_surface(HWND child, const char* why)
+{
+    if (!child || !IsWindow(child)) return;
+    if (g_p0SuspendMulti) {
+        const int r = g_p0SuspendMulti((void*)child);
+        LOGF_ALWAYS("[p0-life] suspend surface child=%p why=%s r=%d\n", (void*)child,
+                    why ? why : "?", r);
+    } else {
+        p0_release_multi_surface(child, why);
+    }
+}
+
+static void p0_repaint_multi_surface(HWND child, const char* why)
+{
+    if (!child || !IsWindow(child)) return;
+    if (g_p0RepaintMulti) {
+        const int r = g_p0RepaintMulti((void*)child);
+        LOGF_ALWAYS("[p0-life] repaint surface child=%p why=%s r=%d\n", (void*)child,
+                    why ? why : "?", r);
+    }
+}
+
+static void p0_schedule_repaint(HWND owner)
+{
+    if (owner && IsWindow(owner)) SetTimer(owner, 0xA007, 30, nullptr);
 }
 
 /* ---- Per-app frames (lifecycle v2) ----
@@ -1005,7 +1074,10 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
             std::string pkgStr;
             p0ctl_jstr(req->json, "pkg", pkgStr);
             if (!pkgStr.empty()) {
-                if (P0AppFrame* af = p0_appframe_find(pkgStr)) ShowWindow(af->frame, SW_HIDE);
+                if (P0AppFrame* af = p0_appframe_find(pkgStr)) {
+                    p0_suspend_multi_surface(af->glChild, "cmd-hide");
+                    ShowWindow(af->frame, SW_HIDE);
+                }
             } else {
                 HWND fh = p0_frame_hwnd(slot);
                 if (!fh) fh = p0_pool_hwnd(slot);
@@ -2630,6 +2702,8 @@ static HWND p0_frame_hwnd(int slot)
 static void p0_pool_close(HWND frame, int dispGfx)
 {
     if (!frame) return;
+    const int slot = p0_slot_of_gfx(dispGfx);
+    if (slot > 0) p0_suspend_multi_surface(p0_pool_hwnd(slot), "pool-close");
     ShowWindow(frame, SW_HIDE);
     p0ctl_notify_close_gfx(dispGfx);
     LOGF("[p0ctl] pool close -> hide display=%d frame=%p\n", dispGfx, (void*)frame);
@@ -2945,6 +3019,21 @@ static LRESULT CALLBACK p0_frame_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_SHOWWINDOW:
+        if (!wp) p0_suspend_multi_surface(p0_pool_hwnd(slot), "pool-hide");
+        else if (!IsIconic(h)) p0_schedule_repaint(h);
+        break;
+    case WM_SIZE:
+        if (wp == SIZE_MINIMIZED) p0_suspend_multi_surface(p0_pool_hwnd(slot), "pool-min");
+        else if (wp == SIZE_RESTORED && !IsIconic(h)) p0_schedule_repaint(h);
+        break;
+    case WM_TIMER:
+        if (wp == 0xA007) {
+            KillTimer(h, 0xA007);
+            p0_repaint_multi_surface(p0_pool_hwnd(slot), "pool-show");
+            return 0;
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
@@ -3210,8 +3299,8 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
              * 从任务栏恢复后整个主窗口会被缩成 caption 细条（单屏测试没有副屏
              * 窗可看，表现就是“最小化把屏幕弄没了”）。app frame 已按此修复，
              * 主窗此前漏掉同一处。 */
-            int ww = g_clientW > 0 ? g_clientW : (g_dispW > 0 ? g_dispW : 1280);
-            int wh = (g_clientH > 0 ? g_clientH : (g_dispH > 0 ? g_dispH : 720)) + g_capH[0];
+            int ww = g_mainWinW > 0 ? g_mainWinW : (g_clientW > 0 ? g_clientW : (g_dispW > 0 ? g_dispW : 1280));
+            int wh = (g_mainWinH > 0 ? g_mainWinH : (g_clientH > 0 ? g_clientH : (g_dispH > 0 ? g_dispH : 720))) + g_capH[0];
             mmi->ptMaxSize.x = mmi->ptMaxTrackSize.x = ww;
             mmi->ptMaxSize.y = mmi->ptMaxTrackSize.y = wh;
             mmi->ptMinTrackSize.x = ww;
@@ -5164,6 +5253,10 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_SHOWWINDOW:
+        if (!wp) p0_suspend_multi_surface(af->glChild, "app-hide");
+        else if (!IsIconic(h)) p0_schedule_repaint(h);
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
@@ -5439,6 +5532,11 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
             }
             return 0;
         }
+        if (wp == 0xA007) {
+            KillTimer(h, 0xA007);
+            p0_repaint_multi_surface(af->glChild, "app-show");
+            return 0;
+        }
         if (wp == 0xA006) {
             /* H3 drag mask release gate + no-manager fallback. */
             if (!af->resizeMask) {
@@ -5483,6 +5581,11 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
             const bool nowMin = IsIconic(h) != FALSE;
             if (nowMin != af->minimized) {
                 af->minimized = nowMin;
+                if (nowMin) {
+                    p0_suspend_multi_surface(af->glChild, "app-min");
+                } else {
+                    p0_schedule_repaint(h);
+                }
                 if (af->hasApp && af->dispGuest >= 0)
                     p0ctl_notify_app_event(af, nowMin ? "APP_MINIMIZED" : "APP_RESTORED");
             }
@@ -5528,6 +5631,7 @@ static LRESULT CALLBACK p0_appframe_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM 
          * force-stops and clears). The frame object lives on. */
         p0_appframe_save_geom(af);
         p0ctl_notify_close_app(af);
+        p0_release_multi_surface(af->glChild, "app-close");
         ShowWindow(h, SW_HIDE);
         return 0;
     case WM_IME_STARTCOMPOSITION:
@@ -6033,8 +6137,7 @@ static void p0_on_post(void* ctx, uint32_t displayId, int width, int height,
     if (!pixels || width <= 0 || height <= 0) return;
     if (n > 8 && !getenv("P0_POST_ALL")) return;
     const char* dir = getenv("P0_POST_DIR");
-    char dirbuf[1024];
-    if (!dir || !*dir) { snprintf(dirbuf, sizeof(dirbuf), "%s/frames", p0_log_dir()); dir = dirbuf; }
+    if (!dir || !*dir) { char dirbuf[1024]; snprintf(dirbuf, sizeof(dirbuf), "%s/frames", p0_log_dir()); dir = dirbuf; }
     CreateDirectoryA(dir, nullptr);
     char path[600];
     snprintf(path, sizeof(path), "%s/frame-%04d.ppm", dir, n);
@@ -6760,6 +6863,10 @@ extern "C" int p0_gfx_host_init(void)
             gs, "stream_renderer_p0_paint_multi_display");
         g_p0MultiRemove = (P0MultiRemoveFn)(void*)GetProcAddress(
             gs, "stream_renderer_p0_multi_window_remove");
+        g_p0SuspendMulti = (P0SuspendMultiFn)(void*)GetProcAddress(
+            gs, "stream_renderer_p0_suspend_multi_surface");
+        g_p0RepaintMulti = (P0RepaintMultiFn)(void*)GetProcAddress(
+            gs, "stream_renderer_p0_repaint_multi_display");
         g_p0CaptureDisplay = (P0CaptureDisplayFn)(void*)GetProcAddress(
             gs, "stream_renderer_p0_capture_display");
         g_p0CaptureMain = (P0CaptureMainFn)(void*)GetProcAddress(
@@ -7047,6 +7154,8 @@ extern "C" int p0_gfx_host_init(void)
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
         if (winH <= 0) winH = g_dispH;
         if (winW <= 0) winW = g_dispW;
+        g_mainWinW = winW;
+        g_mainWinH = winH;
         int posX = wa.left + 20, posY = wa.top + 30;
         p0_caption_compute(0, {posX, posY});
         /* S4 C2: popup frame with our caption strip; client = content +
@@ -7148,6 +7257,7 @@ extern "C" int p0_gfx_host_init(void)
                 LOGF("[p0-gfx] native window hwnd=%p (outer %dx%d client %dx%d) uiTid=%lu dpi=%u\n",
                      (void*)h, outerW, outerH, cw, ch, g_uiTid, gd ? gd(h) : 0);
             }
+            InterlockedExchange(&g_winReady, 1);
             /* 首次 ShowWindow 会被 STARTUPINFO(SW_SHOWMINIMIZED) 顶掉 → 再调一次
              * 以正常尺寸显示；不做 SetForegroundWindow，不抢前台。 */
             if (!getenv("P0_POOL_HIDE_AT_BOOT")) {
@@ -7180,6 +7290,13 @@ extern "C" int p0_gfx_host_init(void)
         /* 等 UI 线程把窗口建好（最多 5s） */
         for (int i = 0; i < 500 && !g_hwnd; ++i) Sleep(10);
         if (!g_hwnd) LOGF("[p0-gfx] window not created, skip subwindow\n");
+        /* g_hwnd is published before client rect adjustment; wait until the
+         * final client size is available so showOpenGLSubwindow receives the
+         * P0_DISPLAY_SIZE-sized client instead of the 1280x720 defaults. */
+        for (int i = 0; i < 500 && g_hwnd && !InterlockedCompareExchange(&g_winReady, 0, 0); ++i)
+            Sleep(10);
+        if (g_hwnd && !InterlockedCompareExchange(&g_winReady, 0, 0))
+            LOGF("[p0-gfx] window size not ready after 5s, using cw=%dx%d\n", g_clientW, g_clientH);
     }
 
     if (g_hwnd && sRenderer) {

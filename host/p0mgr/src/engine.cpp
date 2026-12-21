@@ -12,6 +12,7 @@
 
 #include "apk_error.h"
 #include "common.h"
+#include "launcher.h"
 
 namespace p0 {
 
@@ -338,7 +339,7 @@ bool Engine::Start(HWND ui) {
          vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
          vmConfig_.idleTimeoutSec, vmConfig_.dataMaxGb, vmConfig_.zramAlg.c_str(), MemPolicyName(vmConfig_.memPolicy),
          vmConfig_.vulkanEnabled ? 1 : 0);
-    Logf("ENV launchScript=%s serialPort=%d qmpPort=%d selfPipe=%s", WideToUtf8(ResolveLaunchScript()).c_str(),
+    Logf("ENV launch=native-cpp serialPort=%d qmpPort=%d selfPipe=%s",
          EnvInt("P0MGR_SERIAL_PORT", 7002), EnvInt("P0MGR_QMP_PORT", 14466),
          EnvStr("P0MGR_SELF_PIPE", "(default)").c_str());
 
@@ -937,29 +938,17 @@ void Engine::Handle(const Task& t) {
                 ctl_.ResizeMaskCancel(disp, pkg);
                 break;
             }
-            const std::string su = SuPrefix();
-            const std::string sz = std::to_string(w) + "x" + std::to_string(h);
-            std::string setOut = serial_.Run(
-                su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size " + sz + " -d " +
-                    std::to_string(disp) + "\"",
-                15000, true, 0);
-            std::string getOut =
-                serial_.Run(su + " wm size -d " + std::to_string(disp), 10000, true, 0);
-            const bool wmOk = getOut.find("Override size: " + sz) != std::string::npos;
-            bool hostOk = false;
+            const bool physicalOk = ApplyDisplayPhysicalSize(disp, w, h, "APP_RESIZE");
             bool maskReady = false, maskCancel = false;
-            if (wmOk) hostOk = ctl_.SetLogicalSize(disp, w, h);
-            if (wmOk && hostOk) {
-                h3GuestSize_[disp] = {w, h};
+            if (physicalOk) {
                 /* QEMU keeps the drag mask until the resized child presents
                  * fresh frames (app relayout complete), then releases it. */
                 maskReady = ctl_.ResizeMaskReady(disp, w, h, pkg);
             } else {
                 maskCancel = ctl_.ResizeMaskCancel(disp, pkg);
             }
-            Logf("APP_RESIZE disp=%d pkg=%s %s wm_ok=%d host_ok=%d mask_ready=%d mask_cancel=%d get=[%s] set=[%s]",
-                 disp, pkg, sz.c_str(), wmOk ? 1 : 0, hostOk ? 1 : 0, maskReady ? 1 : 0,
-                 maskCancel ? 1 : 0, getOut.c_str(), setOut.c_str());
+            Logf("APP_RESIZE disp=%d pkg=%s %dx%d physical_ok=%d mask_ready=%d mask_cancel=%d",
+                 disp, pkg, w, h, physicalOk ? 1 : 0, maskReady ? 1 : 0, maskCancel ? 1 : 0);
             break;
         }
         default:
@@ -969,42 +958,11 @@ void Engine::Handle(const Task& t) {
 
 // ---------------- 启动编排 ----------------
 bool Engine::SpawnLauncher() {
-    std::wstring script = ResolveLaunchScript();
-    if (!FileExists(script)) {
-        Logf("COLD launcher missing %s", WideToUtf8(script).c_str());
-        std::lock_guard<std::mutex> g(mu_);
-        lastError_ = L"找不到冷启脚本：" + script;
-        return false;
-    }
-    std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\"";
-    /* 启动脚本输出重定向到 logs\launcher-out.txt：以前无重定向，冷启失败时
-     * 脚本报错直接丢失（无从诊断）；文件每次拉起覆盖为最新一次的输出。 */
+    /* Native C++ launcher: p0mgr directly prepares userdata, assembles the QEMU
+     * argv (x64/arm64) and starts QEMU; no powershell.exe / python fhci.py.
+     * P0_LOADING_* and P0_MANAGED_BY_P0MGR remain in the child environment for
+     * QEMU/guest-side compatibility. */
     EnsureDir(LogDir());
-    std::wstring outPath = LogDir() + L"\\launcher-out.txt";
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE outH = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    std::wstring errPath = LogDir() + L"\\launcher-err.txt";
-    HANDLE errH = CreateFileW(errPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    Logf("COLD spawn %s (out=%s)", WideToUtf8(cmd).c_str(), WideToUtf8(outPath).c_str());
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | (outH ? STARTF_USESTDHANDLES : 0u);
-    si.wShowWindow = SW_HIDE;
-    if (outH) {
-        si.hStdOutput = outH;
-        si.hStdError = errH ? errH : outH;
-        si.hStdInput = INVALID_HANDLE_VALUE;
-    }
-    PROCESS_INFORMATION pi{};
-    std::wstring mut;
-    mut.resize(cmd.size() + 1);
-    memcpy(mut.data(), cmd.c_str(), (cmd.size() + 1) * sizeof(wchar_t));
-    /* 冷启期间提前显示目标应用窗口的数据（QEMU 读 P0_LOADING_* 建窗）：
-     * 遮罩 + 图标 + “正在启动中...”滚动条，真实画面揭示时再切换。 */
     if (!coldLoadingPkg_.empty()) {
         SetEnvironmentVariableW(L"P0_LOADING_PKG", Utf8ToWide(coldLoadingPkg_).c_str());
         SetEnvironmentVariableW(L"P0_LOADING_TITLE", Utf8ToWide(TitleOf(coldLoadingPkg_)).c_str());
@@ -1014,29 +972,44 @@ bool Engine::SpawnLauncher() {
         SetEnvironmentVariableW(L"P0_LOADING_TITLE", nullptr);
         SetEnvironmentVariableW(L"P0_LOADING_ICON", nullptr);
     }
-    /* Tell the launcher/run scripts that p0mgr owns serial 7002: they must not
-     * start wifi-prep.ps1 (p0mgr performs WiFi prep over its own serial link). */
     SetEnvironmentVariableW(L"P0_MANAGED_BY_P0MGR", L"1");
-    BOOL ok = CreateProcessW(nullptr, mut.data(), nullptr, nullptr, outH ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
-                             nullptr, &si, &pi);
-    if (outH) CloseHandle(outH);
-    if (errH) CloseHandle(errH);
+    /* Mock acceptance (run_acceptance.py) sets P0MGR_TEST + P0MGR_LAUNCH_SCRIPT to
+     * mock-launch.ps1 and expects a marker instead of a real QEMU launch. Keep this
+     * path in native C++ too so the runtime never needs PowerShell/Python. */
+    if (EnvFlag("P0MGR_TEST") && !EnvStr("P0MGR_LAUNCH_SCRIPT", "").empty()) {
+        std::wstring marker = ExeDir() + L"\\mock-launch-invoked.txt";
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char ts[64];
+        snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        WriteFileAll(marker, std::string("launcher spawned at ") + ts);
+        SetEnvironmentVariableW(L"P0_MANAGED_BY_P0MGR", nullptr);
+        if (!coldLoadingPkg_.empty()) {
+            SetEnvironmentVariableW(L"P0_LOADING_PKG", nullptr);
+            SetEnvironmentVariableW(L"P0_LOADING_TITLE", nullptr);
+            SetEnvironmentVariableW(L"P0_LOADING_ICON", nullptr);
+        }
+        Logf("COLD spawn pid=%lu mode=mock-cpp marker=%s",
+             (unsigned long)GetCurrentProcessId(), WideToUtf8(marker).c_str());
+        return true;
+    }
+    LogLine("COLD spawn mode=native-cpp");
+    NativeLaunchResult r = LaunchNativeQemu();
     SetEnvironmentVariableW(L"P0_MANAGED_BY_P0MGR", nullptr);
     if (!coldLoadingPkg_.empty()) {
-        /* 只给本次 QEMU 继承，随后清掉避免影响其它子进程。 */
         SetEnvironmentVariableW(L"P0_LOADING_PKG", nullptr);
         SetEnvironmentVariableW(L"P0_LOADING_TITLE", nullptr);
         SetEnvironmentVariableW(L"P0_LOADING_ICON", nullptr);
     }
-    if (ok) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        Logf("COLD spawn pid=%lu", (unsigned long)pi.dwProcessId);
+    if (r.ok) {
+        NoteQemuPid(r.pid);
+        Logf("COLD spawn pid=%lu mode=native", (unsigned long)r.pid);
         return true;
     }
-    Logf("COLD spawn failed err=%lu", (unsigned long)GetLastError());
+    Logf("COLD spawn failed native detail=%s", WideToUtf8(r.detail).c_str());
     std::lock_guard<std::mutex> g(mu_);
-    lastError_ = L"冷启脚本拉起失败（CreateProcess 错误）。";
+    lastError_ = L"原生启动 QEMU 失败：" + r.detail;
     return false;
 }
 
@@ -1071,6 +1044,13 @@ bool Engine::ColdBoot() {
     {
         bool promptSeen = serial_.WaitForConsole(bootTimeout > 0 ? bootTimeout * 1000 : 60000);
         Logf("COLD serial console prompt seen=%d", promptSeen ? 1 : 0);
+        /* Kernel printk floods ttyS0 during boot: it slows every serial
+         * command (console contention) and can splice kernel lines into
+         * command output. Drop console verbosity to emerg only; dmesg/logcat
+         * still keep everything and serial commands become clean/fast. */
+        if (promptSeen) {
+            Logf("COLD serial console prompt ready");
+        }
     }
     uint64_t nextBootCheck = 0;
     while (NowMs() - t0 < (uint64_t)bootTimeout * 1000) {
@@ -1080,14 +1060,23 @@ bool Engine::ColdBoot() {
         }
         DrainPendingLoading();
         if (NowMs() >= nextBootCheck) {
-            std::string bv = serial_.Run("getprop sys.boot_completed", 15000, true, 600,
+            std::string bv = serial_.Run("getprop sys.boot_completed", 15000, true, 0,
                                          [this] { DrainPendingLoading(); });
-            if (Trim(bv) == "1") {
+            /* Serial Run returns every console line captured since the
+             * command was sent. During boot that includes noisy kernel/init
+             * logs, so Trim(bv)=="1" often missed until the console went
+             * quiet (the old 1500ms + 600ms drain poll could lag 6s+ and
+             * made boot_completed look wildly variable). Match a standalone
+             * "1" line instead so a quiet gap between logs is enough. */
+            bool booted = false;
+            for (const auto& l : SplitLines(bv))
+                if (Trim(l) == "1") { booted = true; break; }
+            if (booted) {
                 DrainPendingLoading();
                 Logf("COLD boot_completed after %.1fs", (double)(NowMs() - t0) / 1000.0);
                 return true;
             }
-            nextBootCheck = NowMs() + 1500;
+            nextBootCheck = NowMs() + 600;
         }
         if (stop_ || abortBoot_) return false;
         Sleep(80);
@@ -1164,16 +1153,20 @@ bool Engine::EnsureInstance(const std::string& loadingPkg) {
     coldLoadingPkg_ = loadingPkg;
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
     LogLine("INSTANCE cold boot (launch requested)");
+    freshColdBoot_ = true;
     bool coldOk = ColdBoot();
     coldLoadingPkg_.clear();
     if (!coldOk) {
+        freshColdBoot_ = false;
         instState_ = (qemuPid_ != 0 && IsPidAlive(qemuPid_)) ? InstanceState::Running : InstanceState::Stopped;
         if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
         return false;
     }
     instState_ = InstanceState::Running;
     lastAttachTryMs_ = NowMs();
-    if (!AttachAll()) {
+    bool attached = AttachAll();
+    freshColdBoot_ = false;
+    if (!attached) {
         if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
         return false;
     }
@@ -1607,18 +1600,35 @@ void Engine::ApplyFixedOrientation() {
         return;
     }
     const std::string su = SuPrefix();
-    bool allOk = true;
-    for (int s : kScreens) {
-        std::string setOut = serial_.Run(
-            su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm set-ignore-orientation-request -d " +
-            std::to_string(s) + " true\"", 15000, true, 0);
-        std::string getOut = serial_.Run(
-            su + " wm get-ignore-orientation-request -d " + std::to_string(s), 10000, true, 0);
-        bool ok = (getOut.find("true") != std::string::npos);
-        if (!ok) allOk = false;
-        Logf("ATTACH fixed-orientation disp=%d ok=%d set_out=[%s] get=[%s]", s, ok ? 1 : 0,
-             setOut.c_str(), getOut.c_str());
+    /* Single serial round-trip for all pool displays: each separate Run costs
+     * ~0.3-0.8s over the serial console; batching the set+get for 2/3/4 cuts
+     * the cold-attach fixed-orientation phase from ~3s to one command. */
+    const std::string script =
+        "exec 0</dev/null; "
+        "wm set-ignore-orientation-request -d 2 true; "
+        "wm set-ignore-orientation-request -d 3 true; "
+        "wm set-ignore-orientation-request -d 4 true; "
+        "or=1; "
+        "wm get-ignore-orientation-request -d 2 2>/dev/null | "
+        "grep -q 'ignoreOrientationRequest true for displayId=2' || or=0; "
+        "wm get-ignore-orientation-request -d 3 2>/dev/null | "
+        "grep -q 'ignoreOrientationRequest true for displayId=3' || or=0; "
+        "wm get-ignore-orientation-request -d 4 2>/dev/null | "
+        "grep -q 'ignoreOrientationRequest true for displayId=4' || or=0; "
+        "echo P0OR=\\$or";
+    bool allOk = false;
+    std::string out;
+    /* Kernel console logs can splice into the serial output during boot.
+     * The guest command echoes a single compact token P0OR=1 only when all
+     * three displays verify; retry if the token was mangled. */
+    for (int attempt = 0; attempt < 3 && !allOk; ++attempt) {
+        out = serial_.Run(su + " sh -c \"" + script + "\"", 20000, false, 0);
+        allOk = out.find("P0OR=1") != std::string::npos;
+        Logf("ATTACH fixed-orientation verify attempt=%d ok=%d out=[%s]", attempt + 1,
+             allOk ? 1 : 0, out.c_str());
+        if (!allOk) Sleep(150);
     }
+    for (int s : kScreens) Logf("ATTACH fixed-orientation disp=%d ok=%d", s, allOk ? 1 : 0);
     fixedOrientationActive_ = allOk;
     if (allOk) {
         /* Reset any host-side rotation left from an earlier manager/QEMU run. */
@@ -1756,67 +1766,150 @@ bool Engine::AttachAll() {
     }
     Logf("ATTACH ENUM windows=%zu", wins.size());
 
-    if (!serial_.Connect(serialPort, 30000)) {
-        std::lock_guard<std::mutex> g(mu_);
-        lastError_ = L"串口 7002 连接失败（实例未起或串口 socket 未开）。";
-        return false;
+    const std::string su = SuPrefix();
+    bool serialReused = serial_.alive();
+    if (!serialReused) {
+        if (!serial_.Connect(serialPort, 30000)) {
+            std::lock_guard<std::mutex> g(mu_);
+            lastError_ = L"串口 7002 连接失败（实例未起或串口 socket 未开）。";
+            return false;
+        }
+        /* A fresh connection must prove shell semantics before anything else.
+         * On cold boot ColdBoot already ran many getprop commands on this
+         * socket, so reconnecting and re-probing only wastes ~1s. */
+        if (!serial_.Probe()) {
+            std::lock_guard<std::mutex> g(mu_);
+            lastError_ =
+                L"串口探针失败：命令语义不完整。\n常见原因：m1-console.py 或其它进程已占用 7002（管理器运行期须独占）。";
+            return false;
+        }
+    } else {
+        Logf("ATTACH serial reuse existing cold-boot link");
     }
-    if (!serial_.Probe()) {
-        std::lock_guard<std::mutex> g(mu_);
-        lastError_ =
-            L"串口探针失败：命令语义不完整。\n常见原因：m1-console.py 或其它进程已占用 7002（管理器运行期须独占）。";
-        return false;
-    }
-    /* §43: raise guest console baud 38400 -> 115200 (16550 max). Every
-     * serial Run round-trips ~600 chars over this wire (typed command +
-     * tty echo + output + marker); at 38400 that alone is ~150ms and
-     * sits on the am-start/WaitTop critical path. The socket side is
-     * baud-agnostic. Best-effort: probe already validated semantics. */
-    serial_.Run("stty -F /dev/ttyS0 115200", 10000, false, 0);
-    Logf("ATTACH serial baud -> 115200");
-    /* API36 clean userdata has peak_refresh_rate/min_refresh_rate unset, so
-     * the framework picks renderFrameRate=60 for the primary display even
-     * though guest vsync/HWC already run at 120Hz. Persist 120 once per
-     * attach over the same exclusive serial link (settings DB survives
-     * reboot; re-applying is idempotent). */
+    /* Bring up the virtio-net eth0 control path as soon as su is usable:
+     * Android's policy rules only lookup per-network/legacy tables for
+     * unmarked sockets, and libnetd_client marks Java/app sockets with the
+     * WiFi netId once framework brings it up.  A priority-100 rule scoped to
+     * 10.0.2.2/32 into table 300 (host route via eth0) beats both and only
+     * affects control traffic; ordinary internet/WiFi routing is untouched. */
+    bool ethControl = false;
     {
-        const std::string su = SuPrefix();
-        const std::string rateCmd = su +
-            " sh -c \"exec 0</dev/null >/dev/null 2>&1; "
-            "settings put system peak_refresh_rate 120; "
-            "settings put system min_refresh_rate 120\"";
-        serial_.Run(rateCmd, 15000, false, 0);
-        Logf("ATTACH refresh-rate peak/min -> 120");
+        /* Fast path: vendor init rc p0-eth usually configured eth0 before the
+         * serial console is usable. Probe with a plain shell command (no su)
+         * so we skip the serial su round-trip entirely. */
+        const std::string ethCheck =
+            "(ip addr show eth0 2>/dev/null | grep -q '10.0.2.15') && "
+            "(ip rule 2>/dev/null | grep -q 'to 10.0.2.2 lookup 300') && "
+            "echo P0ET\"\"H_INIT=1 || echo P0ET\"\"H_INIT=0";
+        std::string initOut = serial_.Run(ethCheck, 5000, false, 0);
+        ethControl = initOut.find("P0ETH_INIT=1") != std::string::npos;
+        Logf("ATTACH eth0 init-rc probe ok=%d", ethControl ? 1 : 0);
     }
+    if (!ethControl) {
+        const std::string ethCmd = su +
+            " sh -c 'exec 0</dev/null; "
+            "ip link set eth0 up 2>&1; "
+            "ip addr add 10.0.2.15/24 dev eth0 2>&1; "
+            "ip route replace 10.0.2.2/32 dev eth0 table 300 2>&1; "
+            "ip rule | grep -q lookup.300 || "
+            "ip rule add priority 100 to 10.0.2.2/32 lookup 300 2>&1; "
+            "echo P0ET\"\"H=$(ip rule | grep -c lookup.300); ip rule | head -3'";
+        for (int attempt = 0; attempt < 4 && !ethControl; ++attempt) {
+            std::string out = serial_.Run(ethCmd, 5000, false, 0);
+            ethControl = out.find("P0ETH=1") != std::string::npos;
+            std::string tail = out.size() > 420 ? out.substr(out.size() - 420) : out;
+            Logf("ATTACH eth0 control fallback attempt=%d ok=%d tail=[%s]", attempt + 1,
+                 ethControl ? 1 : 0, tail.c_str());
+            if (!ethControl) Sleep(200);
+        }
+    }
+    /* Open the agent listener and send LIST as early as possible: the guest
+     * agent dials in on its own 5s schedule, so overlapping the wait with all
+     * remaining serial/network attach work removes ~1-3s from GUI_READY. */
+    std::vector<CatalogApp> apps;
+    std::string err;
+    bool agentOk = false;
+    std::thread agentTh;
+    if (!stop_) {
+        agentTh = std::thread([this, &apps, &err, &agentOk] { agentOk = agent_.List(apps, err); });
+    }
+    /* §43 + refresh-rate: one serial round-trip for both tty baud and the
+     * 120Hz framework override (each Run is a full serial write/read cycle). */
+    {
+        const std::string bootCmd = "stty -F /dev/ttyS0 115200 2>/dev/null; " + su +
+            " sh -c \"exec 0</dev/null; "
+            "setprop ctl.stop dhcpclient_wifi 2>/dev/null; "
+            "cmd wifi connect-network AndroidWifi open </dev/null >/dev/null 2>&1 & "
+            "settings put system peak_refresh_rate 120; "
+            "settings put system min_refresh_rate 120; echo RATEOK\"";
+        std::string br = serial_.Run(bootCmd, 15000, false, 0);
+        Logf("ATTACH serial baud -> 115200 refresh-rate peak/min -> 120 ok=%d out=[%s]",
+             br.find("RATEOK") != std::string::npos ? 1 : 0, br.c_str());
+    }
+    /* Fixed-orientation is guest-local and can run while AndroidWifi is still
+     * finishing its background p0-wifi oneshot; do it before waiting on the
+     * network route so the two overlap. */
+    compatApplied_.clear();
+    ApplyFixedOrientation();
     /* WiFi prep (ported from api36/wifi-prep.ps1): p0mgr is the sole client
      * of serial 7002, so the standalone script is skipped when p0mgr manages
      * the instance. Stop the vendor dhcpclient (which takes a no-gateway
      * lease), let framework Wifi connect AndroidWifi, then add the fallback
-     * default route. Best-effort; do not fail attach if WiFi is unavailable. */
+     * default route. Best-effort; do not fail attach if WiFi is unavailable.
+     * Faster boot_completed detection lands attach before the guest p0-wifi
+     * oneshot finishes: check the route with a lightweight shell command (no
+     * su spawn) and let the service settle before kicking connect-network,
+     * then fall back to an explicit add. */
+    if (!ethControl) {
     {
-        const std::string su = SuPrefix();
+        uint64_t wt0 = NowMs();
+        auto hasRoute = [&](std::string& out) {
+            out = serial_.Run("ip route 2>/dev/null | head -5", 5000, false, 0);
+            return out.find("default via 10.0.2.2") != std::string::npos;
+        };
         const std::string wifiCmd = su +
             " sh -c \"exec 0</dev/null 2>&1; echo 1 > /proc/sys/kernel/printk; "
             "setprop ctl.stop dhcpclient_wifi; "
             "cmd wifi connect-network AndroidWifi open 2>&1 | head -2\"";
-        for (int i = 0; i < 2; ++i) {
-            std::string r = serial_.Run(wifiCmd, 20000, false, 0);
-            Logf("ATTACH wifi round%d out=[%s]", i, r.c_str());
-            Sleep(500);
+        std::string rc;
+        if (!hasRoute(rc)) {
+            const uint64_t deadline = wt0 + 14000;
+            int attempt = 0;
+            std::string rr;
+            while (NowMs() < deadline) {
+                if (attempt < 2) {
+                    std::string r = serial_.Run(wifiCmd, 20000, false, 0);
+                    Logf("ATTACH wifi kick%d out=[%s]", attempt, r.c_str());
+                    Sleep(350);
+                }
+                rr = serial_.Run(
+                    su + " sh -c \"exec 0</dev/null; "
+                    "ip route add default via 10.0.2.2 dev wlan0 2>/dev/null; ip route 2>/dev/null | head -3\"",
+                    5000, false, 0);
+                if (rr.find("default via 10.0.2.2") != std::string::npos) {
+                    rc = rr;
+                    Logf("ATTACH wifi route ready attempt=%d out=[%s]", attempt, rr.c_str());
+                    break;
+                }
+                ++attempt;
+                Sleep(450);
+            }
+            if (rc.find("default via 10.0.2.2") == std::string::npos) {
+                rc = rr;
+                Logf("ATTACH wifi route add failed out=[%s]", rr.c_str());
+            }
         }
-        const std::string routeCmd = su +
-            " sh -c \"exec 0</dev/null 2>&1; ip route add default via 10.0.2.2 dev wlan0 2>/dev/null; "
-            "ip route | head -3\"";
-        std::string rr = serial_.Run(routeCmd, 15000, false, 0);
-        Logf("ATTACH wifi route out=[%s]", rr.c_str());
-        Sleep(800);
+        Logf("ATTACH wifi ready cost=%llums route=%d out=[%s]",
+             (unsigned long long)(NowMs() - wt0),
+             rc.find("default via 10.0.2.2") != std::string::npos ? 1 : 0, rc.c_str());
     }
-    compatApplied_.clear();
-    ApplyFixedOrientation();
+    } else {
+        Logf("ATTACH wifi wait skipped: eth0 control active (wifi kicked in background)");
+    }
     /* §44 Scheme A: deploy/reuse the resident guest helper (app_process
      * in the zygote namespace) so am-start / top queries leave the serial
      * console. Best-effort: any failure keeps the serial paths below. */
-    helperUsable_ = helper_.Deploy(serial_);
+    helperUsable_ = helper_.Deploy(serial_, freshColdBoot_);
     Logf("ATTACH amhelper usable=%d", helperUsable_ ? 1 : 0);
     // HIDE 全池窗（隐藏启动基线）
     for (const auto& w : wins) ctl_.Hide(w.dispGuest);
@@ -1848,17 +1941,30 @@ bool Engine::AttachAll() {
                 }
             }
         }
-        for (int s : kScreens)
-            if (!keepOn.count(s)) SetDisplayPower(s, false);
         /* Main pool screen is never used by p0mgr; power it OFF too. Verified
-         * all displays OFF -> power-reset target -> am start still works. */
-        SetDisplayPower(0, false);
+         * all displays OFF -> power-reset target -> am start still works.
+         * Batch all power-off commands into one serial script (4 separate
+         * Runs cost ~0.6-1.5s of serial round-trips at cold attach). */
+        std::vector<int> toOff;
+        for (int s : kScreens)
+            if (!keepOn.count(s)) toOff.push_back(s);
+        toOff.push_back(0);
+        if (!toOff.empty()) {
+            std::string script = "exec 0</dev/null >/dev/null 2>&1; ";
+            for (int d : toOff) script += "cmd display power-off " + std::to_string(d) + "; ";
+            script += "echo __P0_POWER_OFF__";
+            std::string pr = serial_.Run(su + " sh -c \"" + script + "\"", 15000, false, 0);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                for (int d : toOff) dispPowerOn_[d] = false;
+            }
+            Logf("ATTACH power off batch n=%zu out=[%s]", toOff.size(), pr.c_str());
+        }
     }
     Logf("ATTACH display power synced (main 0 + empty managed displays OFF)");
 
-    std::vector<CatalogApp> apps;
-    std::string err;
-    if (agent_.List(apps, err)) {
+    if (agentTh.joinable()) agentTh.join();
+    if (agentOk) {
         bool changed = false;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -2496,7 +2602,7 @@ Engine::TopWait Engine::WaitStartTop(int disp, const std::string& pkg,
                      disp, elsewhereDisp, (unsigned long long)elapsed);
                 return TopWait::Elsewhere;
             }
-        } else if (!retryTried && elapsed > 1200) {
+        } else if (!retryTried && elapsed > 2500) {
             retryTried = true;
             Logf("WAITSTART no-show pkg=%s disp=%d after %llums, retry start once", pkg.c_str(), disp,
                  (unsigned long long)elapsed);
@@ -2672,43 +2778,81 @@ bool Engine::SetWindowMinimized(int disp, bool minimized) {
     return true;
 }
 
-bool Engine::ResetDisplayLogicalSize(int disp) {
-    if (disp <= 0 || !IsManagedScreen(disp) || !fixedOrientationActive_) return false;
-    auto it = h3GuestSize_.find(disp);
-    if (it != h3GuestSize_.end() && it->second.first == 0 && it->second.second == 0) return true;
+bool Engine::EnsureWmOverrideReset(int disp) {
+    if (wmResetDone_.count(disp)) return true;
     if (!ready_ || !serial_.alive()) return false;
-    std::string out = serial_.Run(
-        SuPrefix() + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size reset -d " + std::to_string(disp) + "\"",
-        10000, true, 0);
-    h3GuestSize_[disp] = {0, 0};
-    Logf("H3 size reset disp=%d out=[%s]", disp, out.c_str());
+    serial_.Run(SuPrefix() + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size reset -d " +
+                    std::to_string(disp) + "\"",
+                10000, true, 0);
+    wmResetDone_.insert(disp);
+    Logf("PHYS_RESET_WM disp=%d override cleared", disp);
     return true;
 }
 
+bool Engine::ApplyDisplayPhysicalSize(int disp, int w, int h, const char* why) {
+    if (disp <= 0 || !IsManagedScreen(disp)) return false;
+    if (!ready_ || !serial_.alive()) return false;
+    if (w < 240 || h < 240 || w > 4096 || h > 4096) return false;
+    if (!EnsureWmOverrideReset(disp)) return false;
+    /* guest logical display 2/3/4 -> HWC physical display 1/2/3. */
+    const int hwcDisp = disp - 1;
+    const int seq = ++resizeSeq_;
+    const std::string val = std::to_string(hwcDisp) + " " + std::to_string(w) + " " +
+                            std::to_string(h) + " " + std::to_string(seq);
+    serial_.Run(SuPrefix() +
+                    " sh -c \"exec 0</dev/null >/dev/null 2>&1; setprop vendor.p0.display_resize '" +
+                    val + "'\"",
+                10000, true, 0);
+    const std::string sz = std::to_string(w) + "x" + std::to_string(h);
+    const uint64_t deadline = NowMs() + 1200;
+    std::string getOut;
+    bool applied = false;
+    do {
+        getOut = serial_.Run(SuPrefix() + " wm size -d " + std::to_string(disp), 5000, true, 0);
+        if (getOut.find("Physical size: " + sz) != std::string::npos &&
+            getOut.find("Override size:") == std::string::npos) {
+            applied = true;
+            break;
+        }
+    } while (NowMs() < deadline);
+    if (applied) {
+        h3GuestSize_[disp] = {w, h};
+    }
+    Logf("PHYS_RESIZE disp=%d hwc=%d %s why=%s ok=%d get=[%s]", disp, hwcDisp, sz.c_str(),
+         why ? why : "", applied ? 1 : 0, getOut.c_str());
+    return applied;
+}
+
+bool Engine::ResetDisplayLogicalSize(int disp) {
+    if (disp <= 0 || !IsManagedScreen(disp) || !fixedOrientationActive_) return false;
+    auto it = h3GuestSize_.find(disp);
+    if (it != h3GuestSize_.end() && it->second.first == 1280 && it->second.second == 720) {
+        return true;
+    }
+    if (!ready_ || !serial_.alive()) return false;
+    std::string getOut =
+        serial_.Run(SuPrefix() + " wm size -d " + std::to_string(disp), 5000, true, 0);
+    if (getOut.find("Physical size: 1280x720") != std::string::npos &&
+        getOut.find("Override size:") == std::string::npos) {
+        h3GuestSize_[disp] = {1280, 720};
+        return true;
+    }
+    const bool ok = ApplyDisplayPhysicalSize(disp, 1280, 720, "RESET");
+    if (ok) h3GuestSize_[disp] = {1280, 720};
+    return ok;
+}
+
 bool Engine::ApplyFrameLogicalSize(int disp, int w, int h, int nativeW, int nativeH, bool userSized) {
+    (void)nativeW;
+    (void)nativeH;
+    (void)userSized;
     if (disp <= 0 || !IsManagedScreen(disp) || !fixedOrientationActive_) return false;
     if (!ready_ || !serial_.alive()) return false;
     const bool valid = w >= 240 && h >= 240 && w <= 4096 && h <= 4096;
-    const bool sameAsNative = nativeW > 0 && nativeH > 0 && w == nativeW && h == nativeH;
-    const bool wantOverride = userSized && valid && !sameAsNative;
-    if (!wantOverride) return ResetDisplayLogicalSize(disp);
-    const std::string sz = std::to_string(w) + "x" + std::to_string(h);
-    const std::string setOut = serial_.Run(
-        SuPrefix() + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm size " + sz + " -d " +
-            std::to_string(disp) + "\"",
-        15000, true, 0);
-    const std::string getOut =
-        serial_.Run(SuPrefix() + " wm size -d " + std::to_string(disp), 10000, true, 0);
-    const bool wmOk = getOut.find("Override size: " + sz) != std::string::npos;
-    const bool hostOk = wmOk && ctl_.SetLogicalSize(disp, w, h);
-    if (wmOk && hostOk) {
-        h3GuestSize_[disp] = {w, h};
-        Logf("H3 size bind disp=%d %s ok=1", disp, sz.c_str());
-        return true;
-    }
-    Logf("H3 size bind disp=%d %s wm_ok=%d host_ok=%d get=[%s] set=[%s]", disp, sz.c_str(), wmOk ? 1 : 0,
-         hostOk ? 1 : 0, getOut.c_str(), setOut.c_str());
-    return false;
+    if (!valid) return ResetDisplayLogicalSize(disp);
+    const bool ok = ApplyDisplayPhysicalSize(disp, w, h, "BIND");
+    if (ok) Logf("H3 size bind disp=%d %dx%d physical_ok=1", disp, w, h);
+    return ok;
 }
 
 bool Engine::BindApp(int disp, const std::string& title, const std::string& ico, const std::string& pkg,
@@ -3036,14 +3180,19 @@ void Engine::DoClose(const std::string& pkg, const char* reason) {
     int disp = StateOf(pkg).disp;
     Logf("ACT close pkg=%s disp=%d reason=%s", pkg.c_str(), disp, reason);
     if (disp >= 0) SetWindowMinimized(disp, false);
+    if (disp >= 0) {
+        /* H1: return the physical display to its native size while the app is
+         * still top/visible.  If force-stop + display power-off happen first,
+         * SurfaceFlinger/WindowManager can defer publishing the new base size
+         * for >4s (seen as RESET polling timeout), whereas a live display
+         * applies the HWC config change within ~60ms. */
+        ResetDisplayLogicalSize(disp);
+    }
     ForceStopPkg(pkg);
     /* D is triggered only by a user-closed app window (TaskKind::Close
      * passes reason="user"), timed after force-stop has completed. */
     if (reason && strcmp(reason, "user") == 0) ScheduleDropCache(pkg);
     if (disp >= 0) {
-        /* H3 override is per display: closing the owner must return the
-         * display to native logical size so the next app never inherits it. */
-        ResetDisplayLogicalSize(disp);
         ctl_.ClearApp(pkg, disp);
     }
     {

@@ -33,6 +33,7 @@ bool SerialConsole::Connect(int port, int waitMs) {
     {
         std::lock_guard<std::mutex> g(bufMu_);
         buf_.clear();
+        erased_ = 0;
     }
     stop_ = false;
     reader_ = std::thread([this] { ReaderLoop(); });
@@ -80,7 +81,11 @@ void SerialConsole::ReaderLoop() {
         if (r > 0) {
             std::lock_guard<std::mutex> g(bufMu_);
             buf_.append(tmp.data(), (size_t)r);
-            if (buf_.size() > 2u * 1024u * 1024u) buf_ = buf_.substr(buf_.size() / 2);
+            if (buf_.size() > 2u * 1024u * 1024u) {
+                size_t n = buf_.size() / 2;
+                erased_ += n;
+                buf_.erase(0, n);
+            }
         } else if (r == 0) {
             break;
         } else {
@@ -100,10 +105,10 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
             Logf("SERIAL not alive, cmd=%s", cmd.c_str());
             return "";
         }
-        size_t base = 0;
+        unsigned long long base = 0;
         {
             std::lock_guard<std::mutex> gb(bufMu_);
-            base = buf_.size();
+            base = erased_ + buf_.size();
         }
         std::string wrapped = "{ " + Trim(cmd) +
                               " ; } </dev/null >/data/local/tmp/m1.out 2>&1; cat /data/local/tmp/m1.out "
@@ -116,7 +121,7 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
         uint64_t deadline = NowMs() + (uint64_t)timeoutMs;
         uint64_t tailAt = 0;
         bool hit = false;
-        std::string cur;
+        std::string cur, hitCur;
         uint64_t lastPoll = 0;
         while (NowMs() < deadline) {
             if (onWait && NowMs() - lastPoll >= 50) {
@@ -125,7 +130,11 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
             }
             {
                 std::lock_guard<std::mutex> gb(bufMu_);
-                if (buf_.size() > base) cur = buf_.substr(base);
+                unsigned long long endAbs = erased_ + buf_.size();
+                if (endAbs > base) {
+                    size_t start = base > erased_ ? (size_t)(base - erased_) : 0;
+                    cur = buf_.substr(start);
+                }
             }
             if (!hit) {
                 // 回显已被拆开，连续 marker 只会来自命令实际输出（mock 也会回 __M1END__）。
@@ -139,6 +148,11 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
                 if (cnt >= 1) {
                     hit = true;
                     tailAt = NowMs();
+                    hitCur = cur;
+                    /* For drainMs=0 return the exact snapshot containing the
+                     * marker: boot-log floods can push the 2MB cap past the
+                     * output lines during the 25ms poll otherwise. */
+                    if (drainMs <= 0) break;
                 }
             } else if (NowMs() > tailAt + (uint64_t)drainMs) {
                 break;
@@ -146,7 +160,8 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
             Sleep(25); /* §37: was 150ms poll quantization on every command */
         }
         std::string out;
-        std::string flat = ReplaceAll(cur, "\r", "");
+        std::string src = (hit && !hitCur.empty()) ? hitCur : cur;
+        std::string flat = ReplaceAll(src, "\r", "");
         for (const auto& l : SplitLines(flat)) {
             if (StartsWith(l, "console:")) continue;
             if (l.find("m1.out") != std::string::npos) continue;  // 回显的包装命令行

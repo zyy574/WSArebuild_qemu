@@ -51,6 +51,7 @@ private:
     std::atomic<bool> stop_{false};
     std::mutex bufMu_;
     std::string buf_;
+    unsigned long long erased_ = 0;  // bytes dropped from front when buf_ was capped
     std::mutex cmdMu_;  // 单飞
 };
 

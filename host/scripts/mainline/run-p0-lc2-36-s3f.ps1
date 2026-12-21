@@ -144,7 +144,7 @@ $a = "-L share/qemu -M q35 " + $accelPart + "-cpu android64 -smp cores=$smpCores
      "-drive if=none,id=cache,file=run/cache.img.qcow2,format=qcow2,cache=unsafe,overlap-check=none,l2-cache-size=1048576 -device virtio-blk-pci,drive=cache,modern-pio-notify=on,bus=pcie.0,addr=0x4 " +
      "-drive if=none,id=userdata,file=run/ud-userdata.qcow2,format=qcow2,cache=unsafe,discard=unmap -device virtio-blk-pci,drive=userdata,modern-pio-notify=on,bus=pcie.0,addr=0x5 " +
      "-drive if=none,id=encrypt,file=run/encryptionkey.img,format=raw -device virtio-blk-pci,drive=encrypt,modern-pio-notify=on,bus=pcie.0,addr=0x6 " +
-     "-drive if=none,id=vendor,file=images/vendor-patched120.img,read-only=on,format=raw -device virtio-blk-pci,drive=vendor,modern-pio-notify=on,bus=pcie.0,addr=0x7 " +
+     "-drive if=none,id=vendor,file=images/vendor-patched120-hwc3.img,read-only=on,format=raw -device virtio-blk-pci,drive=vendor,modern-pio-notify=on,bus=pcie.0,addr=0x7 " +
      "-monitor tcp:127.0.0.1:14455,server,nowait -qmp tcp:127.0.0.1:14466,server,nowait " + $extraInputPart + "-device virtio-keyboard-pci " + $balloonPart
 Set-Content -LiteralPath (Join-Path $log 'p0-s1-cmdline.txt') -Value $a -Encoding UTF8
 
