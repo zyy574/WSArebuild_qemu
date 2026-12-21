@@ -196,56 +196,78 @@ int HostTotalMemMb() {
     return mb > 1048576 ? 1048576 : (int)mb;
 }
 
-int HostPhysicalCoreCount() {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        return n ? (int)std::min<DWORD>(n, 6) : 4;
+static int PopCountAffinity(KAFFINITY mask) {
+    int n = 0;
+    while (mask) {
+        n += (int)(mask & 1);
+        mask >>= 1;
     }
-    std::vector<unsigned char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        return n ? (int)std::min<DWORD>(n, 6) : 4;
-    }
-    int total = 0;
-    DWORD off = 0;
-    while (off + sizeof(DWORD) * 2 <= len) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) break;
-        if (e->Relationship == RelationProcessorCore) ++total;
-        off += e->Size;
-    }
-    return total > 0 ? total : 4;
+    return n;
 }
 
-int HostPCoreCount() {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return HostPhysicalCoreCount();
-    std::vector<unsigned char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
-        return HostPhysicalCoreCount();
-    std::map<unsigned char, int> classes;
-    int total = 0;
-    DWORD off = 0;
-    while (off + sizeof(DWORD) * 2 <= len) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) break;
-        if (e->Relationship == RelationProcessorCore) {
-            ++classes[e->Processor.EfficiencyClass];
-            ++total;
+HostCpuTopology GetHostCpuTopology() {
+    static const HostCpuTopology cached = []() {
+        HostCpuTopology t;
+        DWORD logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        t.logicalCores = (int)logical;
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        std::vector<unsigned char> buf(len);
+        if (len == 0 || !GetLogicalProcessorInformationEx(
+                            RelationProcessorCore,
+                            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+            t.pCores = (int)(logical ? logical : 4);
+            t.physicalCores = t.pCores;
+            t.logicalCores = t.pCores;
+            return t;
         }
-        off += e->Size;
-    }
-    if (total <= 0) return HostPhysicalCoreCount();
-    if (classes.size() <= 1) return total;  // 非异构：物理核心数即 P 核总数
-    // 文档：EfficiencyClass 越高，性能越高（P-core）。取最高类别的物理核心数。
-    auto it = std::prev(classes.end());
-    return it->second > 0 ? it->second : total;
+        std::map<unsigned char, int> physByClass;
+        std::map<unsigned char, int> extraByClass;
+        int totalPhys = 0, totalLog = 0;
+        DWORD off = 0;
+        while (off + sizeof(DWORD) * 2 <= len) {
+            auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+            if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) break;
+            if (e->Relationship == RelationProcessorCore) {
+                const unsigned char cls = e->Processor.EfficiencyClass;
+                int coreLog = 0;
+                for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+                    coreLog += PopCountAffinity(e->Processor.GroupMask[g].Mask);
+                if (coreLog < 1) coreLog = 1;
+                ++physByClass[cls];
+                extraByClass[cls] += coreLog - 1;
+                ++totalPhys;
+                totalLog += coreLog;
+            }
+            off += e->Size;
+        }
+        if (totalPhys <= 0) {
+            t.pCores = (int)(logical ? logical : 4);
+            t.physicalCores = t.pCores;
+            t.logicalCores = t.pCores;
+            return t;
+        }
+        t.physicalCores = totalPhys;
+        t.logicalCores = totalLog > 0 ? totalLog : (int)logical;
+        for (const auto& kv : extraByClass) t.htThreads += kv.second;
+        if (physByClass.size() <= 1) {
+            t.pCores = totalPhys;  // 非异构：物理核心数即 P 核总数
+            return t;
+        }
+        // EfficiencyClass 数值越高性能越高：最高=P，次高=E，其余=LPE。
+        std::vector<unsigned char> classes;
+        for (const auto& kv : physByClass) classes.push_back(kv.first);
+        t.pCores = physByClass[classes.back()];
+        t.eCores = physByClass[classes[classes.size() - 2]];
+        for (size_t i = 0; i + 2 < classes.size(); ++i) t.lpeCores += physByClass[classes[i]];
+        return t;
+    }();
+    return cached;
 }
+
+int HostPhysicalCoreCount() { return GetHostCpuTopology().physicalCores; }
+
+int HostPCoreCount() { return GetHostCpuTopology().pCores; }
 
 int HostDefaultMemMb() {
     int total = HostTotalMemMb();

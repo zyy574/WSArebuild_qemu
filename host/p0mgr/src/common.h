@@ -43,6 +43,15 @@ std::wstring CatalogPath();  // <data>\catalog.json
 std::wstring LogPath();      // <logs>\p0mgr.log
 
 // ---- 本机默认配置（便携发行默认值） ----
+struct HostCpuTopology {
+    int pCores = 0;         // P 核（性能核）物理核心数；非异构机型=物理核心总数
+    int eCores = 0;         // E 核（能效核）物理核心数
+    int lpeCores = 0;       // LPE 核（低功耗能效核）物理核心数
+    int htThreads = 0;      // 超线程额外逻辑线程数（SMT 线程）
+    int physicalCores = 0;  // 物理核心总数
+    int logicalCores = 0;   // 逻辑处理器总数
+};
+HostCpuTopology GetHostCpuTopology();
 int HostTotalMemMb();
 int HostPhysicalCoreCount();
 int HostPCoreCount();       // 异构取最高 EfficiencyClass 核心数；非异构=物理核心数

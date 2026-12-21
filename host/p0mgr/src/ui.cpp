@@ -1317,8 +1317,46 @@ void RenderOptions() {
             DimWrapped("作为 guest 最大内存与 balloon 上限；下次启动实例时生效。");
 
             ImGui::TextUnformatted("CPU 核心数");
-            ImGui::SetNextItemWidth(180 * s);
-            ImGui::InputInt("##vmCpu", &d.cpu, 1, 0);
+            {
+                const p0::HostCpuTopology topo = p0::GetHostCpuTopology();
+                const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+                // 预留给后续的大小核分组：当前只开放 P 核，其余组置灰显示本机总数。
+                struct CpuGroupRow {
+                    const char* label;
+                    const char* id;
+                    int total;
+                    bool enabled;
+                };
+                const CpuGroupRow rows[4] = {
+                    {"P 核", "##cpuCoresP", topo.pCores, true},
+                    {"E 核", "##cpuCoresE", topo.eCores, false},
+                    {"LPE 核", "##cpuCoresLpe", topo.lpeCores, false},
+                    {"超线程", "##cpuCoresHt", topo.htThreads, false},
+                };
+                for (int i = 0; i < 4; ++i) {
+                    const CpuGroupRow& row = rows[i];
+                    int value = row.enabled ? d.cpu : 0;
+                    ImGui::PushID(i);
+                    if (!row.enabled) ImGui::BeginDisabled();
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 12 * s);
+                    ImGui::TextUnformatted(row.label);
+                    ImGui::SameLine(130 * s);
+                    ImGui::SetNextItemWidth(96 * s);
+                    const bool changed = ImGui::InputInt(row.id, &value, 0, 0);
+                    const bool active = ImGui::IsItemActive();
+                    ImGui::SameLine(0, 8 * s);
+                    ImGui::Text("/ %d", row.total);
+                    if (row.enabled) {
+                        if (changed) d.cpu = value;
+                        if (d.cpu < 1) d.cpu = 1;
+                        if (!active && d.cpu > pMax) d.cpu = pMax;
+                    }
+                    if (!row.enabled) ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                DimWrapped("当前仅支持设置 P 核数（上限为本机 P 核总数）；E 核、LPE 核与超线程分组暂不支持分配。"
+                           "非异构机型将物理核心总数作为 P 核总数；默认取 P 核总数且不超过 6。");
+            }
 
             ImGui::TextUnformatted("ZRAM 压缩算法");
             ImGui::SetNextItemWidth(260 * s);
@@ -1411,7 +1449,9 @@ void RenderOptions() {
         if (applyClicked && haveEng) {
             // 只在提交时规整到合法范围，并把草稿同步为实际提交值。
             int mem = d.mem < 512 ? 512 : (d.mem > 16384 ? 16384 : d.mem);
-            int cpu = d.cpu < 1 ? 1 : (d.cpu > 64 ? 64 : d.cpu);
+            const p0::HostCpuTopology topo = p0::GetHostCpuTopology();
+            const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+            int cpu = d.cpu < 1 ? 1 : (d.cpu > pMax ? pMax : d.cpu);
             int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
             int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
             d.mem = mem; d.cpu = cpu; d.idle = idle; d.dataMax = dataMax;
