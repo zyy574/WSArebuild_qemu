@@ -3,6 +3,8 @@
 //   WSArebuildSetup.exe [--silent] [--autostart 0|1] [--uninstall] [--purge-data]
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,15 +18,163 @@ using p0::Json;
 
 namespace {
 
+constexpr const wchar_t* kManagerShortcutName = L"WSArebuild管理器.lnk";
+
 std::wstring Join(const std::wstring& a, const std::wstring& b) {
     if (a.empty()) return b;
     if (a.back() == L'\\' || a.back() == L'/') return a + b;
     return a + L"\\" + b;
 }
 
-std::wstring Quote(const std::wstring& s) { return L"\"" + s + L"\""; }
+// 简单绘制式安装进度窗口：不依赖 comctl32 进度条消息，纯 GDI 自绘，
+// 保持单 exe、静态 CRT，并且可随时响应重绘。
+struct ProgressWindow {
+    HWND hwnd = nullptr;
+    HINSTANCE inst = nullptr;
+    int percent = 0;
+    bool failed = false;
+    std::wstring status;
+    std::wstring detail;
+    int dots = 0;
+
+    static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        ProgressWindow* self = reinterpret_cast<ProgressWindow*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_CLOSE) return 0;  // 安装中不允许关闭
+        if (msg == WM_PAINT && self) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc{};
+            GetClientRect(h, &rc);
+            HBRUSH bg = (HBRUSH)(COLOR_BTNFACE + 1);
+            FillRect(dc, &rc, bg);
+            SetBkMode(dc, TRANSPARENT);
+            SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
+
+            HFONT titleFont = CreateFontW(-23, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                          DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+            HFONT textFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                         DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+            HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                          DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+            SetTextColor(dc, RGB(28, 28, 28));
+            HGDIOBJ oldFont = SelectObject(dc, titleFont);
+            RECT tr{28, 20, rc.right - 28, 54};
+            DrawTextW(dc, L"WSArebuild 便携版初始化", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(dc, textFont);
+            RECT sr{28, 62, rc.right - 28, 88};
+            DrawTextW(dc, self->status.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            RECT bar{28, 98, rc.right - 28, 128};
+            HBRUSH back = CreateSolidBrush(RGB(230, 232, 235));
+            FillRect(dc, &bar, back);
+            DeleteObject(back);
+            int pct = self->percent;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            RECT fill = bar;
+            fill.right = bar.left + (bar.right - bar.left) * pct / 100;
+            HBRUSH fg = CreateSolidBrush(self->failed ? RGB(196, 43, 28) : RGB(0, 120, 212));
+            if (fill.right > fill.left) FillRect(dc, &fill, fg);
+            DeleteObject(fg);
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(160, 164, 170));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, bar.left, bar.top, bar.right, bar.bottom);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+
+            wchar_t pctText[32];
+            swprintf_s(pctText, L"%d%%", pct);
+            RECT pr = bar;
+            pr.top -= 26;
+            pr.bottom = bar.top + 2;
+            DrawTextW(dc, pctText, -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(dc, smallFont);
+            SetTextColor(dc, RGB(70, 74, 80));
+            RECT dr{28, 142, rc.right - 28, rc.bottom - 16};
+            DrawTextW(dc, self->detail.c_str(), -1, &dr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+
+            SelectObject(dc, oldFont);
+            DeleteObject(titleFont);
+            DeleteObject(textFont);
+            DeleteObject(smallFont);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    void Pump() {
+        if (!hwnd) return;
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    bool Create(HINSTANCE hInst, const std::wstring& initial) {
+        inst = hInst;
+        status = initial;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"P0SetupProgressWindow";
+        RegisterClassW(&wc);
+        const int w = 580, h = 260;
+        int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+        int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"WSArebuild 安装",
+                               WS_POPUP | WS_CAPTION, x, y, w, h, nullptr, nullptr, inst, nullptr);
+        if (!hwnd) return false;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        Pump();
+        return true;
+    }
+
+    void Set(int pct, const std::wstring& s, const std::wstring& d = L"") {
+        percent = pct;
+        if (!s.empty()) status = s;
+        if (!d.empty() || pct >= 100 || failed) detail = d;
+        if (!hwnd) return;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        UpdateWindow(hwnd);
+        Pump();
+    }
+
+    void Tick(const std::wstring& base, const std::wstring& d) {
+        dots = (dots + 1) % 4;
+        std::wstring s = base;
+        for (int i = 0; i < dots; ++i) s += L".";
+        Set(percent, s, d);
+    }
+
+    void Close() {
+        if (hwnd) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+            hwnd = nullptr;
+            UnregisterClassW(L"P0SetupProgressWindow", inst);
+        }
+    }
+};
 
 std::string Narrow(const std::wstring& s) { return p0::WideToUtf8(s); }
+
+std::wstring Quote(const std::wstring& s) { return L"\"" + s + L"\""; }
 
 std::wstring ArchName() {
 #if defined(_M_ARM64)
@@ -225,7 +375,8 @@ std::wstring QemuImgPath(const std::wstring& root) {
 
 std::wstring P0MgrPath(const std::wstring& root) { return Join(root, L"p0mgr\\bin\\" + ArchName() + L"\\p0mgr.exe"); }
 
-bool RunAndWait(const std::wstring& cmd, DWORD timeoutMs, DWORD& exitCode) {
+bool RunAndWait(const std::wstring& cmd, DWORD timeoutMs, DWORD& exitCode, ProgressWindow* ui = nullptr,
+                const std::wstring& baseStatus = L"", const std::wstring& detail = L"") {
     exitCode = 1;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -236,14 +387,36 @@ bool RunAndWait(const std::wstring& cmd, DWORD timeoutMs, DWORD& exitCode) {
     if (!CreateProcessW(nullptr, mut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD start = GetTickCount();
+    while (WaitForSingleObject(pi.hProcess, 80) == WAIT_TIMEOUT) {
+        if (ui) ui->Tick(baseStatus, detail);
+        if (GetTickCount() - start > timeoutMs) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+    }
+    WaitForSingleObject(pi.hProcess, 2000);
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
 }
 
-std::wstring ExpandUserData(const std::wstring& root, std::string& logOut) {
+DWORD CALLBACK CopyProgressCb(LARGE_INTEGER total, LARGE_INTEGER transferred, LARGE_INTEGER, LARGE_INTEGER, DWORD,
+                              DWORD, HANDLE, HANDLE, LPVOID ctx) {
+    ProgressWindow* ui = reinterpret_cast<ProgressWindow*>(ctx);
+    if (!ui) return PROGRESS_CONTINUE;
+    int pct = 5;
+    if (total.QuadPart > 0) pct = 5 + (int)(transferred.QuadPart * 55 / total.QuadPart);
+    wchar_t buf[256];
+    swprintf_s(buf, L"正在展开用户数据镜像，请稍候...\r\n已写入 %.0f MB / %.0f MB\r\n目标: run\\ud-userdata.qcow2",
+               (double)transferred.QuadPart / 1048576.0, (double)total.QuadPart / 1048576.0);
+    ui->Set(pct, L"正在展开用户数据镜像...", buf);
+    return PROGRESS_CONTINUE;
+}
+
+std::wstring ExpandUserData(const std::wstring& root, std::string& logOut, ProgressWindow* ui = nullptr) {
+    if (ui) ui->Set(2, L"正在准备运行目录...", L"创建 data / logs / log / run 目录并复制运行模板");
     p0::EnsureDir(Join(root, L"data"));
     p0::EnsureDir(Join(root, L"logs"));
     p0::EnsureDir(Join(root, L"log"));
@@ -264,20 +437,63 @@ std::wstring ExpandUserData(const std::wstring& root, std::string& logOut) {
     if (!p0::FileExists(seed)) return L"缺少 data 种子镜像: " + seed;
     if (p0::FileExists(userdata)) {
         logOut += "userdata already exists, kept: " + Narrow(userdata) + "\n";
+        if (ui) ui->Set(62, L"已保留现有用户数据", L"检测到 run\\ud-userdata.qcow2，跳过展开步骤");
         return L"";
     }
-    if (!CopyFileW(seed.c_str(), userdata.c_str(), FALSE)) {
-        return L"复制 data 种子失败: " + userdata;
+    if (ui) ui->Set(5, L"正在展开用户数据镜像...", L"复制 images\\ud-seed.qcow2 -> run\\ud-userdata.qcow2");
+    BOOL copied = FALSE;
+    if (ui) {
+        copied = CopyFileExW(seed.c_str(), userdata.c_str(), CopyProgressCb, ui, nullptr, 0);
+    } else {
+        copied = CopyFileW(seed.c_str(), userdata.c_str(), FALSE);
+    }
+    if (!copied) {
+        DWORD err = GetLastError();
+        return L"复制 data 种子失败: " + userdata + L" (err=" + std::to_wstring(err) + L")";
     }
     logOut += "userdata expanded from seed: " + Narrow(seed) + " -> " + Narrow(userdata) + "\n";
     std::wstring qemuImg = QemuImgPath(root);
     if (!p0::FileExists(qemuImg)) return L"缺少 qemu-img: " + qemuImg;
+    if (ui) ui->Set(62, L"正在扩展 userdata 到 64G...", L"执行 qemu-img resize（稀疏 qcow2，不会写满磁盘）");
     DWORD ec = 1;
     std::wstring cmd = Quote(qemuImg) + L" resize -f qcow2 " + Quote(userdata) + L" \"64G\"";
-    if (!RunAndWait(cmd, 120000, ec) || ec != 0) {
+    if (!RunAndWait(cmd, 120000, ec, ui, L"正在扩展 userdata 到 64G", L"执行 qemu-img resize（稀疏 qcow2）") ||
+        ec != 0) {
         return L"qemu-img 扩容失败 (exit=" + std::to_wstring(ec) + L"): " + qemuImg;
     }
     logOut += "userdata virtual size resized to 64G (sparse qcow2)\n";
+    if (ui) ui->Set(70, L"用户数据镜像已就绪", L"run\\ud-userdata.qcow2 已展开为 64G 稀疏 qcow2");
+    return L"";
+}
+
+std::wstring CreateManagerShortcut(const std::wstring& root) {
+    std::wstring target = P0MgrPath(root);
+    if (!p0::FileExists(target)) return L"缺少管理器可执行文件: " + target;
+    std::wstring lnk = Join(root, kManagerShortcutName);
+    p0::DeleteFileIfExists(lnk);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                  reinterpret_cast<void**>(&link));
+    if (FAILED(hr) || !link) {
+        if (SUCCEEDED(hrCo)) CoUninitialize();
+        return L"创建管理器快捷方式失败 (CoCreateInstance)";
+    }
+    std::wstring workDir = Join(root, L"p0mgr\\bin\\" + ArchName());
+    link->SetPath(target.c_str());
+    link->SetWorkingDirectory(workDir.c_str());
+    link->SetDescription(L"启动 WSArebuild 管理器");
+    link->SetIconLocation(target.c_str(), 0);
+    IPersistFile* pf = nullptr;
+    hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf));
+    bool ok = false;
+    if (SUCCEEDED(hr) && pf) {
+        ok = SUCCEEDED(pf->Save(lnk.c_str(), TRUE));
+        pf->Release();
+    }
+    link->Release();
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    if (!ok) return L"保存管理器快捷方式失败: " + lnk;
     return L"";
 }
 
@@ -338,7 +554,7 @@ std::wstring SetupUninstallKey(const std::wstring& root, const std::wstring& ver
         RegSetValueExW(h, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
     };
     setStr(L"DisplayName", L"WSArebuild");
-    setStr(L"DisplayVersion", version.empty() ? L"0.1.0" : version);
+    setStr(L"DisplayVersion", version.empty() ? L"V0.5beta" : version);
     setStr(L"Publisher", L"WSArebuild");
     setStr(L"InstallLocation", root);
     setStr(L"DisplayIcon", P0MgrPath(root));
@@ -384,10 +600,10 @@ std::wstring ReadVersion(const std::wstring& root, std::wstring& manifestArch) {
     Json j = Json::Obj();
     if (p0::ReadFileAll(Join(root, L"wsarebuild.json"), s) && Json::parse(s, j) && j.isObj()) {
         manifestArch = p0::Utf8ToWide(j["arch"].asStr(""));
-        return p0::Utf8ToWide(j["version"].asStr("0.1.0"));
+        return p0::Utf8ToWide(j["version"].asStr("V0.5beta"));
     }
     manifestArch.clear();
-    return L"0.1.0";
+    return L"V0.5beta";
 }
 
 std::wstring BuildReport(const std::wstring& root, const std::wstring& version, const Probe& p) {
@@ -395,7 +611,7 @@ std::wstring BuildReport(const std::wstring& root, const std::wstring& version, 
     const bool hybrid = p.pCores != p.physicalCores;
     swprintf_s(buf, _countof(buf),
                L"WSArebuild 便携版初始化\r\n"
-               L"版本/架构: v%s %s\r\n"
+               L"版本/架构: %s %s\r\n"
                L"解压根目录: %s\r\n\r\n"
                L"环境检测:\r\n"
                L"  %s Windows 虚拟机平台 / WHPX\r\n"
@@ -407,6 +623,7 @@ std::wstring BuildReport(const std::wstring& root, const std::wstring& version, 
                L"初始化内容:\r\n"
                L"  · 根据本机配置写入 data\\settings.json\r\n"
                L"  · 首次展开 run\\ud-userdata.qcow2（64G 稀疏 qcow2，不覆盖已有数据）\r\n"
+               L"  · 在解压根目录创建“WSArebuild管理器.lnk”快捷方式\r\n"
                L"  · 可选注册当前用户登录自启动（HKCU Run）与卸载项\r\n\r\n"
                L"%s"
                L"点击“是”：应用并启用自启动\r\n"
@@ -438,10 +655,34 @@ int DoInstall(const std::wstring& root, bool silent, int autostartOverride) {
         if (r == IDCANCEL || r == 0) return 0;
         autostart = (r == IDYES);
     }
-    std::wstring err = ExpandUserData(root, log);
-    if (err.empty()) err = WriteDefaults(root, p);
-    if (err.empty() && autostart) err = SetupAutostart(root);
-    if (err.empty()) err = SetupUninstallKey(root, version);
+    ProgressWindow ui;
+    ProgressWindow* uip = nullptr;
+    if (!silent) {
+        if (ui.Create(GetModuleHandleW(nullptr), L"正在准备安装...")) {
+            ui.Set(1, L"正在准备安装...", L"写入运行目录、默认设置与快捷方式");
+            uip = &ui;
+        }
+    }
+    auto step = [&](int pct, const wchar_t* s, const wchar_t* d) {
+        if (uip) uip->Set(pct, s, d);
+    };
+    std::wstring err = ExpandUserData(root, log, uip);
+    if (err.empty()) {
+        step(74, L"正在写入默认设置...", L"data\\settings.json");
+        err = WriteDefaults(root, p);
+    }
+    if (err.empty() && autostart) {
+        step(80, L"正在注册自启动...", L"当前用户登录时启动 WSArebuild 管理器");
+        err = SetupAutostart(root);
+    }
+    if (err.empty()) {
+        step(86, L"正在创建管理器快捷方式...", L"解压根目录\\WSArebuild管理器.lnk");
+        err = CreateManagerShortcut(root);
+    }
+    if (err.empty()) {
+        step(93, L"正在写入卸载信息...", L"当前用户卸载注册表项");
+        err = SetupUninstallKey(root, version);
+    }
     char head[512];
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -453,19 +694,30 @@ int DoInstall(const std::wstring& root, bool silent, int autostartOverride) {
              p.pCores, p.defaultMemMb, p.defaultCpu, p.defaultVulkan ? 1 : 0, autostart ? 1 : 0);
     log = std::string(head) + "time=" + std::to_string(st.wYear) + "-" + std::to_string(st.wMonth) + "-" +
           std::to_string(st.wDay) + " " + std::to_string(st.wHour) + ":" + std::to_string(st.wMinute) + "\n";
-    if (err.empty()) log += "result=OK\n";
+    if (err.empty()) log += "shortcut=" + Narrow(kManagerShortcutName) + "\nresult=OK\n";
     else log += "result=FAIL " + p0::WideToUtf8(err) + "\n";
     p0::EnsureDir(Join(root, L"logs"));
     p0::WriteFileAll(Join(root, L"logs\\setup.log"), log);
     if (!err.empty()) {
-        if (!silent) MessageBoxW(nullptr, err.c_str(), L"WSArebuild 初始化失败", MB_ICONERROR);
+        if (uip) {
+            uip->failed = true;
+            uip->percent = 100;
+            uip->Set(100, L"安装失败", err);
+            MessageBoxW(uip->hwnd, err.c_str(), L"WSArebuild 初始化失败", MB_ICONERROR);
+            uip->Close();
+        } else if (!silent) {
+            MessageBoxW(nullptr, err.c_str(), L"WSArebuild 初始化失败", MB_ICONERROR);
+        }
         return 1;
     }
     if (!silent) {
+        if (uip) step(100, L"安装完成", L"初始化已完成，点击“确定”即可关闭");
         std::wstring done = L"初始化完成。\r\n数据目录: " + Join(root, L"data") + L"\r\n日志: " + Join(root, L"logs") +
+                            L"\r\n管理器快捷方式: " + Join(root, kManagerShortcutName) +
                             L"\r\n自启动: " + (autostart ? L"已注册" : L"未注册");
         if (!p.warnings.empty()) done += L"\r\n\r\n" + p.warnings;
-        MessageBoxW(nullptr, done.c_str(), L"WSArebuild", MB_ICONINFORMATION);
+        MessageBoxW(uip ? uip->hwnd : nullptr, done.c_str(), L"WSArebuild 安装完成", MB_OK | MB_ICONINFORMATION);
+        if (uip) uip->Close();
     }
     return 0;
 }
@@ -491,6 +743,7 @@ int DoUninstall(const std::wstring& root, bool silent, bool purge) {
         DeleteTree(Join(root, L"run"));
         DeleteTree(Join(root, L"log"));
     }
+    p0::DeleteFileIfExists(Join(root, kManagerShortcutName));
     if (!silent) {
         std::wstring m = L"已移除自启动与卸载项。" +
                          std::wstring(purgeData ? L"用户数据已删除。" : L"用户数据已保留。") +
