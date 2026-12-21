@@ -2,9 +2,11 @@
 
 #include <tlhelp32.h>
 #include <winternl.h>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <share.h>
 #include <sys/stat.h>
 
@@ -145,12 +147,121 @@ std::wstring ExeDir() {
     return pos == std::wstring::npos ? L"." : p.substr(0, pos);
 }
 
-std::wstring DataDir() { return ExeDir() + L"\\data"; }
+std::wstring FindPortableRoot() {
+    // 便携发行根：根目录有 wsarebuild.json；P0MGR_ROOT 可显式覆盖。
+    wchar_t buf[32768];
+    auto full = [&](const std::wstring& p) -> std::wstring {
+        DWORD n = GetFullPathNameW(p.c_str(), (DWORD)_countof(buf), buf, nullptr);
+        return n ? std::wstring(buf, n) : p;
+    };
+    std::string over = EnvStr("P0MGR_ROOT", "");
+    if (!over.empty()) {
+        std::wstring r = full(Utf8ToWide(over));
+        if (FileExists(r + L"\\wsarebuild.json")) return r;
+    }
+    std::wstring cur = full(ExeDir());
+    for (int i = 0; i < 10; ++i) {
+        if (FileExists(cur + L"\\wsarebuild.json")) return cur;
+        size_t pos = cur.find_last_of(L"\\/");
+        if (pos == std::wstring::npos) break;
+        if (pos == 2 && cur.size() >= 3 && cur[1] == L':') { cur = cur.substr(0, 3); break; }
+        std::wstring up = cur.substr(0, pos);
+        if (up == cur) break;
+        cur = up;
+    }
+    return L"";
+}
+
+std::wstring DataDir() {
+    std::wstring r = FindPortableRoot();
+    return r.empty() ? ExeDir() + L"\\data" : r + L"\\data";
+}
 std::wstring IconDir() { return DataDir() + L"\\icons"; }
-std::wstring LogDir() { return ExeDir() + L"\\logs"; }
-std::wstring SnapDir() { return ExeDir() + L"\\snaps"; }
+std::wstring LogDir() {
+    std::wstring r = FindPortableRoot();
+    return r.empty() ? ExeDir() + L"\\logs" : r + L"\\logs";
+}
+std::wstring SnapDir() {
+    std::wstring r = FindPortableRoot();
+    return r.empty() ? ExeDir() + L"\\snaps" : r + L"\\snaps";
+}
 std::wstring CatalogPath() { return DataDir() + L"\\catalog.json"; }
 std::wstring LogPath() { return LogDir() + L"\\p0mgr.log"; }
+
+int HostTotalMemMb() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 8192;
+    unsigned long long mb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+    return mb > 1048576 ? 1048576 : (int)mb;
+}
+
+int HostPhysicalCoreCount() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) {
+        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        return n ? (int)std::min<DWORD>(n, 6) : 4;
+    }
+    std::vector<unsigned char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        return n ? (int)std::min<DWORD>(n, 6) : 4;
+    }
+    int total = 0;
+    DWORD off = 0;
+    while (off + sizeof(DWORD) * 2 <= len) {
+        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) break;
+        if (e->Relationship == RelationProcessorCore) ++total;
+        off += e->Size;
+    }
+    return total > 0 ? total : 4;
+}
+
+int HostPCoreCount() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return HostPhysicalCoreCount();
+    std::vector<unsigned char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return HostPhysicalCoreCount();
+    std::map<unsigned char, int> classes;
+    int total = 0;
+    DWORD off = 0;
+    while (off + sizeof(DWORD) * 2 <= len) {
+        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) break;
+        if (e->Relationship == RelationProcessorCore) {
+            ++classes[e->Processor.EfficiencyClass];
+            ++total;
+        }
+        off += e->Size;
+    }
+    if (total <= 0) return HostPhysicalCoreCount();
+    if (classes.size() <= 1) return total;  // 非异构：物理核心数即 P 核总数
+    // 文档：EfficiencyClass 越高，性能越高（P-core）。取最高类别的物理核心数。
+    auto it = std::prev(classes.end());
+    return it->second > 0 ? it->second : total;
+}
+
+int HostDefaultMemMb() {
+    int total = HostTotalMemMb();
+    int mem = (total > 16 * 1024) ? 8192 : (total / 2);
+    mem = (mem / 256) * 256;
+    if (mem < 1024) mem = 1024;
+    if (mem > 8192) mem = 8192;
+    return mem;
+}
+
+int HostDefaultCpuCores() {
+    int p = HostPCoreCount();
+    if (p < 1) p = 1;
+    if (p > 6) p = 6;
+    return p;
+}
 
 std::wstring ResolveLaunchScript() {
     const std::string over = EnvStr("P0MGR_LAUNCH_SCRIPT", "");

@@ -277,6 +277,8 @@ static void StoreFreezeMaskSetting(bool on) { StoreSettingField("freezeMask", Js
 
 static VmConfig LoadVmConfig() {
     VmConfig c;
+    c.memMb = HostDefaultMemMb();
+    c.cpuCores = HostDefaultCpuCores();
     std::string s;
     Json j;
     if (ReadFileAll(SettingsPath(), s) && Json::parse(s, j) && j.isObj()) {

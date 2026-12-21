@@ -65,6 +65,9 @@ std::wstring FindUpPath(const std::wstring& start, const std::wstring& rel) {
 }
 
 std::wstring FindRoot() {
+    // 便携发行：wsarebuild.json 所在目录就是根（解压目录内自包含）。
+    std::wstring portable = p0::FindPortableRoot();
+    if (!portable.empty()) return portable;
     const std::string over = EnvStr("P0MGR_ROOT", "");
     if (!over.empty()) {
         std::wstring r = FullPath(Utf8ToWide(over));
@@ -349,19 +352,41 @@ void EnsureFakeHci() {
 
 // ---------------- userdata / qemu-img ----------------
 bool PrepareUserdata(const std::wstring& root, const std::wstring& runDir, const std::wstring& logDir,
-                     std::wstring& detail) {
+                     bool portable, std::wstring& detail) {
     EnsureDir(runDir);
     EnsureDir(logDir);
     std::wstring seed, qemuImg, userdata = JoinPath(runDir, L"ud-userdata.qcow2");
 #if defined(_M_ARM64)
     seed = JoinPath(root, L"images\\ud-seed.qcow2");
-    qemuImg = JoinPath(root, L"bin\\x64tools\\qemu-img.exe");
-    if (!FileExists(qemuImg)) qemuImg = JoinPath(root, L"bin\\qemu-img.exe");
+    if (portable) {
+        qemuImg = JoinPath(root, L"bin\\x64tools\\qemu-img.exe");
+        if (!FileExists(qemuImg)) qemuImg = JoinPath(root, L"bin\\qemu-img.exe");
+    } else {
+        qemuImg = JoinPath(root, L"bin\\x64tools\\qemu-img.exe");
+        if (!FileExists(qemuImg)) qemuImg = JoinPath(root, L"bin\\qemu-img.exe");
+    }
 #else
-    seed = JoinPath(root, L"api36\\images\\ud-seed.qcow2");
-    if (!FileExists(seed)) seed = JoinPath(root, L"api36\\ud-seed.qcow2");
-    qemuImg = JoinPath(root, L"api36\\sdk\\emulator\\qemu-img.exe");
+    if (portable) {
+        seed = JoinPath(root, L"images\\ud-seed.qcow2");
+        qemuImg = JoinPath(root, L"bin\\qemu-img.exe");
+    } else {
+        seed = JoinPath(root, L"api36\\images\\ud-seed.qcow2");
+        if (!FileExists(seed)) seed = JoinPath(root, L"api36\\ud-seed.qcow2");
+        qemuImg = JoinPath(root, L"api36\\sdk\\emulator\\qemu-img.exe");
+    }
 #endif
+    // 便携包把 cache/encryption/pstore 等运行模板放在 templates\run；首次启动/缺失时补到 run。
+    if (portable) {
+        const wchar_t* tplNames[] = {L"cache.img", L"cache.img.qcow2", L"encryptionkey.img", L"pstore.bin"};
+        for (const wchar_t* n : tplNames) {
+            std::wstring src = JoinPath(root, std::wstring(L"templates\\run\\") + n);
+            std::wstring dst = JoinPath(runDir, n);
+            if (FileExists(src) && !FileExists(dst)) {
+                if (CopyFileW(src.c_str(), dst.c_str(), FALSE))
+                    Logf("LAUNCH template copied %s -> %s", WideToUtf8(src).c_str(), WideToUtf8(dst).c_str());
+            }
+        }
+    }
     if (!FileExists(seed)) {
         detail = L"userdata seed 不存在: " + seed;
         return false;
@@ -440,46 +465,78 @@ void ShutdownNativeHelpers() {
 NativeLaunchResult LaunchNativeQemu() {
     NativeLaunchResult res;
     const std::wstring root = FindRoot();
-    std::wstring runDir, logDir, exe, romDir, kernel, initrd, vendorImg, cmdlineLog;
+    const bool portable = !p0::FindPortableRoot().empty();
+    std::wstring runDir, logDir, exe, romDir, kernel, initrd, vendorImg, systemImg, cmdlineLog;
     std::vector<std::wstring> pathDirs;
 #if defined(_M_ARM64)
     const bool arm = true;
-    runDir = JoinPath(root, L"run");
-    logDir = JoinPath(root, L"log");
-    exe = JoinPath(root, L"bin\\qemu-system-aarch64.exe");
-    romDir = JoinPath(root, L"share\\qemu");
-    kernel = JoinPath(root, L"images\\kernel-ranchu-ksu-arm64");
-    initrd = JoinPath(root, L"images\\ramdisk-gsi36.img");
-    vendorImg = JoinPath(root, L"images\\vendor-gsi36.img");
-    cmdlineLog = JoinPath(logDir, L"cmdline.txt");
-    pathDirs.push_back(JoinPath(root, L"bin"));
+    if (portable) {
+        runDir = JoinPath(root, L"run");
+        logDir = JoinPath(root, L"log");
+        exe = JoinPath(root, L"bin\\qemu-system-aarch64.exe");
+        romDir = JoinPath(root, L"share\\qemu");
+        kernel = JoinPath(root, L"images\\kernel-ranchu-ksu-arm64");
+        initrd = JoinPath(root, L"images\\ramdisk-gsi36.img");
+        vendorImg = JoinPath(root, L"images\\vendor-gsi36.img");
+        systemImg = JoinPath(root, L"images\\system-gsi.img");
+        cmdlineLog = JoinPath(logDir, L"cmdline.txt");
+        pathDirs.push_back(JoinPath(root, L"bin"));
+        pathDirs.push_back(JoinPath(root, L"bin\\x64tools"));
+    } else {
+        runDir = JoinPath(root, L"run");
+        logDir = JoinPath(root, L"log");
+        exe = JoinPath(root, L"bin\\qemu-system-aarch64.exe");
+        romDir = JoinPath(root, L"share\\qemu");
+        kernel = JoinPath(root, L"images\\kernel-ranchu-ksu-arm64");
+        initrd = JoinPath(root, L"images\\ramdisk-gsi36.img");
+        vendorImg = JoinPath(root, L"images\\vendor-gsi36.img");
+        systemImg = JoinPath(root, L"images\\system-gsi.img");
+        cmdlineLog = JoinPath(logDir, L"cmdline.txt");
+        pathDirs.push_back(JoinPath(root, L"bin"));
+    }
 #else
     const bool arm = false;
-    runDir = JoinPath(root, L"api36\\run\\s1");
-    logDir = JoinPath(root, L"api36\\log");
-    exe = Utf8ToWide(EnvStr("P0_QEMU_BIN", ""));
-    if (exe.empty() || !FileExists(exe)) {
-        std::wstring c = JoinPath(root, L"bin\\qemu-system-x86_64.exe");
-        if (FileExists(c)) exe = c;
+    std::wstring x64img;
+    if (portable) {
+        runDir = JoinPath(root, L"run");
+        logDir = JoinPath(root, L"log");
+        exe = JoinPath(root, L"bin\\qemu-system-x86_64.exe");
+        romDir = JoinPath(root, L"share\\qemu");
+        kernel = JoinPath(root, L"images\\kernel-ranchu");
+        systemImg = JoinPath(root, L"images\\system.img");
+        initrd = JoinPath(root, L"images\\initrd-36s3");
+        vendorImg = JoinPath(root, L"images\\vendor-patched120-hwc3.img");
+        if (!FileExists(vendorImg)) vendorImg = JoinPath(root, L"images\\vendor-patched120.img");
+        cmdlineLog = JoinPath(logDir, L"p0-s1-cmdline.txt");
+        pathDirs.push_back(JoinPath(root, L"bin"));
+    } else {
+        runDir = JoinPath(root, L"api36\\run\\s1");
+        logDir = JoinPath(root, L"api36\\log");
+        exe = Utf8ToWide(EnvStr("P0_QEMU_BIN", ""));
+        if (exe.empty() || !FileExists(exe)) {
+            std::wstring c = JoinPath(root, L"bin\\qemu-system-x86_64.exe");
+            if (FileExists(c)) exe = c;
+        }
+        if (exe.empty() || !FileExists(exe)) {
+            exe = FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T1\\qemu-src-msvc\\build\\qemu-system-x86_64.exe");
+        }
+        romDir = Utf8ToWide(EnvStr("P0_QEMU_BIOS", ""));
+        if (romDir.empty() || !IsDir(romDir)) romDir = JoinPath(root, L"share\\qemu");
+        if (!IsDir(romDir)) romDir = FindUpPath(root, L"deliverables\\B10\\x64win-r9\\share\\qemu");
+        x64img = JoinPath(root, L"api36\\sdk\\system-images\\android-36\\default\\x86_64");
+        kernel = JoinPath(x64img, L"kernel-ranchu");
+        systemImg = JoinPath(x64img, L"system.img");
+        initrd = JoinPath(root, L"api36\\initrd-36s3");
+        vendorImg = JoinPath(root, L"api36\\vendor-patched120-hwc3.img");
+        cmdlineLog = JoinPath(logDir, L"p0-s1-cmdline.txt");
+        // Keep the same DLL resolution order as launch-36-s3f.ps1 + run-p0-lc2-36-s3f.ps1:
+        // own gfxstream backend before emulator lib64 (official DLL has incompatible ABI),
+        // and no gles_angle when P0_GLES=native (the wrapper default).
+        pathDirs.push_back(JoinPath(root, L"gfxstream-own"));
+        pathDirs.push_back(JoinPath(root, L"emu\\emulator\\lib64"));
+        pathDirs.push_back(FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T3-lite\\build\\host-common"));
+        pathDirs.push_back(FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T3-lite\\build\\base"));
     }
-    if (exe.empty() || !FileExists(exe)) {
-        exe = FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T1\\qemu-src-msvc\\build\\qemu-system-x86_64.exe");
-    }
-    romDir = Utf8ToWide(EnvStr("P0_QEMU_BIOS", ""));
-    if (romDir.empty() || !IsDir(romDir)) romDir = JoinPath(root, L"share\\qemu");
-    if (!IsDir(romDir)) romDir = FindUpPath(root, L"deliverables\\B10\\x64win-r9\\share\\qemu");
-    std::wstring x64img = JoinPath(root, L"api36\\sdk\\system-images\\android-36\\default\\x86_64");
-    kernel = JoinPath(x64img, L"kernel-ranchu");
-    initrd = JoinPath(root, L"api36\\initrd-36s3");
-    vendorImg = JoinPath(root, L"api36\\vendor-patched120-hwc3.img");
-    cmdlineLog = JoinPath(logDir, L"p0-s1-cmdline.txt");
-    // Keep the same DLL resolution order as launch-36-s3f.ps1 + run-p0-lc2-36-s3f.ps1:
-    // own gfxstream backend before emulator lib64 (official DLL has incompatible ABI),
-    // and no gles_angle when P0_GLES=native (the wrapper default).
-    pathDirs.push_back(JoinPath(root, L"gfxstream-own"));
-    pathDirs.push_back(JoinPath(root, L"emu\\emulator\\lib64"));
-    pathDirs.push_back(FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T3-lite\\build\\host-common"));
-    pathDirs.push_back(FindUpPath(root, L"MSVC-PATH-TICKETS\\work\\T3-lite\\build\\base"));
 #endif
     (void)arm;
 
@@ -500,7 +557,7 @@ NativeLaunchResult LaunchNativeQemu() {
     EnsureDir(runDir);
     EnsureDir(logDir);
     std::wstring udDetail;
-    if (!PrepareUserdata(root, runDir, logDir, udDetail)) {
+    if (!PrepareUserdata(root, runDir, logDir, portable, udDetail)) {
         res.detail = udDetail;
         return res;
     }
@@ -523,14 +580,14 @@ NativeLaunchResult LaunchNativeQemu() {
         env.Set(L"P0_GFX_HOST_LOG", FwdPath(JoinPath(logDir, L"p0-gfx-host.txt")));
     if (EnvStr("P0_MEDIA_LOG", "").empty())
         env.Set(L"P0_MEDIA_LOG", FwdPath(JoinPath(logDir, L"p0-media-host.txt")));
-    std::string vk = EnvStr("P0_GFX_VULKAN", "1");
-    if (vk.empty()) vk = "1";
+    std::string vk = EnvStr("P0_GFX_VULKAN", "0");
+    if (vk.empty()) vk = "0";
     env.SetUtf8("P0_GFX_VULKAN", vk);
 
-    int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", 4));
-    if (smp < 1) smp = 4;
-    int memMb = EnvInt("P0_QEMU_MEM_MB", 4096);
-    if (memMb < 4096) memMb = 4096;
+    int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", HostDefaultCpuCores()));
+    if (smp < 1) smp = HostDefaultCpuCores();
+    int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
+    if (memMb < 1024) memMb = 1024;
     std::string dispSize = EnvStr("P0_DISPLAY_SIZE", "1280x720");
     if (dispSize.find('x') == std::string::npos) dispSize = "1280x720";
     const std::string hwcodecPart =
@@ -587,7 +644,7 @@ NativeLaunchResult LaunchNativeQemu() {
     add(L"-append"); add(Utf8ToWide(app));
     add(L"-chardev"); add(L"socket,id=ser0,host=127.0.0.1,port=7002,server=on,wait=off");
     add(L"-serial"); add(L"chardev:ser0");
-    add(L"-drive"); add(L"if=none,id=system,file=" + FwdPath(JoinPath(root, L"images\\system-gsi.img")) +
+    add(L"-drive"); add(L"if=none,id=system,file=" + FwdPath(systemImg) +
                           L",format=raw,cache=unsafe,snapshot=on");
     add(L"-device"); add(L"virtio-blk-pci,drive=system,addr=05.0");
     add(L"-drive"); add(L"if=none,id=vendor,file=" + FwdPath(vendorImg) +
@@ -634,9 +691,9 @@ NativeLaunchResult LaunchNativeQemu() {
     env.SetUtf8("__GL_THREADED_OPTIMIZATIONS", "0");
     env.Clear(L"ANDROID_EGL_ON_EGL");
 
-    int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", 4));
-    if (smp < 1) smp = 4;
-    int memMb = EnvInt("P0_QEMU_MEM_MB", 3072);
+    int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", HostDefaultCpuCores()));
+    if (smp < 1) smp = HostDefaultCpuCores();
+    int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
     const std::string clocksource = EnvStr("P0_CLOCKSOURCE", "tsc");
     const std::string guestVsync = EnvStr("P0_GUEST_VSYNC", "120");
     const std::string flushInterval = EnvStr("P0_FLUSH_INTERVAL", "800");
@@ -727,7 +784,7 @@ NativeLaunchResult LaunchNativeQemu() {
         add(L"-device");
         add(L"goldfish_pstore,addr=0xff018000,size=0x10000,file=" + FwdPath(JoinPath(runDir, L"pstore.bin")));
     }
-    add(L"-kernel"); add(FwdPath(JoinPath(x64img, L"kernel-ranchu")));
+    add(L"-kernel"); add(FwdPath(kernel));
     add(L"-initrd"); add(FwdPath(initrd));
     add(L"-append"); add(Utf8ToWide(app));
     if (EnvStr("P0_SERIAL_SOCKET", "") != "") {
@@ -753,7 +810,7 @@ NativeLaunchResult LaunchNativeQemu() {
     EnsureFakeHci();
     add(L"-chardev"); add(L"socket,id=bluetooth,host=127.0.0.1,port=7001");
     add(L"-device"); add(L"virtserialport,chardev=bluetooth,name=bluetooth");
-    add(L"-drive"); add(L"if=none,id=system,file=" + FwdPath(JoinPath(x64img, L"system.img")) +
+    add(L"-drive"); add(L"if=none,id=system,file=" + FwdPath(systemImg) +
                           L",read-only=on,format=raw");
     add(L"-device"); add(L"virtio-blk-pci,drive=system,modern-pio-notify=on,bus=pcie.0,addr=0x3");
     add(L"-drive"); add(L"if=none,id=cache,file=" + FwdPath(JoinPath(runDir, L"cache.img.qcow2")) +

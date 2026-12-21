@@ -77,6 +77,7 @@ $imguiSrc = @((Join-Path $imguiDir 'imgui.cpp'), (Join-Path $imguiDir 'imgui_dra
 $uiSrc = $uiSrc + $imguiSrc
 $mockSrc = @((Join-Path $mockDir 'mock.cpp'), (Join-Path $src 'common.cpp'), (Join-Path $src 'json.cpp'),
     (Join-Path $src 'ipc.cpp'))
+$setupSrc = @((Join-Path $src 'portable_setup.cpp'), (Join-Path $src 'common.cpp'), (Join-Path $src 'json.cpp'))
 
 function New-EnvBlock([string]$arch) {
     $toolDir = Join-Path $msvcRoot "bin\Hostx64\$arch"
@@ -111,7 +112,9 @@ function Invoke-Build([string]$arch) {
     $bat = Join-Path $objDir 'build.cmd'
     $srcList = ($uiSrc | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $mockList = ($mockSrc | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $setupList = ($setupSrc | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $exe = Join-Path $outDir 'p0mgr.exe'
+    $setupExe = Join-Path $outDir 'WSArebuildSetup.exe'
     $res = Join-Path $objDir 'p0mgr.res'
     $machine = if ($arch -eq 'arm64') { 'ARM64' } else { 'X64' }
     $mockExe = Join-Path $outDir 'p0mock.exe'
@@ -119,7 +122,9 @@ function Invoke-Build([string]$arch) {
     $lines = @('@echo off', 'setlocal') + (New-EnvBlock $arch) + @(
         ('rc /nologo /fo "' + $res + '" "' + (Join-Path $src 'p0mgr.rc') + '" || exit /b 10'),
         ('cl ' + ($commonFlags -join ' ') + ' ' + $srcList + ' /Fo"' + $objDir + '\\" /link /SUBSYSTEM:WINDOWS ' +
-            '/MACHINE:' + $machine + ' /OUT:"' + $exe + '" "' + $res + '" ' + $winLibs + ' || exit /b 11')
+            '/MACHINE:' + $machine + ' /OUT:"' + $exe + '" "' + $res + '" ' + $winLibs + ' || exit /b 11'),
+        ('cl ' + ($commonFlags -join ' ') + ' ' + $setupList + ' /Fo"' + $objDir + '\\" /link /SUBSYSTEM:WINDOWS ' +
+            '/MACHINE:' + $machine + ' /OUT:"' + $setupExe + '" ' + $winLibs + ' || exit /b 13')
     )
     if ($arch -eq 'x64') {
         $lines += ('cl ' + ($commonFlags -join ' ') + ' ' + $mockList + ' /Fo"' + $objDir + '\\" /link ' +

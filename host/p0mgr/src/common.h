@@ -34,12 +34,20 @@ bool DeleteFileIfExists(const std::wstring& path);
 // ---- 路径（exe 相对，树内可移植） ----
 std::wstring ExeDir();
 std::wstring ExePath();
-std::wstring DataDir();   // <exeDir>\data
-std::wstring IconDir();   // <exeDir>\data\icons
-std::wstring LogDir();    // <exeDir>\logs
-std::wstring SnapDir();   // <exeDir>\snaps
-std::wstring CatalogPath();  // <exeDir>\data\catalog.json
-std::wstring LogPath();      // <exeDir>\logs\p0mgr.log
+std::wstring FindPortableRoot();  // 向上寻找 wsarebuild.json；无则空
+std::wstring DataDir();   // portable root\data；否则 <exeDir>\data
+std::wstring IconDir();   // <data>\icons
+std::wstring LogDir();    // portable root\logs；否则 <exeDir>\logs
+std::wstring SnapDir();   // portable root\snaps；否则 <exeDir>\snaps
+std::wstring CatalogPath();  // <data>\catalog.json
+std::wstring LogPath();      // <logs>\p0mgr.log
+
+// ---- 本机默认配置（便携发行默认值） ----
+int HostTotalMemMb();
+int HostPhysicalCoreCount();
+int HostPCoreCount();       // 异构取最高 EfficiencyClass 核心数；非异构=物理核心数
+int HostDefaultMemMb();     // <=16G 取一半；>16G 取 8G
+int HostDefaultCpuCores();  // P 核数，上限 6
 // 冷启脚本：从 exe 目录向上找 ..\api36\launch-36-s3f.ps1（bin\x64 布局与根布局皆可）
 std::wstring ResolveLaunchScript();
 
