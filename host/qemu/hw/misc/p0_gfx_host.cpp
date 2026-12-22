@@ -57,6 +57,12 @@ static bool p0_gfx_log_on(void)
     }
     return on != 0;
 }
+/* P0: 热路径 env 开关只查一次（每条 pipe 命令里多次 getenv 纯浪费）。 */
+static bool p0EnvFlag(const char* name)
+{
+    const char* e = getenv(name);
+    return e && *e && strcmp(e, "0") != 0;
+}
 #define P0_GFX_LOG_OPEN() do { if (!s_p0log) { const char* _lp = getenv("P0_GFX_HOST_LOG"); char _path[1024]; if (!_lp || !*_lp) { const char* _ld = getenv("WSAREBUILD_LOG_DIR"); snprintf(_path, sizeof(_path), "%s/%s", (_ld && *_ld) ? _ld : "log", P0_GFX_HOST_LOG); _lp = _path; } s_p0log = fopen(_lp, "w"); } } while (0)
 /* Low-volume lines that callers/verification rely on even when hot logging is off. */
 #define LOGF_ALWAYS(...) do { P0_GFX_LOG_OPEN(); if (s_p0log) { fprintf(s_p0log, __VA_ARGS__); fflush(s_p0log); } } while (0)
@@ -1757,6 +1763,32 @@ static void p0_m1_window_touch(HWND h, LPARAM lp, int down)
     p0_window_touch_xy(x + ox, y + oy, down);
 }
 
+/* Register a P0GfxWindow for direct WM_TOUCH delivery.  Without this the
+ * window only receives mouse messages promoted by DefWindowProc from the
+ * touch digitizer (delayed/coalesced and occasionally dropped/consumed as a
+ * gesture), which showed up as intermittent/laggy finger scrolling.  Keep
+ * TWF_FINETOUCH so moves are not coalesced; palm rejection stays enabled by
+ * default (P0_TOUCH_WANTPALM=1 opts into TWF_WANTPALM for latency tests).
+ * Must be called on the thread that owns hwnd (all creation sites are on the
+ * UI thread).  Mouse input still arrives through WM_MOUSE* unchanged. */
+static void p0_touch_register_window(HWND h, const char* where)
+{
+    if (!h || !IsWindow(h)) return;
+    UINT flags = TWF_FINETOUCH;
+    const char* e = getenv("P0_TOUCH_WANTPALM");
+    if (e && atoi(e)) flags |= TWF_WANTPALM;
+    BOOL ok = RegisterTouchWindow(h, flags);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        ok = RegisterTouchWindow(h, 0);
+        LOGF_ALWAYS("[p0-touch] RegisterTouchWindow hwnd=%p flags=0x%x where=%s -> 0 err=%lu (fallback 0 -> %d)\n",
+                    (void*)h, flags, where ? where : "?", (unsigned long)err, (int)ok);
+    } else {
+        LOGF_ALWAYS("[p0-touch] RegisterTouchWindow hwnd=%p flags=0x%x where=%s -> 1\n",
+                    (void*)h, flags, where ? where : "?");
+    }
+}
+
 /* S3 scheme A: route a multi-display window's mouse to that display's own
  * virtio-multitouch device (guest-side association by viewport port does
  * the rest). Host index is fixed per display: 0 = main display;
@@ -2401,7 +2433,8 @@ static WNDPROC s_subOldProc = nullptr;
 static HWND s_subWnd = nullptr;
 static LRESULT CALLBACK p0_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (getenv("P0_TOUCH_LOG") && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+    static const bool touchLog = p0EnvFlag("P0_TOUCH_LOG");
+    if (touchLog && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
         LOGF("[p0-touch] sub msg=0x%x wp=0x%llx lp=0x%llx\n", msg,
              (unsigned long long)wp, (unsigned long long)lp);
     }
@@ -2554,6 +2587,7 @@ static void p0_m1_sync_windows()
                     continue;
                 }
                 SetWindowLongPtr(g.hwnd, GWLP_USERDATA, (LONG_PTR)(g.id + 1));
+                p0_touch_register_window(g.hwnd, "m1");
                 /* Client area must be exactly w x h in physical pixels: a 1px
                  * mismatch makes DWM rescale the whole window bitmap, which is
                  * the "blurry / wrong aspect" symptom.  Same fix-up the desktop
@@ -3123,9 +3157,201 @@ static LRESULT CALLBACK p0_frame_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* ---- Direct touch input (WM_TOUCH) -------------------------------------
+ * p0_wndproc previously only handled WM_LBUTTONxxx / WM_MOUSEMOVE.  Windows
+ * promotes unregistered touch contacts to mouse messages via DefWindowProc;
+ * on this ARM device that path is delayed/coalesced and intermittently drops
+ * or swallows contacts (finger scrolling appeared far slower/laggy than
+ * scripted mouse drags, which reached 120fps through the same bridge).
+ * Every P0GfxWindow is now registered with RegisterTouchWindow(TWF_FINETOUCH)
+ * and WM_TOUCH feeds the same p0_window_touch / p0_m1_window_touch /
+ * p0_multi_window_touch routing as mouse input.  Mouse messages stay intact.
+ * Caption strip touches on the main window are routed to the caption buttons
+ * instead of the guest.  The state map is UI-thread only (all WM_TOUCH
+ * delivery and window creation run on the owning UI thread). */
+struct P0TouchState {
+    bool active = false;
+    bool caption = false;
+    DWORD id = 0;
+    int lastX = 0;
+    int lastY = 0;
+    ULONGLONG downTick = 0;
+    ULONGLONG lastTick = 0;
+    unsigned moves = 0;
+    unsigned msgs = 0;
+};
+static std::map<HWND, P0TouchState> g_wmTouch;
+
+static void p0_wm_touch_route(HWND h, int x, int y, int down, bool isMove)
+{
+    const LPARAM lp = MAKELPARAM((short)x, (short)y);
+    /* Mirror WM_LBUTTONDOWN/WM_MOUSEMOVE switch gate: swallow stroke starts
+     * and moves during a switch, but always deliver UP so the guest never
+     * stays stuck down. */
+    if (down || isMove) {
+        if (p0_slot_input_gated(p0_slot_of_gfx_window(h))) return;
+    }
+    const DWORD tag = (DWORD)(ULONG_PTR)GetWindowLongPtr(h, GWLP_USERDATA);
+    if (tag & 0x80000000u) {
+        p0_multi_window_touch(h, lp, down);
+        return;
+    }
+    if (g_m1Enabled && GetWindowLongPtr(h, GWLP_USERDATA))
+        p0_m1_window_touch(h, lp, down);
+    else
+        p0_window_touch(p0_main_content_lp(h, lp), down);
+}
+
+static void p0_wm_touch_release(HWND h, P0TouchState& st, const char* why)
+{
+    if (!st.active) return;
+    /* Snapshot + clear before callbacks: caption up can synchronously hide or
+     * minimize the window, which re-enters p0_wm_touch_reset and erases the
+     * map entry this state may have come from.  Do not touch st after here. */
+    const bool caption = st.caption;
+    const int lx = st.lastX, ly = st.lastY;
+    const DWORD id = st.id;
+    const unsigned moves = st.moves, msgs = st.msgs;
+    const ULONGLONG downTick = st.downTick;
+    st.active = false;
+    if (caption) {
+        POINT pt = {lx, ly};
+        p0_caption_button_up(0, h, pt);
+    } else {
+        p0_wm_touch_route(h, lx, ly, 0, false);
+    }
+    LOGF_ALWAYS("[p0-touch] wm_touch up hwnd=%p id=%u moves=%u msgs=%u dur_ms=%llu caption=%d why=%s\n",
+                (void*)h, (unsigned)id, moves, msgs,
+                (unsigned long long)(GetTickCount64() - downTick),
+                (int)caption, why ? why : "?");
+}
+
+static void p0_wm_touch_reset(HWND h, const char* why)
+{
+    if (!h) return;
+    auto it = g_wmTouch.find(h);
+    if (it == g_wmTouch.end()) return;
+    P0TouchState st = it->second;      /* erase first: release can re-enter */
+    g_wmTouch.erase(it);
+    p0_wm_touch_release(h, st, why);
+}
+
+static LRESULT p0_wm_touch(HWND h, WPARAM wp, LPARAM lp)
+{
+    const UINT n = LOWORD(wp);
+    if (n == 0) {
+        CloseTouchInputHandle((HTOUCHINPUT)lp);
+        return 0;
+    }
+    std::vector<TOUCHINPUT> inputs(n);
+    if (!GetTouchInputInfo((HTOUCHINPUT)lp, n, inputs.data(), sizeof(TOUCHINPUT))) {
+        /* Let DefWindowProc close/invalidate the touch handle on failure. */
+        return DefWindowProcW(h, WM_TOUCH, wp, lp);
+    }
+
+    P0TouchState st;
+    {
+        auto it = g_wmTouch.find(h);
+        if (it != g_wmTouch.end()) st = it->second;
+    }
+    const TOUCHINPUT* pick = nullptr;
+    if (st.active) {
+        for (const TOUCHINPUT& ti : inputs) {
+            if (ti.dwID == st.id) { pick = &ti; break; }
+        }
+        if (!pick) {
+            /* Tracked contact absent.  A primary DOWN means a fresh sequence
+             * started (recover if the previous UP was lost); otherwise this
+             * is a second finger / stray contact -- ignore it. */
+            for (const TOUCHINPUT& ti : inputs) {
+                if ((ti.dwFlags & (TOUCHEVENTF_DOWN | TOUCHEVENTF_PRIMARY)) ==
+                    (TOUCHEVENTF_DOWN | TOUCHEVENTF_PRIMARY)) {
+                    pick = &ti;
+                    break;
+                }
+            }
+        }
+    } else {
+        /* Prefer a primary DOWN; otherwise any DOWN.  Ignore MOVE/UP with no
+         * active sequence (e.g. a touch that began before window activation). */
+        for (const TOUCHINPUT& ti : inputs) {
+            if (ti.dwFlags & TOUCHEVENTF_DOWN) {
+                if (!pick || (ti.dwFlags & TOUCHEVENTF_PRIMARY)) pick = &ti;
+                if (ti.dwFlags & TOUCHEVENTF_PRIMARY) break;
+            }
+        }
+    }
+    if (!pick) {
+        CloseTouchInputHandle((HTOUCHINPUT)lp);
+        return 0;
+    }
+
+    const DWORD f = pick->dwFlags;
+    const bool isDown = (f & TOUCHEVENTF_DOWN) != 0;
+    const bool isUp = (f & TOUCHEVENTF_UP) != 0;
+    const bool isMove = (f & TOUCHEVENTF_MOVE) != 0;
+    POINT pt = {(int)TOUCH_COORD_TO_PIXEL(pick->x), (int)TOUCH_COORD_TO_PIXEL(pick->y)};
+    ScreenToClient(h, &pt);
+    const ULONGLONG now = GetTickCount64();
+    /* Detach state for the duration of callbacks (window hide/minimize during
+     * caption-button up re-enters p0_wm_touch_reset); commit at the end. */
+    g_wmTouch.erase(h);
+
+    if (isDown && (!st.active || pick->dwID != st.id)) {
+        /* Never leave a stale guest stroke if a new contact starts before the
+         * previous UP arrived (lost/coalesced event, hidden window, etc.). */
+        p0_wm_touch_release(h, st, "replaced");
+        /* If releasing a stale caption touch minimized the main window, do
+         * not arm a new stroke on a hidden/iconic window. */
+        if (!IsWindow(h) || (h == g_hwnd && IsIconic(h))) {
+            g_wmTouch.erase(h);
+            CloseTouchInputHandle((HTOUCHINPUT)lp);
+            return 0;
+        }
+        st = P0TouchState{};
+        st.active = true;
+        st.id = pick->dwID;
+        st.lastX = pt.x;
+        st.lastY = pt.y;
+        st.downTick = now;
+        st.lastTick = now;
+        st.msgs = 1;
+        st.caption = (h == g_hwnd && pt.y >= 0 && pt.y < g_capH[0]);
+        if (st.caption) {
+            POINT cp = {pt.x, pt.y};
+            p0_caption_button_down(0, h, cp);
+        } else {
+            p0_wm_touch_route(h, pt.x, pt.y, 1, false);
+        }
+        LOGF_ALWAYS("[p0-touch] wm_touch down hwnd=%p id=%u x=%d y=%d caption=%d\n",
+                    (void*)h, (unsigned)st.id, pt.x, pt.y, (int)st.caption);
+        if (isUp) p0_wm_touch_release(h, st, "tap");
+    } else if (st.active && pick->dwID == st.id) {
+        st.lastTick = now;
+        st.lastX = pt.x;
+        st.lastY = pt.y;
+        st.msgs++;
+        if (isMove && !isUp) {
+            st.moves++;
+            if (st.caption) {
+                POINT cp = {pt.x, pt.y};
+                p0_caption_mouse_move(0, h, cp);
+            } else {
+                p0_wm_touch_route(h, pt.x, pt.y, 1, true);
+            }
+        }
+        if (isUp) p0_wm_touch_release(h, st, "up");
+    }
+    if (st.active) g_wmTouch[h] = st;
+    else g_wmTouch.erase(h);
+    CloseTouchInputHandle((HTOUCHINPUT)lp);
+    return 0;
+}
+
 static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (getenv("P0_TOUCH_LOG") && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+    static const bool touchLog = p0EnvFlag("P0_TOUCH_LOG");
+    if (touchLog && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
         LOGF("[p0-touch] parent msg=0x%x wp=0x%llx lp=0x%llx\n", msg,
              (unsigned long long)wp, (unsigned long long)lp);
     }
@@ -3207,7 +3433,16 @@ static LRESULT CALLBACK p0_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         /* p0ctl pipe commands land here on the UI thread (TK-S4-C C1). */
         p0ctl_exec_on_ui((P0CtlReq*)(uintptr_t)lp);
         return 0;
+    case WM_TOUCH:
+        return p0_wm_touch(h, wp, lp);
+    case WM_CANCELMODE:
+        p0_wm_touch_reset(h, "cancelmode");
+        break;
+    case WM_SHOWWINDOW:
+        if (!wp) p0_wm_touch_reset(h, "hide");
+        break;
     case WM_DESTROY: {
+        p0_wm_touch_reset(h, "destroy");
         /* Pool windows must never reach destroy via WM_CLOSE (intercepted
          * above). A destroy here means an explicit DestroyWindow raced us;
          * log loudly -- the paint path may recreate, state may drift. */
@@ -3661,6 +3896,7 @@ static void p0_multi_create_win(void* arg)  /* UI thread only */
     }
     SetWindowLongPtr(h, GWLP_USERDATA,
                      (LONG_PTR)(ULONG_PTR)(0x80000000u | t->displayId));
+    p0_touch_register_window(h, "pool");
     p0_hostime_start(); p0ctl_start_once();
     /* GL child client area must be exactly the display size. */
     RECT cr = {0, 0, 0, 0};
@@ -3920,6 +4156,7 @@ static HWND p0_recreate_secondary_child(int slot, HWND newParent, int capH, int 
         return nullptr;
     }
     SetWindowLongPtr(nc, GWLP_USERDATA, (LONG_PTR)(ULONG_PTR)(0x80000000u | dispId));
+    p0_touch_register_window(nc, "secondary");
     {
         std::lock_guard<std::mutex> lk(g_multiMx);
         for (P0MultiWin& e : g_multiWins) {
@@ -5869,7 +6106,8 @@ static bool p0_paint_multi_display(uint32_t displayId, uint32_t cbHandle)
 {
     auto p0t0 = std::chrono::steady_clock::now();
     if (displayId == 0 || cbHandle == 0) return false;
-    if (!getenv("P0_MULTI_PAINT")) return false;
+    static const bool multiPaint = p0EnvFlag("P0_MULTI_PAINT");
+    if (!multiPaint) return false;
     uint32_t w = 0, h = 0;
     if (displayId == 90) {
         /* Mirror pseudo-display: same creation/paint path as the real
@@ -6071,12 +6309,13 @@ static void p0_on_post(void* ctx, uint32_t displayId, int width, int height,
     (void)ctx;
     static std::atomic<int> s_frame{0};
     int n = s_frame.fetch_add(1) + 1;
+    static const bool postVerbose = p0EnvFlag("P0_POST_VERBOSE");
 
     /* 多显示：主窗只吃 display 0 的帧。其余 display 的合成结果由
      * paint_multi_display_window() 各自绘制；若放它们进来，会和主屏抢同一块
      * g_postBuf，表现为画面在两块屏之间反复跳（S0-B 实测）。 */
     if (displayId != 0) {
-        if (getenv("P0_POST_VERBOSE")) {
+        if (postVerbose) {
             LOGF("[p0-post] skip display=%u %dx%d (not main)\n", displayId, width, height);
         }
         return;
@@ -6105,7 +6344,7 @@ static void p0_on_post(void* ctx, uint32_t displayId, int width, int height,
     }
     InterlockedIncrement(&g_postSeq);
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP + 2, 0, 0);
-    if (!getenv("P0_POST_VERBOSE")) return;
+    if (!postVerbose) return;
 
     /* P0_PERF：宿主真正"收到一帧"的时间戳序列，用来和 guest gfxinfo 对齐。
      * 宿主若也是 7 帧/s → 帧到宿主就慢了；宿主 50+ 而 guest 7 → guest 在等同步。 */
@@ -6443,9 +6682,12 @@ public:
         if (mDataForReadingLeft > 0) ret |= PIPE_POLL_IN;
         if (!mChannel) return ret | PIPE_POLL_OUT;
         ChannelState state = mChannel->state();
-        static std::atomic<int> s_poll{0};
-        int pi = s_poll.fetch_add(1);
-        if (pi < 60) LOGF("[p0-gfx] poll #%d state=%d\n", pi, (int)state);
+        static const bool pollLog = p0EnvFlag("P0_GFX_VERBOSE");
+        if (pollLog) {
+            static std::atomic<int> s_poll{0};
+            int pi = s_poll.fetch_add(1);
+            if (pi < 60) LOGF("[p0-gfx] poll #%d state=%d\n", pi, (int)state);
+        }
         if (((int)state & (int)ChannelState::CanRead) != 0) ret |= PIPE_POLL_IN;
         if (((int)state & (int)ChannelState::CanWrite) != 0) ret |= PIPE_POLL_OUT;
         if (((int)state & (int)ChannelState::Stopped) != 0) ret |= PIPE_POLL_HUP;
@@ -6475,15 +6717,15 @@ public:
                  * 实测就是 gfx 每命令往返 ~19ms（= 两次 10ms 超时）的来源。
                  * 所以这里改成非阻塞 tryPop。 */
                 const uint64_t nowUs = android::base::getUnixTimeUs();
-                const uint64_t deadlineUs =
-                    getenv("P0_RECV_BLOCK") ? (nowUs + 10000) : nowUs;
+                static const bool recvBlock = p0EnvFlag("P0_RECV_BLOCK");
+                const uint64_t deadlineUs = recvBlock ? (nowUs + 10000) : nowUs;
                 auto result = mChannel->readBefore(&mDataForReading, deadlineUs);
-                {
+                if (p0_gfx_log_on()) {
                     static std::atomic<int> s_rd{0};
                     int ri = s_rd.fetch_add(1);
                     if (ri < 60) LOGF("[p0-gfx-rd] #%d result=%d\n", ri, (int)result);
                 }
-                if (result == IoResult::Ok) {
+                if (p0_gfx_log_on() && result == IoResult::Ok) {
                     static std::atomic<int> s_rdh{0};
                     int hi = s_rdh.fetch_add(1);
                     if (hi < 30) {
@@ -6531,7 +6773,7 @@ public:
         if (!mChannel) return PIPE_ERROR_IO;
         int count = 0;
         for (int n = 0; n < numBuffers; ++n) count += buffers[n].size;
-        {
+        if (p0_gfx_log_on()) {
             static std::atomic<int> s_sendCalls{0};
             int si = s_sendCalls.fetch_add(1);
             if (si < 40) {
@@ -6548,11 +6790,15 @@ public:
         }
         /* P0 R57 diagnostic: per-call entry/exit markers (LOGF fflushes).
          * Entry without matching exit = death inside tryWrite/backend. */
-        static std::atomic<int> s_sendSeqE{0};
-        const int sendSeq = s_sendSeqE.fetch_add(1);
-        LOGF("[p0-gfx] send-enter #%d bytes=%d\n", sendSeq, count);
+        int sendSeq = -1;
+        if (p0_gfx_log_on()) {
+            static std::atomic<int> s_sendSeqE{0};
+            sendSeq = s_sendSeqE.fetch_add(1);
+            LOGF("[p0-gfx] send-enter #%d bytes=%d\n", sendSeq, count);
+        }
         IoResult result = IoResult::Ok;
-        if (getenv("P0_NO_COALESCE")) {
+        static const bool noCoalesce = p0EnvFlag("P0_NO_COALESCE");
+        if (noCoalesce) {
             ChannelBuffer outBuffer;
             outBuffer.resize_noinit(count);
             auto ptr = outBuffer.data();
@@ -6586,8 +6832,9 @@ public:
                 result = flushPendingSend(true);
             }
         }
-        LOGF("[p0-gfx] send-exit #%d result=%d\n", sendSeq, (int)result);
-        if (getenv("P0_PERF")) {
+        if (sendSeq >= 0) LOGF("[p0-gfx] send-exit #%d result=%d\n", sendSeq, (int)result);
+        static const bool perfOn = p0EnvFlag("P0_PERF");
+        if (perfOn) {
             /* 1) 上次"回复可读"事件 → 本次 guest 命令到达 的延迟（guest 唤醒延迟）
              * 2) tryWrite 自身耗时（host 侧写通道） */
             static LARGE_INTEGER freq, prev;
@@ -6624,11 +6871,14 @@ public:
             return result == IoResult::Error ? PIPE_ERROR_IO : PIPE_ERROR_AGAIN;
         }
         /* 同 onGuestRecv：vsock 管道没有 PIPE_WAKE_ON，宿主自己 arm，
-         * 回复到达时才能通过 onChannelHostEvent → signalWake 推给 guest。 */
+         * 回复到达时才能通过 onChannelHostEvent → signalWake 推给 guest。
+         * 注：2026-12-22 曾试过去掉这里的无条件 arm（仅等待时 arm），离电实测
+         * legacy jank 38%→62~67%、p50 6→9ms，明显退化，已回滚。 */
         mChannel->setWantedEvents(ChannelState::CanRead);
         /* P0：逐 op 打印在正常运行时是纯开销（每帧几十条 fprintf），
          * 只在 P0_GFX_VERBOSE 下打，默认静默，避免把性能测成"卡顿"。 */
-        if (getenv("P0_GFX_VERBOSE")) {
+        static const bool verboseOn = p0EnvFlag("P0_GFX_VERBOSE");
+        if (verboseOn) {
             if (count > 0 && count <= 64) {
                 char hex[3 * 64 + 1];
                 int p = 0;
@@ -6640,7 +6890,8 @@ public:
                 LOGF("[p0-gfx t=%llu] send %d bytes to host (state=%d)\n", (unsigned long long)p0NowMs(), count, (int)mChannel->state());
             }
         }
-        if (getenv("P0_GFX_OP_LOG") && count >= 4) {
+        static const bool opLogOn = p0EnvFlag("P0_GFX_OP_LOG");
+        if (opLogOn && count >= 4) {
             static int s_opSeen[4096];
             unsigned op = *(const unsigned *)buffers[0].data;
             if (op < 4096 && s_opSeen[op] < 3) {
@@ -6673,24 +6924,29 @@ private:
         if (((int)state & (int)ChannelState::CanRead) != 0) wakeFlags |= PIPE_WAKE_READ;
         if (((int)state & (int)ChannelState::CanWrite) != 0) wakeFlags |= PIPE_WAKE_WRITE;
         if (wakeFlags != 0) {
-            static std::atomic<int> s_wk{0};
-            int wi = s_wk.fetch_add(1);
-            if (wi < 60) LOGF("[p0-gfx-wk] #%d in flags=%d\n", wi, wakeFlags);
+            int wi = -1;
+            if (p0_gfx_log_on()) {
+                static std::atomic<int> s_wk{0};
+                wi = s_wk.fetch_add(1);
+                if (wi < 60) LOGF("[p0-gfx-wk] #%d in flags=%d\n", wi, wakeFlags);
+            }
             this->signalWake(wakeFlags);
-            if (wi < 60) LOGF("[p0-gfx-wk] #%d out\n", wi);
+            if (wi >= 0 && wi < 60) LOGF("[p0-gfx-wk] #%d out\n", wi);
         }
     }
 
     void onChannelHostEvent(ChannelState state) {
-        {
+        if (p0_gfx_log_on()) {
             static std::atomic<int> s_evt{0};
             int ei = s_evt.fetch_add(1);
             if (ei < 60) LOGF("[p0-gfx-evt] #%d state=%d working=%d ch=%p\n",
                               ei, (int)state, (int)mIsWorking, (void*)mChannel.get());
         }
-        if (getenv("P0_GFX_VERBOSE"))
+        static const bool verboseOn = p0EnvFlag("P0_GFX_VERBOSE");
+        if (verboseOn)
             LOGF("[p0-gfx] channel host event state=%d\n", (int)state);
-        if (getenv("P0_PERF") && ((int)state & (int)ChannelState::CanRead) != 0) {
+        static const bool perfOn = p0EnvFlag("P0_PERF");
+        if (perfOn && ((int)state & (int)ChannelState::CanRead) != 0) {
             /* 记录"回复已可读"的时刻，用在 onGuestSend 里算 guest 唤醒延迟 */
             LARGE_INTEGER q; QueryPerformanceCounter(&q);
             g_perfEvtQpc.store((uint64_t)q.QuadPart);
@@ -6785,6 +7041,28 @@ static void p0_atexit_marker(void)
 
 extern "C" int p0_gfx_host_init(void)
 {
+#ifdef _WIN32
+    /* P0: 默认不改进程优先级（沿用启动方式继承的值）。
+     * 2026-12-23 离电 A/B：把 QEMU 显式提到 Normal 后，B 站 HD scroll14
+     * legacy jank 从 ~40% 退化到 51–67%、p50 6–7ms→9ms（同 exe 仅运行时
+     * 切回 BelowNormal 即恢复 40–41%/p50 7ms），故默认不再覆盖；需要时可用
+     * P0_QEMU_PRIO=normal|belownormal 显式指定。 */
+    {
+        const char* wp = getenv("P0_QEMU_PRIO");
+        DWORD oldc = GetPriorityClass(GetCurrentProcess());
+        DWORD want = 0;
+        if (wp && (strcmp(wp, "normal") == 0)) want = NORMAL_PRIORITY_CLASS;
+        else if (wp && (strcmp(wp, "belownormal") == 0 || strcmp(wp, "below") == 0))
+            want = BELOW_NORMAL_PRIORITY_CLASS;
+        if (want && oldc != want) {
+            SetPriorityClass(GetCurrentProcess(), want);
+        }
+        DWORD newc = GetPriorityClass(GetCurrentProcess());
+        fprintf(stderr, "[p0-proc-prio] class=0x%lx -> 0x%lx (env=%s)\n",
+                (unsigned long)oldc, (unsigned long)newc, wp ? wp : "unset");
+        fflush(stderr);
+    }
+#endif
     if (sRenderer) {
         LOGF("[p0-gfx] already initialized\n");
         return 0;
@@ -7044,6 +7322,16 @@ extern "C" int p0_gfx_host_init(void)
     features.VulkanEtc2Emulation.setEnabled(getenv("P0_VK_ETC2_EMU") == nullptr ||
                                             atoi(getenv("P0_VK_ETC2_EMU")) != 0);
     features.YuvCache.setEnabled(true);
+    /* 通用优化：打开 gfxstream 的 async frame commands
+     * (ANDROID_EMU_async_frame_commands)。guest 侧 libEGL/Framework 已经支持：
+     *   - HWC HostFrameComposer 的 rcCompose / rcDestroySyncKHR 走 async 版本，
+     *     不再每帧对这两个命令做同步 write+read 往返（实测占 HWC 线程 ~55% CPU）；
+     *   - SurfaceFlinger RenderEngine / app 的 eglDestroySyncKHR、eglMakeCurrent
+     *     走 async，少一次同步往返。
+     * 只影响 gfxstream 命令是否等待 host 回包，协议和渲染结果不变。
+     * P0_ASYNC_COMPOSE=0 可回退做 A/B。 */
+    features.AsyncComposeSupport.setEnabled(getenv("P0_ASYNC_COMPOSE") == nullptr ||
+                                            atoi(getenv("P0_ASYNC_COMPOSE")) != 0);
     features.VulkanNativeSwapchain.setEnabled(false);
     features.Minigbm.setEnabled(false);
     features.VirtioGpuNext.setEnabled(false);
@@ -7059,12 +7347,13 @@ extern "C" int p0_gfx_host_init(void)
      * 注意 Vulkan 不在其中。这里打印我们去问 aemu 那份 goldfish_sync_device_exists
      * 的结果，用于判断 gating 是否被 sync device 判空关掉。 */
     LOGF("[p0-sync] ingredients: GlAsyncSwap=%d VulkanNativeSwapchain=%d "
-         "goldfish_sync_device_exists=%d ptr64=%d Vulkan=%d\n",
+         "goldfish_sync_device_exists=%d ptr64=%d Vulkan=%d AsyncCompose=%d\n",
          (int)features.GlAsyncSwap.enabled(),
          (int)features.VulkanNativeSwapchain.enabled(),
          (int)goldfish_sync_device_exists(),
          (int)(sizeof(void*) == 8),
-         (int)features.Vulkan.enabled());
+         (int)features.Vulkan.enabled(),
+         (int)features.AsyncComposeSupport.enabled());
 
     /* 路线1：照官方把「EGL on EGL」打开。
      * gfxstream 的官方开关就是 FeatureSet 里的 EglOnEgl（frame_buffer.cpp:1424
@@ -7197,6 +7486,7 @@ extern "C" int p0_gfx_host_init(void)
                 return;
             }
             g_hwnd = h;
+            p0_touch_register_window(h, "main");
             p0_dwm_extend_frame(h);
             p0_set_app_user_model_id(h, L"P0.0");
             p0_hostime_start(); p0ctl_start_once();

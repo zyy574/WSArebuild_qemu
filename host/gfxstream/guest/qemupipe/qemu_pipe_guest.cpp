@@ -178,7 +178,15 @@ int qemu_pipe_open_ns(const char* ns, const char* pipeName, int flags) {
 }
 
 int qemu_pipe_open(const char* pipeName) {
-    return qemu_pipe_open_ns(NULL, pipeName, O_RDWR | O_NONBLOCK);
+    /* Graphics pipes are synchronous request/reply channels consumed by
+     * QemuPipeStream, whose read/write loops retry immediately on EAGAIN.
+     * Opening them O_NONBLOCK turns every sync wait into a busy loop of
+     * read() MMIO exits (measured as ~42% RenderThread CPU in writel).
+     * Keep the classic non-blocking behavior for any other service while
+     * letting the emulator's host-side pipe provide backpressure and sleep
+     * inside the kernel for graphics. */
+    const int flags = is_graphics_pipe(pipeName) ? O_RDWR : (O_RDWR | O_NONBLOCK);
+    return qemu_pipe_open_ns(NULL, pipeName, flags);
 }
 
 void qemu_pipe_close(int pipe) {

@@ -58,8 +58,10 @@ static int s_invokeCnt;
 
 static void p0_waker_invoke_now(void* opaque)
 {
+    static int wakePerf = -1;
     (void)opaque;
-    if (getenv("P0_WAKEPERF") && s_wakeStartNs) {
+    if (wakePerf < 0) wakePerf = getenv("P0_WAKEPERF") != NULL;
+    if (wakePerf && s_wakeStartNs) {
         uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         s_wakeSumNs += now - s_wakeStartNs;
         s_wakeStartNs = 0;
@@ -70,7 +72,7 @@ static void p0_waker_invoke_now(void* opaque)
         }
     }
     if (s_waker_invoke) {
-        uint64_t t0 = getenv("P0_WAKEPERF") ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        uint64_t t0 = wakePerf ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
         s_waker_invoke(s_waker_ctx);
         if (t0 && ++s_invokeCnt % 200 == 0) {
             uint64_t d = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0;
@@ -182,12 +184,14 @@ static void p0_waker_uninstall(void* dcr)
 
 static void p0_waker_start(void* dcr, uint64_t timeoutMs)
 {
+    static int wakePerf = -1;
     (void)dcr;
+    if (wakePerf < 0) wakePerf = getenv("P0_WAKEPERF") != NULL;
     (void)timeoutMs; /* 官方 PipeWaker::startWithTimeout 忽略 timeout，
                        直接 mTimer->startAbsolute(0) 立即触发。 */
     /* 线程安全：BH 用 eventfd 唤醒主循环，不持 BQL，也不会排在 vCPU 后面。 */
     if (s_waker_bh) {
-        if (getenv("P0_WAKEPERF") && !s_bqlWaitStartNs) {
+        if (wakePerf && !s_bqlWaitStartNs) {
             s_bqlWaitStartNs = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             qemu_mutex_lock_iothread();
             uint64_t got = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -200,11 +204,11 @@ static void p0_waker_start(void* dcr, uint64_t timeoutMs)
                 fflush(stderr);
             }
         }
-        if (getenv("P0_WAKEPERF") && !s_wakeStartNs) {
+        if (wakePerf && !s_wakeStartNs) {
             s_wakeStartNs = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         }
         qemu_bh_schedule(s_waker_bh);
-        if (getenv("P0_WAKEPERF") && s_zeroTimer && !s_zeroStartNs) {
+        if (wakePerf && s_zeroTimer && !s_zeroStartNs) {
             s_zeroStartNs = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             /* 0 延时定时器对照探针：必须在 BQL 下 timer_mod */
             qemu_mutex_lock_iothread();

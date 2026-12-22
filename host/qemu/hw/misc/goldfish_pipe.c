@@ -188,9 +188,33 @@ enum {
 };
 
 static uint64_t pipe_dev_curr_time_us() {
+#ifdef _WIN32
+    /* QPC: gettimeofday 在 gfxstream 的 msvc.cpp 里基于 GetSystemTimeAsFileTime，
+     * 只有 ~1ms 量化粒度，会把 <1ms 的 handler 误判成超阈值。 */
+    LARGE_INTEGER f, c;
+    static LONGLONG fq = 0;
+    if (!fq) {
+        QueryPerformanceFrequency(&f);
+        fq = f.QuadPart;
+    }
+    QueryPerformanceCounter(&c);
+    return (uint64_t)((c.QuadPart * 1000000ULL) / (uint64_t)fq);
+#else
     struct timeval tv;
     gettimeofday(&tv, 0);
     return tv.tv_usec + tv.tv_sec * 1000000ULL;
+#endif
+}
+
+/* P0: 热路径诊断打印（pipe open / 首次写 / v1 建连）默认关闭。
+ * 这些 fprintf+fflush(stderr) 在 vCPU MMIO handler（持 BQL）里同步写日志文件，
+ * 实测单次可阻塞 10-70ms。需要时设 P0_PIPE_DEBUG=1 打开。 */
+static int p0_pipe_debug_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("P0_PIPE_DEBUG") != NULL ? 1 : 0;
+    }
+    return on;
 }
 
 /* These default callbacks are provided to detect when emulation setup
@@ -840,7 +864,7 @@ static void pipeDevice_doCommand_v1(PipeDevice* dev, uint32_t command) {
             break;
         }
         buffer.size = dev->size;
-        if (!pipe->dbg_connect_logged && dev->size > 0) {
+        if (!pipe->dbg_connect_logged && dev->size > 0 && p0_pipe_debug_on()) {
             char hex[3 * 64 + 4];
             int hn = 0;
             size_t n = dev->size < 63 ? (size_t)dev->size : 63;
@@ -888,9 +912,11 @@ static void pipeDevice_doCommand_v1(PipeDevice* dev, uint32_t command) {
 }
 
 static void pipeDevice_doOpenClose_v2(PipeDevice* dev, uint32_t id) {
-    fprintf(stderr, "[p0-openv2] id=%u rw_params_max=%u\n", (unsigned)id,
-            (unsigned)dev->open_command->rw_params_max_count);
-    fflush(stderr);
+    if (p0_pipe_debug_on()) {
+        fprintf(stderr, "[p0-openv2] id=%u rw_params_max=%u\n", (unsigned)id,
+                (unsigned)dev->open_command->rw_params_max_count);
+        fflush(stderr);
+    }
     PipeCommand* commandBuffer = (PipeCommand*)map_guest_buffer(
             dev->open_command->command_buffer_ptr,
             COMMAND_BUFFER_SIZE, /*is_write*/1);
@@ -1085,7 +1111,7 @@ static void pipeDevice_doCommand_v2(HwPipe* pipe) {
 
             int32_t status = 0;
             int32_t consumed_size = 0;
-            if (send_buffers_count) {
+            if (send_buffers_count && p0_pipe_debug_on()) {
                 static unsigned char seenId[64];
                 static int seenInit = 0;
                 if (!seenInit) { memset(seenId, 0, sizeof(seenId)); seenInit = 1; }

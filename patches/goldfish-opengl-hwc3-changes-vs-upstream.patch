@@ -1,0 +1,467 @@
+diff --git a/system/hwc3/ComposerClient.cpp b/system/hwc3/ComposerClient.cpp
+index 5dd0ddd..b72a15e 100644
+--- a/system/hwc3/ComposerClient.cpp
++++ b/system/hwc3/ComposerClient.cpp
+@@ -17,8 +17,12 @@
+ #include "ComposerClient.h"
+ 
+ #include <aidlcommonsupport/NativeHandle.h>
++#include <android-base/properties.h>
+ #include <android/binder_ibinder_platform.h>
+ 
++#include <chrono>
++#include <cstdio>
++
+ #include "Common.h"
+ #include "Device.h"
+ #include "GuestFrameComposer.h"
+@@ -103,6 +107,11 @@ ComposerClient::ComposerClient() { DEBUG_LOG("%s", __FUNCTION__); }
+ ComposerClient::~ComposerClient() {
+     DEBUG_LOG("%s", __FUNCTION__);
+ 
++    mResizeStop.store(true);
++    if (mResizeThread.joinable()) {
++        mResizeThread.join();
++    }
++
+     std::lock_guard<std::mutex> lock(mDisplaysMutex);
+ 
+     destroyDisplaysLocked();
+@@ -158,6 +167,71 @@ HWC3::Error ComposerClient::init() {
+         return error;
+     }
+ 
++    mResizeThread = std::thread([this]() {
++        std::string lastProp;
++        while (!mResizeStop.load()) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            if (mResizeStop.load()) {
++                break;
++            }
++            const std::string prop =
++                ::android::base::GetProperty("vendor.p0.display_resize", "");
++            if (prop.empty() || prop == lastProp) {
++                continue;
++            }
++            lastProp = prop;
++            int displayId = 0;
++            int width = 0;
++            int height = 0;
++            if (std::sscanf(prop.c_str(), "%d %d %d", &displayId, &width, &height) != 3) {
++                ALOGE("P0 resize: invalid property value '%s'", prop.c_str());
++                continue;
++            }
++            if (width < 16 || height < 16 || width > 4096 || height > 4096) {
++                ALOGE("P0 resize: invalid size %dx%d", width, height);
++                continue;
++            }
++            std::shared_ptr<Display> display;
++            {
++                std::lock_guard<std::mutex> lock(mDisplaysMutex);
++                auto it = mDisplays.find(displayId);
++                if (it == mDisplays.end()) {
++                    ALOGE("P0 resize: display %d not found", displayId);
++                    continue;
++                }
++                display = it->second;
++            }
++            int32_t vsyncPeriod = 0;
++            display->getDisplayVsyncPeriod(&vsyncPeriod);
++            uint32_t refreshHz = vsyncPeriod > 0
++                ? static_cast<uint32_t>(1000000000LL / vsyncPeriod)
++                : 120u;
++            if (refreshHz == 0 || refreshHz > 240) {
++                refreshHz = 120;
++            }
++            ALOGI("P0 resize: display %d -> %dx%d dpi=160 hz=%u", displayId, width, height,
++                  refreshHz);
++            HWC3::Error error = display->updateParameters(
++                static_cast<uint32_t>(width), static_cast<uint32_t>(height), 160, 160, refreshHz);
++            if (error != HWC3::Error::None) {
++                ALOGE("P0 resize: display %d update failed: %d", displayId,
++                      static_cast<int>(error));
++                continue;
++            }
++            std::shared_ptr<IComposerCallback> callback;
++            {
++                std::lock_guard<std::mutex> lock(mDisplaysMutex);
++                callback = mCallbacks;
++            }
++            if (callback) {
++                const auto status = callback->onHotplug(displayId, /*connected=*/true);
++                if (!status.isOk()) {
++                    ALOGE("P0 resize: onHotplug failed for display %d", displayId);
++                }
++            }
++        }
++    });
++
+     DEBUG_LOG("%s initialized!", __FUNCTION__);
+     return HWC3::Error::None;
+ }
+diff --git a/system/hwc3/ComposerClient.h b/system/hwc3/ComposerClient.h
+index 87a4eb0..c66d290 100644
+--- a/system/hwc3/ComposerClient.h
++++ b/system/hwc3/ComposerClient.h
+@@ -21,7 +21,10 @@
+ #include <aidl/android/hardware/graphics/composer3/Luts.h>
+ #include <android-base/thread_annotations.h>
+ 
++#include <atomic>
+ #include <memory>
++#include <string>
++#include <thread>
+ 
+ #include "ComposerResources.h"
+ #include "Display.h"
+@@ -241,6 +244,9 @@ class ComposerClient : public BnComposerClient {
+     std::mutex mDisplaysMutex;
+     std::map<int64_t, std::shared_ptr<Display>> mDisplays GUARDED_BY(mDisplaysMutex);
+ 
++    std::thread mResizeThread;
++    std::atomic<bool> mResizeStop{false};
++
+     // The onHotplug(), onVsync(), etc callbacks registered by SurfaceFlinger.
+     std::shared_ptr<IComposerCallback> mCallbacks;
+ 
+diff --git a/system/hwc3/Display.cpp b/system/hwc3/Display.cpp
+index 08b7a46..3c08480 100644
+--- a/system/hwc3/Display.cpp
++++ b/system/hwc3/Display.cpp
+@@ -169,6 +169,15 @@ HWC3::Error Display::updateParameters(uint32_t width, uint32_t height, uint32_t
+         mEdid = *edid;
+     }
+ 
++    if (mComposer != nullptr) {
++        HWC3::Error error = mComposer->onActiveConfigChange(this);
++        if (error != HWC3::Error::None) {
++            ALOGE("%s: display:%" PRId64 " composer failed to handle parameter update",
++                  __FUNCTION__, mId);
++            return error;
++        }
++    }
++
+     return HWC3::Error::None;
+ }
+ 
+diff --git a/system/hwc3/DisplayFinder.cpp b/system/hwc3/DisplayFinder.cpp
+index 0dd5922..ce7bc39 100644
+--- a/system/hwc3/DisplayFinder.cpp
++++ b/system/hwc3/DisplayFinder.cpp
+@@ -85,6 +85,8 @@ HWC3::Error findGoldfishPrimaryDisplay(std::vector<DisplayMultiConfigs>* outDisp
+     return HWC3::Error::None;
+ }
+ 
++}  // namespace
++
+ void parseExternalDisplaysFromProperties(std::vector<int>& outPropIntParts) {
+     static constexpr const char* kExternalDisplayProp[] = {
+         "hwservicemanager.external.displays",
+@@ -123,6 +125,8 @@ void parseExternalDisplaysFromProperties(std::vector<int>& outPropIntParts) {
+     }
+ }
+ 
++namespace {
++
+ HWC3::Error findGoldfishSecondaryDisplays(std::vector<DisplayMultiConfigs>* outDisplays) {
+     DEBUG_LOG("%s", __FUNCTION__);
+ 
+@@ -139,7 +143,7 @@ HWC3::Error findGoldfishSecondaryDisplays(std::vector<DisplayMultiConfigs>* outD
+                                                 /*heighth=*/propIntParts[2],             //
+                                                 /*dpiXh=*/propIntParts[3],               //
+                                                 /*dpiYh=*/propIntParts[3],               //
+-                                                /*vsyncPeriod=*/HertzToPeriodNanos(160)  //
++                                                /*vsyncPeriod=*/HertzToPeriodNanos(120)  //
+                                                 ));
+         outDisplays->push_back(display);
+ 
+diff --git a/system/hwc3/FencedBuffer.h b/system/hwc3/FencedBuffer.h
+index 03f71f4..9517b68 100644
+--- a/system/hwc3/FencedBuffer.h
++++ b/system/hwc3/FencedBuffer.h
+@@ -34,6 +34,8 @@ class FencedBuffer {
+ 
+     buffer_handle_t getBuffer() const { return mBuffer; }
+ 
++    int peekFenceFd() const { return mFence.get(); }
++
+     ::android::base::unique_fd getFence() const {
+         if (mFence.ok()) {
+             return ::android::base::unique_fd(dup(mFence.get()));
+diff --git a/system/hwc3/GuestFrameComposer.cpp b/system/hwc3/GuestFrameComposer.cpp
+index 9fc0b3c..0ddc1cd 100644
+--- a/system/hwc3/GuestFrameComposer.cpp
++++ b/system/hwc3/GuestFrameComposer.cpp
+@@ -607,7 +607,7 @@ HWC3::Error GuestFrameComposer::getDisplayConfigsFromSystemProp(
+             .height = propIntParts[2],
+             .dpiX = propIntParts[3],
+             .dpiY = propIntParts[3],
+-            .refreshRateHz = 160,
++            .refreshRateHz = 120,
+         };
+ 
+         configs->push_back(display_config);
+diff --git a/system/hwc3/HostFrameComposer.cpp b/system/hwc3/HostFrameComposer.cpp
+index 15ce8be..5d093d5 100644
+--- a/system/hwc3/HostFrameComposer.cpp
++++ b/system/hwc3/HostFrameComposer.cpp
+@@ -25,8 +25,11 @@
+ #include <hardware/hwcomposer2.h>
+ #include <poll.h>
+ #include <sync/sync.h>
++#include <sys/stat.h>
++#include <sys/system_properties.h>
+ #include <ui/GraphicBuffer.h>
+ 
++#include <cstring>
+ #include <optional>
+ #include <tuple>
+ 
+@@ -160,6 +163,96 @@ class ComposeMsg_v2 {
+     ComposeDevice_v2* mComposeDevice;
+ };
+ 
++inline void p0HashCombine(uint64_t& hash, uint64_t value) {
++    hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
++}
++
++inline void p0HashFloat(uint64_t& hash, float value) {
++    uint32_t bits = 0;
++    std::memcpy(&bits, &value, sizeof(bits));
++    p0HashCombine(hash, bits);
++}
++
++bool p0HwcSkipEnabled() {
++    char value[PROP_VALUE_MAX] = {0};
++    int len = __system_property_get("vendor.p0.hwc_skip", value);
++    if (len == 1 && value[0] == '0') {
++        return false;
++    }
++    return true;
++}
++
++uint64_t p0ComputeFrameSignature(HostConnection* hostCon, Display* display, uint32_t displayId) {
++    uint64_t hash = 0x5030485743534b50ULL;
++    p0HashCombine(hash, displayId);
++
++    int32_t configId = -1;
++    if (display->getActiveConfig(&configId) == HWC3::Error::None) {
++        p0HashCombine(hash, static_cast<uint32_t>(configId));
++    }
++
++    const std::vector<Layer*> layers = display->getOrderedLayers();
++    p0HashCombine(hash, layers.size());
++    for (Layer* layer : layers) {
++        p0HashCombine(hash, static_cast<uint64_t>(layer->getId()));
++        const auto compositionType = layer->getCompositionType();
++        p0HashCombine(hash, static_cast<uint64_t>(compositionType));
++
++        const auto displayFrame = layer->getDisplayFrame();
++        p0HashCombine(hash, static_cast<uint32_t>(displayFrame.left));
++        p0HashCombine(hash, static_cast<uint32_t>(displayFrame.top));
++        p0HashCombine(hash, static_cast<uint32_t>(displayFrame.right));
++        p0HashCombine(hash, static_cast<uint32_t>(displayFrame.bottom));
++
++        const auto sourceCrop = layer->getSourceCrop();
++        p0HashFloat(hash, sourceCrop.left);
++        p0HashFloat(hash, sourceCrop.top);
++        p0HashFloat(hash, sourceCrop.right);
++        p0HashFloat(hash, sourceCrop.bottom);
++
++        p0HashCombine(hash, static_cast<uint64_t>(layer->getBlendMode()));
++        p0HashCombine(hash, static_cast<uint64_t>(layer->getZOrder()));
++        p0HashFloat(hash, layer->getPlaneAlpha());
++        p0HashFloat(hash, layer->getBrightness());
++
++        const auto color = layer->getColor();
++        p0HashFloat(hash, color.r);
++        p0HashFloat(hash, color.g);
++        p0HashFloat(hash, color.b);
++        p0HashFloat(hash, color.a);
++
++        p0HashCombine(hash, static_cast<uint64_t>(layer->getTransform()));
++        p0HashCombine(hash, static_cast<uint64_t>(layer->getDataspace()));
++        p0HashCombine(hash, layer->hasLuts() ? 1 : 0);
++
++        const auto& colorTransform = layer->getColorTransform();
++        p0HashCombine(hash, colorTransform.has_value() ? 1 : 0);
++        if (colorTransform.has_value()) {
++            for (float v : *colorTransform) {
++                p0HashFloat(hash, v);
++            }
++        }
++
++        if (compositionType == Composition::DEVICE) {
++            FencedBuffer& buffer = layer->getBuffer();
++            buffer_handle_t cb = buffer.getBuffer();
++            p0HashCombine(hash, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb)));
++            p0HashCombine(hash, cb != nullptr ? hostCon->grallocHelper()->getHostHandle(cb) : 0);
++
++            int fenceFd = buffer.peekFenceFd();
++            p0HashCombine(hash, fenceFd >= 0 ? 1 : 0);
++            if (fenceFd >= 0) {
++                struct stat st {};
++                if (fstat(fenceFd, &st) == 0) {
++                    p0HashCombine(hash, static_cast<uint64_t>(st.st_ino));
++                    p0HashCombine(hash, static_cast<uint64_t>(st.st_dev));
++                }
++            }
++        }
++    }
++    return hash;
++}
++
+ }  // namespace
+ 
+ HWC3::Error HostFrameComposer::init() {
+@@ -226,6 +319,9 @@ HWC3::Error HostFrameComposer::createHostComposerDisplayInfo(Display* display,
+     HostComposerDisplayInfo& displayInfo = mDisplayInfos[displayId];
+ 
+     displayInfo.hostDisplayId = hostDisplayId;
++    displayInfo.hasLastPresentHash = false;
++    displayInfo.lastPresentHash = 0;
++    displayInfo.skipStreak = 0;
+     displayInfo.swapchain = DrmSwapchain::create(
+         static_cast<uint32_t>(displayWidth), static_cast<uint32_t>(displayHeight),
+         ::android::GraphicBuffer::USAGE_HW_COMPOSER | ::android::GraphicBuffer::USAGE_HW_RENDER,
+@@ -501,19 +597,44 @@ HWC3::Error HostFrameComposer::presentDisplay(
+         hostCompositionV1 = false;
+     }
+ 
+-    auto compositionResult = displayInfo.swapchain->getNextImage();
+-    compositionResult->wait();
+-
+     const std::vector<Layer*> layers = display->getOrderedLayers();
+-    if (hostCompositionV2 || hostCompositionV1) {
+-        uint32_t numLayer = 0;
+-        for (auto layer : layers) {
+-            if (layer->getCompositionType() == Composition::DEVICE ||
+-                layer->getCompositionType() == Composition::SOLID_COLOR) {
+-                numLayer++;
++    uint32_t numLayer = 0;
++    bool hasNonDeviceLayer = false;
++    for (auto layer : layers) {
++        const auto compositionType = layer->getCompositionType();
++        if (compositionType == Composition::DEVICE ||
++            compositionType == Composition::SOLID_COLOR) {
++            numLayer++;
++        } else {
++            hasNonDeviceLayer = true;
++        }
++    }
++
++    const bool p0SkipCandidate = !mIsMinigbm && hostCompositionV2 && !hostCompositionV1 &&
++                                 !hasNonDeviceLayer && numLayer > 0 && p0HwcSkipEnabled();
++    uint64_t p0FrameHash = 0;
++    if (p0SkipCandidate) {
++        p0FrameHash = p0ComputeFrameSignature(hostCon, display, displayId);
++        if (displayInfo.hasLastPresentHash && displayInfo.lastPresentHash == p0FrameHash) {
++            displayInfo.skipTotal++;
++            displayInfo.skipStreak++;
++            if (displayInfo.skipTotal == 1 || (displayInfo.skipTotal % 600) == 0) {
++                ALOGI("[p0-hwc-skip] display=%" PRIu32 " skip_total=%" PRIu64
++                      " present_total=%" PRIu64 " streak=%" PRIu64,
++                      displayId, displayInfo.skipTotal, displayInfo.presentTotal,
++                      displayInfo.skipStreak);
+             }
++            return HWC3::Error::None;
+         }
++    } else {
++        displayInfo.hasLastPresentHash = false;
++    }
++
++    displayInfo.presentTotal++;
++    auto compositionResult = displayInfo.swapchain->getNextImage();
++    compositionResult->wait();
+ 
++    if (hostCompositionV2 || hostCompositionV1) {
+         DEBUG_LOG("%s: presenting display:%" PRIu32 " with %d layers", __FUNCTION__, displayId,
+                   static_cast<int>(layers.size()));
+ 
+@@ -726,6 +847,17 @@ HWC3::Error HostFrameComposer::presentDisplay(
+         ALOGV("%s fallback to post, returns outRetireFence %d", __FUNCTION__,
+               outDisplayFence->get());
+     }
++    if (p0SkipCandidate) {
++        if (displayInfo.skipStreak > 0) {
++            ALOGI("[p0-hwc-skip] display=%" PRIu32 " resume after skip_streak=%" PRIu64
++                  " present_total=%" PRIu64,
++                  displayId, displayInfo.skipStreak, displayInfo.presentTotal);
++            displayInfo.skipStreak = 0;
++        }
++        displayInfo.lastPresentHash = p0FrameHash;
++        displayInfo.hasLastPresentHash = true;
++    }
++
+     compositionResult->markAsInUse(outDisplayFence->ok()
+                                        ? ::android::base::unique_fd(dup(*outDisplayFence))
+                                        : ::android::base::unique_fd());
+@@ -747,7 +879,50 @@ void HostFrameComposer::post(HostConnection* hostCon, ExtendedRCEncoderContext*
+ HWC3::Error HostFrameComposer::onActiveConfigChange(Display* display) {
+     const uint32_t displayId = static_cast<uint32_t>(display->getId());
+     DEBUG_LOG("%s: display:%" PRIu32, __FUNCTION__, displayId);
+-    HWC3::Error error = createHostComposerDisplayInfo(display, displayId);
++
++    uint32_t hostDisplayId = displayId;
++    auto infoIt = mDisplayInfos.find(displayId);
++    if (infoIt != mDisplayInfos.end()) {
++        hostDisplayId = infoIt->second.hostDisplayId;
++    }
++
++    int32_t displayConfigId = 0;
++    int32_t displayWidth = 0;
++    int32_t displayHeight = 0;
++    int32_t displayDpiX = 0;
++    HWC3::Error error = display->getActiveConfig(&displayConfigId);
++    if (error == HWC3::Error::None) {
++        error = display->getDisplayAttribute(displayConfigId, DisplayAttribute::WIDTH,
++                                             &displayWidth);
++    }
++    if (error == HWC3::Error::None) {
++        error = display->getDisplayAttribute(displayConfigId, DisplayAttribute::HEIGHT,
++                                             &displayHeight);
++    }
++    if (error == HWC3::Error::None) {
++        error = display->getDisplayAttribute(displayConfigId, DisplayAttribute::DPI_X, &displayDpiX);
++    }
++    if (error != HWC3::Error::None) {
++        ALOGE("%s: display:%" PRIu32 " failed to query active config", __FUNCTION__, displayId);
++        return error;
++    }
++
++    if (!mIsMinigbm && infoIt != mDisplayInfos.end()) {
++        DEFINE_AND_VALIDATE_HOST_CONNECTION
++        hostCon->lock();
++        if (rcEnc->rcSetDisplayPoseDpi(rcEnc, hostDisplayId, -1, -1,
++                                       static_cast<uint32_t>(displayWidth),
++                                       static_cast<uint32_t>(displayHeight),
++                                       static_cast<uint32_t>(displayDpiX / 1000))) {
++            ALOGE("%s: host failed to resize display:%" PRIu32 " host:%" PRIu32, __FUNCTION__,
++                  displayId, hostDisplayId);
++            hostCon->unlock();
++            return HWC3::Error::NoResources;
++        }
++        hostCon->unlock();
++    }
++
++    error = createHostComposerDisplayInfo(display, hostDisplayId);
+     if (error != HWC3::Error::None) {
+         ALOGE("%s failed to update host info for display:%" PRIu32, __FUNCTION__, displayId);
+         return error;
+diff --git a/system/hwc3/HostFrameComposer.h b/system/hwc3/HostFrameComposer.h
+index 79d9878..b90feff 100644
+--- a/system/hwc3/HostFrameComposer.h
++++ b/system/hwc3/HostFrameComposer.h
+@@ -86,6 +86,12 @@ class HostFrameComposer : public FrameComposer {
+         std::unique_ptr<DrmSwapchain> swapchain = {};
+         // Drm info for the displays client target buffer.
+         std::shared_ptr<DrmBuffer> clientTargetDrmBuffer;
++        // P0: skip unchanged frames for static displays (hostCompositionV2 only).
++        uint64_t lastPresentHash = 0;
++        bool hasLastPresentHash = false;
++        uint64_t skipTotal = 0;
++        uint64_t skipStreak = 0;
++        uint64_t presentTotal = 0;
+     };
+ 
+     std::unique_ptr<gfxstream::SyncHelper> mSyncHelper = nullptr;
