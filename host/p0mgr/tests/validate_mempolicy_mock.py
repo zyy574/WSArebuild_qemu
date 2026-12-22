@@ -4,6 +4,8 @@
   S1 智能管理关窗：drop_caches -> 独立 FPR（不再因 guest MemAvailable 压力做完整回收）
   S2 智能管理 + 宿主低内存（P0MGR_HOST_LOW_MB 强制触发）：进入宿主低内存压力 -> 触发完整回收
   S3 最小化内存占用关窗：drop_caches -> FPR 合并进完整回收（不单独发 FPR）
+  S4 智能管理 reconcile-exit（应用内退出/返回键/被杀）：同样触发 drop_caches + 独立 FPR
+  S5 最小化内存占用 reconcile-exit：同样触发 drop_caches + 合并 FPR 的完整回收
 
 用法： python tests/validate_mempolicy_mock.py
 """
@@ -217,9 +219,58 @@ def run_s3():
         r.stop()
 
 
+def run_s4():
+    r = Runner('smart_exit', (17350, 17351, 17352), 'smart', {
+        'P0MGR_EXIT_SILENT_MS': '600',
+        'P0MGR_FPR_WAIT_MS': '100',
+    })
+    try:
+        if not r.start():
+            return False, 'attach_not_ready'
+        subprocess.run([EXE, '--launch', 'com.demo.alpha'], env=r.env, capture_output=True, timeout=30)
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=Live'), 20, 'alpha live'):
+            return False, 'launch'
+        lm = len(r.logtext())
+        # guest back/in-app exit/crash path: alpha leaves disp2, launcher becomes top
+        r.mockctl('settop', disp=0, pkg='com.android.launcher3')
+        r.mockctl('cleartop', disp=2)
+        ok_close = r.wait(lambda: r.log_has(r'ACT close pkg=com\.demo\.alpha .*reason=reconcile-exit', since=lm), 8, 'reconcile close')
+        ok_drop = r.wait(lambda: r.log_has(r'DROPCACHE run ok=1', since=lm), 8, 'drop')
+        ok_trig = r.wait(lambda: r.log_has(r'FPR trigger reason=close-smart policy=smart', since=lm), 8, 'fpr trigger')
+        tail = r.logtext()[lm:]
+        no_reclaim = re.search(r'RECLAIM (trigger|start) reason=close', tail) is None
+        ok = ok_close and ok_drop and ok_trig and no_reclaim
+        return ok, 'close=%s drop=%s trig=%s no_close_reclaim=%s' % (ok_close, ok_drop, ok_trig, no_reclaim)
+    finally:
+        r.stop()
+
+
+def run_s5():
+    r = Runner('min_exit', (17360, 17361, 17362), 'minimize', {
+        'P0MGR_EXIT_SILENT_MS': '600',
+    })
+    try:
+        if not r.start():
+            return False, 'attach_not_ready'
+        subprocess.run([EXE, '--launch', 'com.demo.alpha'], env=r.env, capture_output=True, timeout=30)
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=Live'), 20, 'alpha live'):
+            return False, 'launch'
+        lm = len(r.logtext())
+        r.mockctl('settop', disp=0, pkg='com.android.launcher3')
+        r.mockctl('cleartop', disp=2)
+        ok_close = r.wait(lambda: r.log_has(r'ACT close pkg=com\.demo\.alpha .*reason=reconcile-exit', since=lm), 8, 'reconcile close')
+        ok_drop = r.wait(lambda: r.log_has(r'DROPCACHE run ok=1', since=lm), 8, 'drop')
+        ok_trig = r.wait(lambda: r.log_has(r'RECLAIM trigger reason=close-minimize policy=minimize', since=lm), 8, 'reclaim trigger')
+        ok = ok_close and ok_drop and ok_trig
+        return ok, 'close=%s drop=%s reclaim_trigger=%s' % (ok_close, ok_drop, ok_trig)
+    finally:
+        r.stop()
+
+
 def main():
     all_ok = True
-    for name, fn in (('S1_smart_close', run_s1), ('S2_smart_host_low', run_s2), ('S3_minimize_close', run_s3)):
+    for name, fn in (('S1_smart_close', run_s1), ('S2_smart_host_low', run_s2), ('S3_minimize_close', run_s3),
+                     ('S4_smart_reconcile_exit', run_s4), ('S5_minimize_reconcile_exit', run_s5)):
         try:
             ok, detail = fn()
         except Exception as ex:

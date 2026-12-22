@@ -364,6 +364,7 @@ bool Engine::Start(HWND ui) {
     freezeMask_ = LoadFreezeMaskSetting();
     vmConfig_ = LoadVmConfig();
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
+    Logf("BALLOON env=%s", EnvStr("P0_BALLOON", "(unset)").c_str());
     Logf("SETTINGS freezeMask=%d (env=%s)", freezeMask_ ? 1 : 0, EnvStr("P0MGR_FREEZE_MASK", "").c_str());
     Logf("SETTINGS vm maxMemMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
          vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
@@ -530,13 +531,18 @@ void Engine::ApplyVmConfigAtBoot() {
     SetEnvironmentVariableW(L"P0_ZRAM_ALG", Utf8ToWide(c.zramAlg).c_str());
     SetEnvironmentVariableW(L"P0_MEM_POLICY", Utf8ToWide(MemPolicyName(c.memPolicy)).c_str());
     SetEnvironmentVariableW(L"P0_GFX_VULKAN", c.vulkanEnabled ? L"1" : L"0");
-    /* 内存优化（virtio-balloon / free-page-reporting）默认仍关闭：
-       - WoA(ARM64) WHPX：开启后启动约 16 秒触发 whpx-all.c data abort 断言崩溃；
-       - x64：开启后冷启显著变慢（历史 73–140s，关闭时约 34s），且退出阶段有断言。
-       这里默认清掉继承环境里的 P0_BALLOON，避免父进程残留导致重新启用；
-       P0MGR_BALLOON=1 时显式注入 P0_BALLOON=1（稳定性验证后按平台启用用）。
-       FPR / RECLAIM 动作都会先探测 QMP balloon，缺失时日志给出明确 skip 原因。 */
-    if (EnvStr("P0MGR_BALLOON", "0") == "1") {
+    /* 内存优化（virtio-balloon / free-page-reporting）：
+       - ARM64：WHPX recommit 修复后 balloon/FPR 已稳定可用，默认开启，否则
+         普通启动路径下 FPR/RECLAIM 都会因 balloon_absent 跳过，关窗回收名存实亡；
+       - x64：仍默认关闭（开启后冷启 73-140s 且退出有断言），需要时 P0MGR_BALLOON=1。
+       这里清掉父进程残留的 P0_BALLOON，再按平台默认/显式覆盖注入，避免外部环境
+       意外影响 x64 冷启。FPR / RECLAIM 仍会先探测 QMP balloon 并记录 skip 原因。 */
+#if defined(_M_ARM64) || defined(__aarch64__)
+    const char* balloonDefault = "1";
+#else
+    const char* balloonDefault = "0";
+#endif
+    if (EnvStr("P0MGR_BALLOON", balloonDefault) == "1") {
         SetEnvironmentVariableW(L"P0_BALLOON", L"1");
     } else {
         SetEnvironmentVariableW(L"P0_BALLOON", nullptr);
@@ -3365,9 +3371,11 @@ void Engine::DoClose(const std::string& pkg, const char* reason) {
         ResetDisplayLogicalSize(disp);
     }
     ForceStopPkg(pkg);
-    /* D is triggered only by a user-closed app window (TaskKind::Close
-     * passes reason="user"), timed after force-stop has completed. */
-    if (reason && strcmp(reason, "user") == 0) ScheduleDropCache(pkg);
+    /* Every real task-finished path reclaims after force-stop: host titlebar X /
+     * manager stop pass reason="user"; guest back, in-app exit and crash/kill
+     * all arrive through reconcile-exit. Previously only "user" armed the timer,
+     * so closing an app via its own back/exit left host memory untouched. */
+    if (reason) ScheduleDropCache(pkg);
     if (disp >= 0) {
         ctl_.ClearApp(pkg, disp);
     }
