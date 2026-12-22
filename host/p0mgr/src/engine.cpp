@@ -531,17 +531,12 @@ void Engine::ApplyVmConfigAtBoot() {
     SetEnvironmentVariableW(L"P0_ZRAM_ALG", Utf8ToWide(c.zramAlg).c_str());
     SetEnvironmentVariableW(L"P0_MEM_POLICY", Utf8ToWide(MemPolicyName(c.memPolicy)).c_str());
     SetEnvironmentVariableW(L"P0_GFX_VULKAN", c.vulkanEnabled ? L"1" : L"0");
-    /* 内存优化（virtio-balloon / free-page-reporting）：
-       - ARM64：WHPX recommit 修复后 balloon/FPR 已稳定可用，默认开启，否则
-         普通启动路径下 FPR/RECLAIM 都会因 balloon_absent 跳过，关窗回收名存实亡；
-       - x64：仍默认关闭（开启后冷启 73-140s 且退出有断言），需要时 P0MGR_BALLOON=1。
-       这里清掉父进程残留的 P0_BALLOON，再按平台默认/显式覆盖注入，避免外部环境
-       意外影响 x64 冷启。FPR / RECLAIM 仍会先探测 QMP balloon 并记录 skip 原因。 */
-#if defined(_M_ARM64) || defined(__aarch64__)
+    /* 内存优化（virtio-balloon / free-page-reporting）：ARM64 与 x64 均默认开启
+       （2026-12-23 用户要求 x64 与 ARM 保持一致；否则普通启动路径下 FPR/RECLAIM
+       都会因 balloon 缺失跳过，关窗回收名存实亡）。这里清掉父进程残留的
+       P0_BALLOON，再按默认/显式覆盖注入；P0MGR_BALLOON=0 可为 x64 恢复关闭，
+       避免外部环境意外影响冷启。FPR / RECLAIM 仍会先探测 QMP balloon 并记录 skip 原因。 */
     const char* balloonDefault = "1";
-#else
-    const char* balloonDefault = "0";
-#endif
     if (EnvStr("P0MGR_BALLOON", balloonDefault) == "1") {
         SetEnvironmentVariableW(L"P0_BALLOON", L"1");
     } else {
