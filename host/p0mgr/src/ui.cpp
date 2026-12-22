@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <malloc.h>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -89,9 +91,8 @@ ID3D11DeviceContext* g_ctx = nullptr;
 ID3D11DeviceContext1* g_ctx1 = nullptr;
 IDXGISwapChain* g_swap = nullptr;
 IDXGISwapChain1* g_swap1 = nullptr;
-ID3D11RenderTargetView* g_rtv = nullptr;    // 持久场景纹理的 RTV（局部重绘画在这上面）
-ID3D11Texture2D* g_sceneTex = nullptr;      // 持久场景纹理：保留全窗内容，只更新脏矩形
-UINT g_sceneW = 0, g_sceneH = 0;
+ID3D11RenderTargetView* g_rtv = nullptr;    // 后台缓冲 RTV（FLIP_SEQUENTIAL 保留内容，局部重绘直接画在它上面）
+UINT g_sceneW = 0, g_sceneH = 0;            // 后台缓冲尺寸（沿用旧名，供布局/裁剪使用）
 bool g_swapFlip = false;                    // FLIP_SEQUENTIAL swapchain（支持脏矩形 Present1）
 bool g_dirtyPresent = false;                // Present1 脏矩形是否可用（失败自动降级全量 Present）
 bool g_backendReady = false;
@@ -111,11 +112,37 @@ Palette g_pal;
 struct UiApp {
     std::string pkg;
     std::string label;
-    ID3D11ShaderResourceView* icon = nullptr;
+};
+
+struct IconEntry {
+    ID3D11ShaderResourceView* srv = nullptr;
+    uint64_t lastFrame = 0;
 };
 
 std::vector<UiApp> g_apps;
-std::map<std::string, ID3D11ShaderResourceView*> g_iconCache;
+std::map<std::string, IconEntry> g_iconCache;
+uint64_t g_uiFrameSerial = 0;
+const size_t kIconCacheMax = 24;  // 图标缓存上限（24×64²≈0.4MB @200%），只保留当前帧用到/最近用过的图标
+
+// 字形集合：常用 2500 字 + 源码字 + 动态文本补字（目录标签/toast/错误/安装路径与输出）
+std::set<unsigned int> g_baseGlyphs;     // 基础范围查表（只建一次）
+bool g_baseGlyphsReady = false;
+std::set<unsigned int> g_dynGlyphs;      // 基础范围之外的动态码点（BMP）
+bool g_fontsNeedRebuild = false;
+uint64_t g_fontRebuildAtMs = 0;
+uint64_t g_lastFontRebuildMs = 0;
+
+// 动画限帧：转圈（停止/重启实例）与安装 APK 加载圈统一 15fps
+const uint64_t kAnimFrameIntervalMs = 67;  // 1000/15 ≈ 66.7ms
+uint64_t g_animNextFrameMs = 0;
+bool g_animForceFull = false;              // 动画限帧期间攒下的整帧刷新请求（状态变化），到帧槽再画
+HANDLE g_animWaitTimer = nullptr;  // 高精度可等待定时器：动画帧槽精准 15fps（普通 MsgWait 超时按 15.6ms 取整会掉到 ~13fps）
+RECT g_installModalRect = {0, 0, 0, 0};
+bool g_installRectValid = false;
+RECT g_installSpinRect = {0, 0, 0, 0};      // 安装模态加载圈动画脏矩形（仅右上角加载圈区域）
+bool g_installSpinRectValid = false;
+RECT g_spinnerDirtyRect = {0, 0, 0, 0};     // 实例按钮转圈动画脏矩形（仅忙碌按钮区域）
+bool g_spinnerRectValid = false;
 std::string g_selectedPkg;
 std::string g_ctxPkg;
 bool g_appsDirty = true;
@@ -475,7 +502,16 @@ void OnTouchMessage(HWND h, WPARAM w, LPARAM l) {
     g_uiDirty = true;
 }
 
-// ---------------- 图标纹理（WIC 解码 PNG -> DX11 SRV） ----------------
+// ---------------- 图标纹理（WIC 解码 PNG -> 缩小到显示尺寸 -> DX11 SRV） ----------------
+// 图标显示尺寸约 28*s px（200% 为 56px）；按显示尺寸下采样解码（32/64/128…），
+// 不再为 56px 显示保留 256×256 RGBA（0.25MB/个 → 64² 约 0.016MB/个）。
+int IconDecodeSize() {
+    const int need = (int)std::ceil(28.0f * g_scale);
+    int px = 16;
+    while (px < need && px < 256) px <<= 1;
+    return px;
+}
+
 ID3D11ShaderResourceView* LoadPngTexture(const std::wstring& path) {
     if (!g_dev || !FileExists(path)) return nullptr;
     static IWICImagingFactory* s_fac = nullptr;
@@ -485,47 +521,154 @@ ID3D11ShaderResourceView* LoadPngTexture(const std::wstring& path) {
     }
     IWICBitmapDecoder* dec = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
     IWICFormatConverter* conv = nullptr;
     ID3D11ShaderResourceView* out = nullptr;
     if (SUCCEEDED(s_fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                                                    WICDecodeMetadataCacheOnLoad, &dec)) &&
-        dec && SUCCEEDED(dec->GetFrame(0, &frame)) && frame &&
-        SUCCEEDED(s_fac->CreateFormatConverter(&conv)) && conv &&
-        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
-                                   WICBitmapPaletteTypeCustom))) {
-        UINT w = 0, h = 0;
-        if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 1024 && h <= 1024) {
-            std::vector<unsigned char> px((size_t)w * h * 4);
-            if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
-                for (size_t i = 0; i + 3 < px.size(); i += 4) {
-                    unsigned char b = px[i];
-                    px[i] = px[i + 2];
-                    px[i + 2] = b;
+        dec && SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+        IWICBitmapSource* src = frame;
+        UINT ow = 0, oh = 0;
+        if (SUCCEEDED(frame->GetSize(&ow, &oh)) && ow > 0 && oh > 0) {
+            const UINT maxDim = ow > oh ? ow : oh;
+            const int target = IconDecodeSize();
+            if ((int)maxDim > target) {
+                const double k = (double)target / (double)maxDim;
+                const UINT dw = (UINT)std::max(1L, std::lround((double)ow * k));
+                const UINT dh = (UINT)std::max(1L, std::lround((double)oh * k));
+                if (SUCCEEDED(s_fac->CreateBitmapScaler(&scaler)) && scaler &&
+                    SUCCEEDED(scaler->Initialize(frame, dw, dh, WICBitmapInterpolationModeFant))) {
+                    src = scaler;
                 }
-                D3D11_TEXTURE2D_DESC td{};
-                td.Width = w;
-                td.Height = h;
-                td.MipLevels = 1;
-                td.ArraySize = 1;
-                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                td.SampleDesc.Count = 1;
-                td.Usage = D3D11_USAGE_IMMUTABLE;
-                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                D3D11_SUBRESOURCE_DATA sd{};
-                sd.pSysMem = px.data();
-                sd.SysMemPitch = w * 4;
-                ID3D11Texture2D* tex = nullptr;
-                if (SUCCEEDED(g_dev->CreateTexture2D(&td, &sd, &tex)) && tex) {
-                    g_dev->CreateShaderResourceView(tex, nullptr, &out);
-                    tex->Release();
+            }
+        }
+        if (SUCCEEDED(s_fac->CreateFormatConverter(&conv)) && conv &&
+            SUCCEEDED(conv->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                       WICBitmapPaletteTypeCustom))) {
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 1024 && h <= 1024) {
+                std::vector<unsigned char> px((size_t)w * h * 4);
+                if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
+                    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+                        unsigned char b = px[i];
+                        px[i] = px[i + 2];
+                        px[i + 2] = b;
+                    }
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = w;
+                    td.Height = h;
+                    td.MipLevels = 1;
+                    td.ArraySize = 1;
+                    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_IMMUTABLE;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA sd{};
+                    sd.pSysMem = px.data();
+                    sd.SysMemPitch = w * 4;
+                    ID3D11Texture2D* tex = nullptr;
+                    if (SUCCEEDED(g_dev->CreateTexture2D(&td, &sd, &tex)) && tex) {
+                        g_dev->CreateShaderResourceView(tex, nullptr, &out);
+                        tex->Release();
+                    }
                 }
             }
         }
     }
     if (conv) conv->Release();
+    if (scaler) scaler->Release();
     if (frame) frame->Release();
     if (dec) dec->Release();
     return out;
+}
+
+// 基础字形集合（常用 2500 字 + 源码非 ASCII 字）查表；用于判断动态字符是否真的新增
+void BuildBaseGlyphLookup() {
+    if (g_baseGlyphsReady) return;
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImFontGlyphRangesBuilder rb;
+    rb.AddRanges(atlas->GetGlyphRangesChineseSimplifiedCommon());
+    rb.AddText(kP0UiExtraGlyphs);
+    static ImVector<ImWchar> r;
+    r.clear();
+    rb.BuildRanges(&r);
+    for (int i = 0; i + 1 < r.Size; i += 2) {
+        for (unsigned int c = (unsigned int)r[i]; c != 0 && c <= (unsigned int)r[i + 1]; ++c)
+            g_baseGlyphs.insert(c);
+    }
+    g_baseGlyphsReady = true;
+}
+
+// 把文本里的 BMP 码点加入动态字形集合；有新字则安排一次图集重建（≤800ms 节流，避免安装日志流式输出反复重建）
+void EnsureDynamicGlyphs(const std::string& text) {
+    if (text.empty()) return;
+    BuildBaseGlyphLookup();
+    bool added = false;
+    const unsigned char* p = (const unsigned char*)text.data();
+    const size_t n = text.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned int c0 = p[i];
+        if (c0 < 0x80) { ++i; continue; }
+        unsigned int cp = 0;
+        int extra = 0;
+        if ((c0 & 0xE0) == 0xC0) { cp = c0 & 0x1F; extra = 1; }
+        else if ((c0 & 0xF0) == 0xE0) { cp = c0 & 0x0F; extra = 2; }
+        else if ((c0 & 0xF8) == 0xF0) { cp = c0 & 0x07; extra = 3; }
+        else { ++i; continue; }
+        if (i + (size_t)extra >= n) break;
+        bool ok = true;
+        for (int k = 1; k <= extra; ++k) {
+            const unsigned char cc = p[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { ++i; continue; }
+        i += (size_t)extra + 1;
+        if (cp < 0x80 || cp > 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF)) continue;  // 非 BMP 不进 16 位 ImWchar
+        if (g_baseGlyphs.find(cp) != g_baseGlyphs.end()) continue;
+        if (g_dynGlyphs.insert(cp).second) added = true;
+    }
+    if (added) {
+        g_fontsNeedRebuild = true;
+        const uint64_t now = NowMs();
+        uint64_t at = now;
+        if (g_lastFontRebuildMs != 0 && now < g_lastFontRebuildMs + 800)
+            at = g_lastFontRebuildMs + 800;
+        g_fontRebuildAtMs = at;
+    }
+}
+
+void ClearIconCache() {
+    for (auto& kv : g_iconCache) {
+        if (kv.second.srv) kv.second.srv->Release();
+    }
+    g_iconCache.clear();
+}
+
+// 按需图标缓存：滚动到哪行才加载哪行图标，LRU 上限 kIconCacheMax，RefreshApps 再清已下架包
+ID3D11ShaderResourceView* IconForPkg(const std::string& pkg) {
+    auto it = g_iconCache.find(pkg);
+    if (it == g_iconCache.end()) {
+        ID3D11ShaderResourceView* tex = LoadPngTexture(CatalogStore::PngPath(pkg));
+        IconEntry e;
+        e.srv = tex;
+        e.lastFrame = g_uiFrameSerial;
+        it = g_iconCache.emplace(pkg, e).first;
+    } else {
+        it->second.lastFrame = g_uiFrameSerial;
+    }
+    while (g_iconCache.size() > kIconCacheMax) {
+        auto victim = g_iconCache.end();
+        for (auto e = g_iconCache.begin(); e != g_iconCache.end(); ++e) {
+            if (e->second.lastFrame == g_uiFrameSerial) continue;  // 本帧还被绘制命令引用，不能释放
+            if (victim == g_iconCache.end() || e->second.lastFrame < victim->second.lastFrame) victim = e;
+        }
+        if (victim == g_iconCache.end()) break;
+        if (victim->second.srv) victim->second.srv->Release();
+        g_iconCache.erase(victim);
+    }
+    return it->second.srv;
 }
 
 void RefreshApps() {
@@ -533,19 +676,24 @@ void RefreshApps() {
     auto apps = g_eng->Apps();
     std::vector<UiApp> out;
     out.reserve(apps.size());
+    std::set<std::string> active;
     for (auto& a : apps) {
         UiApp u;
         u.pkg = a.pkg;
         u.label = a.label;
-        auto it = g_iconCache.find(a.pkg);
-        if (it == g_iconCache.end()) {
-            ID3D11ShaderResourceView* tex = LoadPngTexture(CatalogStore::PngPath(a.pkg));
-            it = g_iconCache.emplace(a.pkg, tex).first;
-        }
-        u.icon = it->second;
+        EnsureDynamicGlyphs(a.label);  // 应用名（新装/改名的中文标签）动态补字
+        active.insert(a.pkg);
         out.push_back(std::move(u));
     }
     g_apps = std::move(out);
+    for (auto it = g_iconCache.begin(); it != g_iconCache.end();) {
+        if (!active.count(it->first)) {  // 已不在目录中的包，释放 SRV 并从缓存移除
+            if (it->second.srv) it->second.srv->Release();
+            it = g_iconCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
     if (!g_selectedPkg.empty()) {
         bool found = false;
         for (auto& a : g_apps)
@@ -574,6 +722,7 @@ void DoStopPkg(const std::string& pkg) {
 }
 
 void ShowToast(const std::string& msg) {
+    EnsureDynamicGlyphs(msg);
     g_toast = msg;
     g_toastUntil = ImGui::GetTime() + 6.0;
     g_toastWallUntilMs = NowMs() + 6000;  // 到点唤醒重绘一次让 toast 消失
@@ -581,6 +730,7 @@ void ShowToast(const std::string& msg) {
 }
 
 void ShowError(const std::string& msg) {
+    EnsureDynamicGlyphs(msg);
     g_errorText = msg;
     g_errorScrollTop = true;
     g_errorCopied = false;
@@ -699,11 +849,16 @@ void ApplyStyleAndFonts(bool rebuildFonts) {
         io.Fonts->Clear();
         const char* bodyPath =
             FileExists(L"C:\\Windows\\Fonts\\msyh.ttc") ? "C:\\Windows\\Fonts\\msyh.ttc" : "C:\\Windows\\Fonts\\simsun.ttc";
-        // 常用 2500 字缺少“哔/哩”等应用名用字：正文字体改用完整 CJK 范围，避免目录/APK 名渲染缺字。
+        // 正文 = 常用 2500 字 + 源码非 ASCII 字 + 动态补字（目录标签/toast/错误/安装路径与输出）：
+        // 不再烘焙完整 CJK 21631 字（200% 下 4096×8192/128MB）；常用字兜底 99%+，动态补“哔/哩”等
+        // 应用名用字与运行期任意文本，目录/文本变化时重建图集（见 EnsureDynamicGlyphs / 主循环）。
         ImFontGlyphRangesBuilder bodyRb;
-        bodyRb.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+        bodyRb.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
         bodyRb.AddText(kP0UiExtraGlyphs);
+        for (unsigned int cp : g_dynGlyphs)
+            if (cp > 0x7F && cp <= 0xFFFF) bodyRb.AddChar((ImWchar)cp);
         static ImVector<ImWchar> bodyRanges;
+        bodyRanges.clear();
         bodyRb.BuildRanges(&bodyRanges);
         g_fontBody = io.Fonts->AddFontFromFileTTF(bodyPath, 15.5f * s, nullptr, bodyRanges.Data);
         if (!g_fontBody) g_fontBody = io.Fonts->AddFontDefault();
@@ -720,52 +875,59 @@ void ApplyStyleAndFonts(bool rebuildFonts) {
         if (!g_fontBold) g_fontBold = g_fontBody;
         io.FontDefault = g_fontBody;
         io.Fonts->Build();
-        if (g_backendReady && g_dev) ImGui_ImplDX11_InvalidateDeviceObjects();
+        // TTF 原文件缓冲（msyh.ttc+msyhbd.ttc≈36MB）只在 Build 时用，保留会长期占私有 WS ~35MB；
+        // 释放输入数据（字形/图集/字体对象保留）；下次重建字体前 ApplyStyleAndFonts 会重新加载。
+        io.Fonts->ClearInputData();
+        g_lastFontRebuildMs = NowMs();
+        if (g_backendReady && g_dev) {
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            // 立即解开上下文/管线对旧字体纹理的引用再重建，否则每次重建旧 32MB 图集纹理滞留（实测 +32MB/次）
+            if (g_ctx) {
+                g_ctx->ClearState();
+                g_ctx->Flush();
+            }
+        }
     }
 }
 
 // ---------------- D3D11 ----------------
-// 持久场景纹理：所有 ImGui 绘制先落到它上面；局部刷新时只更新脏矩形，
-// 再拷贝到后台缓冲。这样动画/时钟只填充几块小区域，不再每帧全屏重绘。
+// FLIP_SEQUENTIAL 后台缓冲内容跨 Present 保留：局部刷新直接在后台缓冲上 Clear 脏矩形/裁剪绘制，
+// Present1 只提交脏矩形；不再额外分配/拷贝全窗场景纹理（200% 下省 ~9.3MB 显存与每帧拷贝）。
+// 若环境只能回退 DISCARD（后台缓冲不保留），则每帧整帧重绘（见主循环 g_dirtyPresent）。
 void CreateRenderTarget() {
     if (!g_swap || !g_dev) return;
-    ID3D11Texture2D* bb = nullptr;
-    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return;
-    D3D11_TEXTURE2D_DESC bd{};
-    bb->GetDesc(&bd);
-    bb->Release();
-    g_sceneW = bd.Width;
-    g_sceneH = bd.Height;
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = bd.Width;
-    td.Height = bd.Height;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = bd.Format;
-    td.SampleDesc.Count = 1;
-    td.SampleDesc.Quality = 0;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &g_sceneTex)) || !g_sceneTex) return;
-    if (FAILED(g_dev->CreateRenderTargetView(g_sceneTex, nullptr, &g_rtv))) return;
-}
-
-void CleanupRenderTarget() {
     if (g_rtv) {
         g_rtv->Release();
         g_rtv = nullptr;
     }
-    if (g_sceneTex) {
-        g_sceneTex->Release();
-        g_sceneTex = nullptr;
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return;
+    D3D11_TEXTURE2D_DESC bd{};
+    bb->GetDesc(&bd);
+    g_sceneW = bd.Width;
+    g_sceneH = bd.Height;
+    if (FAILED(g_dev->CreateRenderTargetView(bb, nullptr, &g_rtv))) g_rtv = nullptr;
+    bb->Release();
+}
+
+void CleanupRenderTarget() {
+    // 先解绑并 Flush，确保 ResizeBuffers 前运行时不持有后台缓冲引用
+    if (g_ctx) {
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        g_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        g_ctx->Flush();
+    }
+    if (g_rtv) {
+        g_rtv->Release();
+        g_rtv = nullptr;
     }
     g_sceneW = 0;
     g_sceneH = 0;
 }
 
 bool CreateDeviceD3D(HWND hWnd) {
-    // 优先 FLIP_SEQUENTIAL（保留后台缓冲并支持 Present1 脏矩形局部呈现）；
-    // 老驱动/环境不支持时回退到 DISCARD，仍可局部渲染（退化为全量拷贝+Present）。
+    // 优先 FLIP_SEQUENTIAL（保留后台缓冲内容并支持 Present1 脏矩形局部呈现，直接在其上局部重绘）；
+    // 老驱动/环境不支持时回退到 DISCARD：后台缓冲不保留，退化为每帧整帧重绘+Present。
     bool created = false;
     bool flip = false;
     for (int attempt = 0; attempt < 2 && !created; ++attempt) {
@@ -814,7 +976,7 @@ bool CreateDeviceD3D(HWND hWnd) {
     Logf("UI D3D11 swapchain effect=%s present1=%d", flip ? "FLIP_SEQUENTIAL" : "DISCARD",
          g_dirtyPresent ? 1 : 0);
     CreateRenderTarget();
-    return g_rtv != nullptr && g_sceneTex != nullptr && g_sceneW != 0 && g_sceneH != 0;
+    return g_rtv != nullptr && g_sceneW != 0 && g_sceneH != 0;
 }
 
 void CleanupDeviceD3D() {
@@ -902,21 +1064,6 @@ static void RenderImGuiClippedToRects(ImDrawData* dd, const std::vector<RECT>& r
     for (ClipBackup& b : backup) b.cmd->ClipRect = b.clip;
 }
 
-static void CopySceneToBackBuffer(const std::vector<RECT>* dirtyRects) {
-    if (!g_swap || !g_ctx || !g_sceneTex) return;
-    ID3D11Texture2D* dst = nullptr;
-    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&dst))) || !dst) return;
-    if (!dirtyRects) {
-        g_ctx->CopyResource(dst, g_sceneTex);
-    } else {
-        for (const RECT& r : *dirtyRects) {
-            D3D11_BOX box{(UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1};
-            g_ctx->CopySubresourceRegion(dst, 0, (UINT)r.left, (UINT)r.top, 0, g_sceneTex, 0, &box);
-        }
-    }
-    dst->Release();
-}
-
 // ---------------- 绘制小件 ----------------
 void DrawPill(ImDrawList* dl, ImVec2 rightCenter, const char* text, ImU32 bg, ImU32 fg, float fontSize) {
     const float s = g_scale;
@@ -987,6 +1134,9 @@ bool InstanceButton(const char* label, const char* id, ImVec2 size, bool enabled
     const float x0 = p.x + (size.x - total) * 0.5f;
     const float cy = p.y + size.y * 0.5f;
     if (busy) {
+        g_spinnerDirtyRect = RECT{(LONG)std::floor(p.x - 2 * s), (LONG)std::floor(p.y - 2 * s),
+                                  (LONG)std::ceil(p.x + size.x + 2 * s), (LONG)std::ceil(p.y + size.y + 2 * s)};
+        g_spinnerRectValid = true;
         const ImVec2 c(x0 + sp * 0.5f, cy);
         const float r = 4.8f * s;
         const float th = 1.8f * s;
@@ -1173,7 +1323,9 @@ void RenderHome() {
             ImGui::PopID();
             if (rclick) ImGui::OpenPopup("##rowctx");  /* same ID scope as BeginPopup below */
 
+            const bool rowVisible = ImGui::IsRectVisible(rmin, ImVec2(rmin.x + rsz.x, rmin.y + rowH));
             const bool selected = (g_selectedPkg == a.pkg);
+            if (!rowVisible) continue;  // 离屏行不加载图标、不画文字/状态胶囊（滚动可见时才按需加载）
             if (selected) {
                 ldl->AddRectFilled(rmin, ImVec2(rmin.x + rsz.x, rmin.y + rowH), ToU32(WithA(g_pal.accent, 0.14f)),
                                    8 * s);
@@ -1185,8 +1337,9 @@ void RenderHome() {
             }
 
             const ImVec2 ipos(rmin.x + 12 * s, rmin.y + (rowH - iconSz) * 0.5f);
-            if (a.icon) {
-                ldl->AddImage((ImTextureID)(intptr_t)a.icon, ipos, ImVec2(ipos.x + iconSz, ipos.y + iconSz));
+            ID3D11ShaderResourceView* iconSrv = IconForPkg(a.pkg);  // 仅可见行按需加载 + LRU
+            if (iconSrv) {
+                ldl->AddImage((ImTextureID)(intptr_t)iconSrv, ipos, ImVec2(ipos.x + iconSz, ipos.y + iconSz));
             } else {
                 DrawFallbackIcon(ldl, ipos, iconSz, a);
             }
@@ -1512,10 +1665,15 @@ void RenderOptions() {
 
 // ---------------- 根 UI ----------------
 void RenderUi() {
+    ++g_uiFrameSerial;
+    g_installRectValid = false;
+    g_installSpinRectValid = false;
+    g_spinnerRectValid = false;
     if (g_appsDirty) {
         RefreshApps();
         g_appsDirty = false;
     }
+    if (g_errorOpen && !g_errorText.empty()) EnsureDynamicGlyphs(g_errorText);
     const float s = g_scale;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -1749,7 +1907,7 @@ void RenderUi() {
         ImGui::PopStyleVar(3);
     }
 
-    // APK 安装模态框：安装全程展示；运行中为滚动加载条 + 可滚动日志，结束后显示成功/失败与完整输出。
+    // APK 安装模态框：安装全程展示；运行中右上角加载圈 + 可滚动日志，结束后显示成功/失败与完整输出。
     if (g_installOpen && g_eng) {
         const InstallSnapshot inst = g_eng->GetInstallSnapshot();
         if (inst.state == InstallState::None) {
@@ -1768,20 +1926,47 @@ void RenderUi() {
             if (ImGui::BeginPopupModal("安装 APK", nullptr,
                                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
                                            ImGuiWindowFlags_NoMove)) {
+                {
+                    const ImVec2 mpos = ImGui::GetWindowPos();
+                    const ImVec2 msz = ImGui::GetWindowSize();
+                    g_installModalRect = RECT{(LONG)std::floor(mpos.x), (LONG)std::floor(mpos.y),
+                                              (LONG)std::ceil(mpos.x + msz.x), (LONG)std::ceil(mpos.y + msz.y)};
+                    g_installRectValid = true;
+                }
+                // 安装路径/状态/日志输出可能是任意中文（用户选的文件名、pm 报错），显示前动态补字
+                EnsureDynamicGlyphs(inst.apkPath);
+                EnsureDynamicGlyphs(inst.statusLine);
+                EnsureDynamicGlyphs(inst.output);
                 const bool running = inst.state == InstallState::Running;
                 const bool success = inst.state == InstallState::Success;
                 const bool failed = inst.state == InstallState::Failed;
                 const bool stateChanged = inst.state != g_installSeenState;
 
-                // 标题
+                // 标题（运行中在右侧空白处放加载圈；不再画进度条）
+                const ImVec2 titlePos = ImGui::GetCursorScreenPos();
+                const float contentRight = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
                 ImGui::PushFont(g_fontBold);
+                const float titleLineH = ImGui::GetTextLineHeight();
                 const char* heading = running ? "正在安装 APK…" : success ? "安装成功" : "安装失败";
                 const ImVec4 hcol = success ? g_pal.green : failed ? g_pal.red : g_pal.accent;
                 ImGui::TextColored(hcol, "%s", heading);
                 ImGui::PopFont();
+                if (running) {
+                    ImDrawList* sdl = ImGui::GetWindowDrawList();
+                    const float sr = 8.0f * s, sth = 2.0f * s;
+                    const ImVec2 sc(contentRight - sr - sth, titlePos.y + titleLineH * 0.5f);
+                    sdl->AddCircle(sc, sr, ToU32(WithA(g_pal.text, 0.16f)), 28, sth);
+                    const float sa0 = (float)(ImGui::GetTime() * 2.0 * 3.14159265358979323846 / 1.2);
+                    sdl->PathArcTo(sc, sr, sa0, sa0 + 4.0f, 24);
+                    sdl->PathStroke(ToU32(g_pal.accent), 0, sth);
+                    g_installSpinRect = RECT{(LONG)std::floor(sc.x - sr - sth - 2 * s), (LONG)std::floor(sc.y - sr - sth - 2 * s),
+                                             (LONG)std::ceil(sc.x + sr + sth + 2 * s), (LONG)std::ceil(sc.y + sr + sth + 2 * s)};
+                    g_installSpinRectValid = true;
+                }
 
                 // 状态行 + APK 路径
                 std::string status = inst.statusLine.empty() ? (running ? "正在安装…" : heading) : inst.statusLine;
+                EnsureDynamicGlyphs(status);
                 ImGui::TextUnformatted(status.c_str());
                 if (!inst.apkPath.empty()) {
                     ImGui::PushStyleColor(ImGuiCol_Text, g_pal.dim);
@@ -1792,33 +1977,6 @@ void RenderUi() {
                 }
                 ImGui::Spacing();
 
-                // 加载条：推送阶段为确定进度；等待/安装阶段为滚动加载条；结束显示满条
-                {
-                    const float barW = ImGui::GetContentRegionAvail().x;
-                    const float barH = 14.0f * s;
-                    const ImVec2 bp = ImGui::GetCursorScreenPos();
-                    ImDrawList* dlg = ImGui::GetWindowDrawList();
-                    const ImVec2 br(bp.x + barW, bp.y + barH);
-                    const float rounding = barH * 0.5f;
-                    dlg->AddRectFilled(bp, br, ToU32(WithA(g_pal.text, 0.10f)), rounding);
-                    dlg->PushClipRect(bp, br, true);
-                    const ImVec4 fillCol = success ? g_pal.green : failed ? g_pal.red : g_pal.accent;
-                    if (running && inst.progress < 0.0f) {
-                        // 滚动条：固定宽度滑块循环扫过，连续帧驱动。
-                        const float segW = barW * 0.30f;
-                        const float t = fmodf((float)ImGui::GetTime() * 0.55f, 1.0f);
-                        const float x0 = bp.x - segW + t * (barW + segW);
-                        dlg->AddRectFilled(ImVec2(x0, bp.y), ImVec2(x0 + segW, br.y), ToU32(fillCol), rounding);
-                    } else {
-                        float frac = inst.progress;
-                        if (frac < 0.0f) frac = 0.0f;
-                        if (frac > 1.0f) frac = 1.0f;
-                        if (frac > 0.0f)
-                            dlg->AddRectFilled(bp, ImVec2(bp.x + barW * frac, br.y), ToU32(fillCol), rounding);
-                    }
-                    dlg->PopClipRect();
-                    ImGui::Dummy(ImVec2(barW, barH));
-                }
                 ImGui::Spacing();
 
                 // 可滚动输出区
@@ -1954,6 +2112,47 @@ bool UiContinuousFrames(uint64_t nowMs) {
     return false;
 }
 
+// 交互连续帧（必须满速跟手）：触摸惯性、输入后短时连帧、按住控件/文本输入
+bool UiInteractiveFrames(uint64_t nowMs) {
+    if (g_touch.inertia) return true;
+    if (nowMs < g_forceFramesUntilMs) return true;
+    if (ImGui::IsAnyItemActive()) return true;
+    if (ImGui::GetIO().WantTextInput) return true;
+    return false;
+}
+
+// 等待动画帧槽到点或窗口消息到达（高精度定时器；失败退回 MsgWait）
+void WaitAnimSlotOrMessage(uint64_t targetMs) {
+    uint64_t now = NowMs();
+    if (now >= targetMs) return;
+    if (!g_animWaitTimer)
+        g_animWaitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    DWORD remain = (DWORD)(targetMs - now);
+    if (remain > 1000) remain = 1000;
+    if (g_animWaitTimer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -((LONGLONG)remain * 10000LL);
+        if (SetWaitableTimer(g_animWaitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            HANDLE hs[1] = {g_animWaitTimer};
+            MsgWaitForMultipleObjectsEx(1, hs, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            return;
+        }
+    }
+    MsgWaitForMultipleObjectsEx(0, nullptr, remain, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+}
+
+enum class UiAnimKind { None, Spinner, InstallBar };
+
+UiAnimKind UiAnimating() {
+    if (!g_eng) return UiAnimKind::None;
+    if (g_tab == 0) {
+        const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
+        if (snap.stopping || snap.restarting) return UiAnimKind::Spinner;
+    }
+    if (g_eng->GetInstallSnapshot().state == InstallState::Running) return UiAnimKind::InstallBar;
+    return UiAnimKind::None;
+}
+
 // ---------------- 窗口过程 ----------------
 LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_TOUCH) {
@@ -1994,6 +2193,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (nd >= 72 && nd != g_dpi) {
                 g_dpi = nd;
                 g_scale = (float)nd / 96.0f;
+                ClearIconCache();  // 图标按新 DPI 的显示尺寸重新下采样解码
                 ApplyStyleAndFonts(true);
             }
             return 0;
@@ -2008,6 +2208,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             std::wstring e = g_eng ? g_eng->ConsumeError() : L"未知错误";
             Logf("UI error: %s", WideToUtf8(e).c_str());
             g_errorText = WideToUtf8(e);
+            EnsureDynamicGlyphs(g_errorText);
             g_errorScrollTop = true;
             g_errorCopied = false;
             if (!g_testMode) g_errorPending = true;
@@ -2159,10 +2360,8 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     g_backendReady = false;
-    ApplyStyleAndFonts(true);
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
-    g_backendReady = true;
 
     // 单实例转发通道
     std::wstring selfPipe = Utf8ToWide(EnvStr("P0MGR_SELF_PIPE", "\\\\.\\pipe\\p0mgr"));
@@ -2172,6 +2371,14 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     }
 
     if (!eng->Start(hwnd)) Logf("ENGINE start failed");
+    // 目录缓存已在 Engine::Start 同步加载：先用缓存应用名做一次动态补字，再首次构建字体图集，避免首帧缺字
+    {
+        std::vector<CatalogApp> cachedApps = eng->Apps();
+        for (const auto& a : cachedApps) EnsureDynamicGlyphs(a.label);
+        g_fontsNeedRebuild = false;
+    }
+    ApplyStyleAndFonts(true);
+    g_backendReady = true;
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     LogLine("UI main window shown");
@@ -2202,6 +2409,11 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             continue;
         }
         const uint64_t now = NowMs();
+        if (g_fontsNeedRebuild && now >= g_fontRebuildAtMs) {
+            g_fontsNeedRebuild = false;
+            ApplyStyleAndFonts(true);  // 动态字形有新增：重建图集（下一帧上传新字体纹理）
+            g_uiDirty = true;
+        }
         bool frameFull = g_uiDirty;
         g_uiDirty = false;
         std::vector<RECT> frameRects;
@@ -2231,19 +2443,51 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             }
         }
         const bool continuous = UiContinuousFrames(now);
+        bool animHold = false;
         if (continuous) {
-            bool spinnerOnly = false;
-            if (g_eng && g_tab == 0 && g_cardRectValid) {
-                const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
-                const bool spinner = snap.stopping || snap.restarting;
-                const bool otherAnim = g_touch.inertia || g_touch.active || now < g_forceFramesUntilMs ||
-                                       ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput ||
-                                       g_eng->GetInstallSnapshot().state == InstallState::Running;
-                spinnerOnly = spinner && !otherAnim;
+            const bool interactive = UiInteractiveFrames(now);
+            const UiAnimKind anim = interactive ? UiAnimKind::None : UiAnimating();
+            if (anim != UiAnimKind::None) {
+                // 纯动画（转圈/安装加载圈）：严格 15fps。1s 轮询/消息引起的整帧或局部刷新也不提前出帧，
+                // 攒到帧槽一起画（ARM 200% 实测：若不攒，轮询多带 ~2fps，稳态 17.2fps 而非 15）。
+                if (frameFull) g_animForceFull = true;
+                if (now < g_animNextFrameMs) {
+                    animHold = true;  // 未到下一个 15fps 帧槽：挂起等消息/帧槽，不渲染
+                } else {
+                    g_animNextFrameMs = now + kAnimFrameIntervalMs;
+                    frameRects.clear();
+                    if (g_animForceFull) {
+                        g_animForceFull = false;
+                        frameFull = true;  // 期间有真实状态变化：本槽整帧重绘
+                    } else if (anim == UiAnimKind::Spinner) {
+                        if (g_spinnerRectValid)
+                            addPartial(g_spinnerDirtyRect);  // 停止/重启转圈：只重绘忙碌按钮区域
+                        else if (g_cardRectValid)
+                            addPartial(g_uiCardRect);
+                        else
+                            frameFull = true;
+                    } else if (anim == UiAnimKind::InstallBar) {
+                        if (g_installSpinRectValid)
+                            addPartial(g_installSpinRect);  // 安装加载圈：只重绘右上角加载圈区域
+                        else if (g_installRectValid)
+                            addPartial(g_installModalRect);
+                        else
+                            frameFull = true;
+                    } else {
+                        frameFull = true;
+                    }
+                }
+            } else {
+                g_animForceFull = false;
+                frameFull = true;  // 触摸惯性/输入连帧/按住控件/文本输入：满速跟手
             }
-            if (spinnerOnly) addPartial(g_uiCardRect);  // 停止/重启转圈只重绘实例卡片
-            else frameFull = true;
         }
+        if (animHold) {
+            WaitAnimSlotOrMessage(g_animNextFrameMs);
+            continue;
+        }
+        // DISCARD 或因驱动失败降级后，后台缓冲内容不跨 Present 保留：只能整帧重绘保证完整
+        if (!g_dirtyPresent) frameFull = true;
         std::vector<RECT> drawRects;
         if (!frameFull) {
             const RECT client{0, 0, (LONG)g_sceneW, (LONG)g_sceneH};
@@ -2280,7 +2524,6 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             if (frameFull) {
                 g_ctx->ClearRenderTargetView(g_rtv, clear);
                 ImGui_ImplDX11_RenderDrawData(dd);
-                CopySceneToBackBuffer(nullptr);
             } else {
                 if (g_ctx1) {
                     for (const RECT& r : drawRects) {
@@ -2289,7 +2532,11 @@ int RunGui(HINSTANCE inst, Engine* eng) {
                     }
                 }
                 RenderImGuiClippedToRects(dd, drawRects);
-                CopySceneToBackBuffer(&drawRects);
+            }
+            // 字体图集纹理已上传到 GPU 后释放 CPU 侧 Alpha8+RGBA32 副本（200% 下 160MB；DPI/字形重建后会再次执行）
+            if (ImGui::GetIO().Fonts->TexPixelsAlpha8 || ImGui::GetIO().Fonts->TexPixelsRGBA32) {
+                ImGui::GetIO().Fonts->ClearTexData();
+                _heapmin();  // 尽快把释放的字体像素内存还给系统（重建图集/DPI 变化后各一次）
             }
             if (!frameFull && g_swapFlip && g_swap1 && g_dirtyPresent) {
                 DXGI_PRESENT_PARAMETERS pp{};
@@ -2299,13 +2546,10 @@ int RunGui(HINSTANCE inst, Engine* eng) {
                 if (FAILED(hr)) {
                     Logf("UI Present1 dirty rects failed hr=0x%08lX; degrade to full present",
                          (unsigned long)hr);
-                    g_dirtyPresent = false;
-                    CopySceneToBackBuffer(nullptr);
+                    g_dirtyPresent = false;  // 后续帧强制整帧重绘（后台缓冲内容未必保留）
                     g_swap->Present(1, 0);
                 }
             } else {
-                // 无 FLIP_SEQUENTIAL 保留后台缓冲时：仍只局部渲染，但要全量拷贝场景纹理再 Present。
-                if (!frameFull) CopySceneToBackBuffer(nullptr);
                 g_swap->Present(1, 0);
             }
             ++g_frameCount;
@@ -2314,20 +2558,22 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         // 空闲：阻塞等消息或下一次 1s 轮询 / toast 到期，不空转不出帧
         uint64_t deadline = lastPollMs + 1000;
         if (g_toastWallUntilMs && g_toastWallUntilMs < deadline) deadline = g_toastWallUntilMs;
+        if (g_fontsNeedRebuild && g_fontRebuildAtMs < deadline) deadline = g_fontRebuildAtMs;
         uint64_t remain = deadline > now ? deadline - now : 1;
         if (remain > 1000) remain = 1000;
         MsgWaitForMultipleObjectsEx(0, nullptr, (DWORD)remain, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
+    if (g_animWaitTimer) {
+        CloseHandle(g_animWaitTimer);
+        g_animWaitTimer = nullptr;
+    }
     g_selfStop = true;
     g_selfSrv.Stop();
     if (g_selfThread.joinable()) g_selfThread.join();
     eng->Stop();
 
-    for (auto& kv : g_iconCache) {
-        if (kv.second) kv.second->Release();
-    }
-    g_iconCache.clear();
+    ClearIconCache();
     g_apps.clear();
     g_backendReady = false;
     ImGui_ImplDX11_Shutdown();

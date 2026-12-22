@@ -379,11 +379,15 @@ void LogLine(const std::string& s) {
     char head[64];
     snprintf(head, sizeof(head), "%02d-%02d %02d:%02d:%02d.%03d ", st.wMonth, st.wDay, st.wHour, st.wMinute,
              st.wSecond, st.wMilliseconds);
+    // 单次 fwrite 整行：GUI 与 --launch 转发进程会同时追加同一个日志文件，
+    // 分多次 fputs/fflush 会把一行拆开与别的进程交错（mock 验收曾因此偶发漏读 ACT 行）。
+    char line[4608];
+    int n = snprintf(line, sizeof(line), "%s%s\n", head, s.c_str());
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
     EnterCriticalSection(&g_logCs);
     if (g_logFp) {
-        fputs(head, g_logFp);
-        fputs(s.c_str(), g_logFp);
-        fputc('\n', g_logFp);
+        fwrite(line, 1, (size_t)n, g_logFp);
         fflush(g_logFp);
     }
     LeaveCriticalSection(&g_logCs);
