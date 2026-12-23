@@ -2847,7 +2847,7 @@ static void p0_paint_caption_ex(HWND frame, const wchar_t* title, const wchar_t*
     if (icon) DrawIconEx(dc, iconX, (capH - iconSz) / 2, icon, iconSz, iconSz, 0, nullptr, DI_NORMAL);
     /* title */
     {
-        HFONT f = CreateFontW(-MulDiv(15, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        HFONT f = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         HGDIOBJ of = SelectObject(dc, f);

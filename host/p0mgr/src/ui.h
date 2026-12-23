@@ -4,6 +4,11 @@
 
 #include "engine.h"
 
+// 主窗口 / 托盘（引擎消息 WM_APP+11..15 见 engine.h）
+#define WM_P0_SHOW (WM_APP + 16)
+#define WM_P0_TRAY (WM_APP + 17)
+#define WM_P0_EXIT_STOP_DONE (WM_APP + 18)
+
 namespace p0 {
 
 // 创建主窗并进入消息循环；返回退出码

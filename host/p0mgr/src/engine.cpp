@@ -102,6 +102,59 @@ static bool ReadHostQemuWsMb(DWORD pid, double& wsMb) {
     return true;
 }
 
+/* 温和层：设置 QEMU 的 ProcessMemoryPriority。这不是清空工作集，
+ * 只是告诉 Windows 在系统内存压力下优先回收 QEMU 的冷页；默认 LOW。 */
+static const char* MemoryPriorityName(ULONG p) {
+    switch (p) {
+        case MEMORY_PRIORITY_VERY_LOW: return "verylow";
+        case MEMORY_PRIORITY_LOW: return "low";
+        case MEMORY_PRIORITY_MEDIUM: return "medium";
+        case MEMORY_PRIORITY_BELOW_NORMAL: return "below_normal";
+        case MEMORY_PRIORITY_NORMAL: return "normal";
+        default: return "unknown";
+    }
+}
+
+static bool SetQemuMemoryPriority(DWORD pid, ULONG want, ULONG& before, ULONG& after, DWORD& lastErr) {
+    before = after = 0;
+    lastErr = 0;
+    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        lastErr = GetLastError();
+        return false;
+    }
+    MEMORY_PRIORITY_INFORMATION info{};
+    if (GetProcessInformation(h, ProcessMemoryPriority, &info, sizeof(info))) before = info.MemoryPriority;
+    info.MemoryPriority = want;
+    BOOL ok = SetProcessInformation(h, ProcessMemoryPriority, &info, sizeof(info));
+    if (!ok) lastErr = GetLastError();
+    MEMORY_PRIORITY_INFORMATION out{};
+    if (GetProcessInformation(h, ProcessMemoryPriority, &out, sizeof(out))) after = out.MemoryPriority;
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
+/* 显式裁剪 QEMU 工作集：仅在无任何应用窗口持续一段时间后调用；
+ * Windows 没有按页选择闲置页的公开 API，EmptyWorkingSet 会整进程裁剪，
+ * 页面进入 Modified/压缩内存/Standby，PrivateBytes 不变。 */
+static bool TrimQemuWorkingSet(DWORD pid, double& wsBefore, double& wsAfter, DWORD& lastErr) {
+    wsBefore = wsAfter = -1.0;
+    lastErr = 0;
+    if (!ReadHostQemuWsMb(pid, wsBefore)) wsBefore = -1.0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    if (!h) {
+        lastErr = GetLastError();
+        return false;
+    }
+    BOOL ok = EmptyWorkingSet(h);
+    if (!ok) lastErr = GetLastError();
+    CloseHandle(h);
+    if (!ReadHostQemuWsMb(pid, wsAfter)) wsAfter = -1.0;
+    return ok != FALSE;
+}
+
 static void ParseZramStats(const std::string& text, long long& origB, long long& comprB, long long& usedB) {
     origB = comprB = usedB = -1;
     // 找第一行至少含 3 个数字的行（mm_stat 第一行：orig compr mem_used ...）
@@ -446,6 +499,10 @@ void Engine::Enqueue(TaskKind k, const std::string& arg) {
 }
 
 void Engine::PostLaunch(const std::string& pkg) {
+    if (exiting_) {
+        Logf("LAUNCH ignored pkg=%s (exit in progress)", pkg.c_str());
+        return;
+    }
     /* While the instance is not ready yet, every opened app gets its own
      * cold-boot loading window (the first via P0_LOADING_* env, all later
      * ones via p0ctl LOADING_APP from the worker). */
@@ -574,6 +631,44 @@ void Engine::NoteQemuPid(DWORD pid) {
     if (qemuPid_ != pid) {
         qemuPid_ = pid;
         instSinceMs_ = NowMs();
+        qemuMemPrioPid_ = 0;
+        qemuMemPrioValue_ = 0;
+    }
+}
+
+void Engine::ApplyQemuMemoryPriority(const char* reason) {
+    if (qemuPid_ == 0 || !IsPidAlive(qemuPid_)) {
+        Logf("MEMPRI skip reason=%s qemu_unavailable", reason);
+        return;
+    }
+    std::string raw = LowerAscii(EnvStr("P0MGR_MEMORY_PRIORITY", "low"));
+    if (raw == "0" || raw == "off" || raw == "none" || raw == "disable" || raw == "disabled") {
+        Logf("MEMPRI skip reason=%s disabled", reason);
+        return;
+    }
+    ULONG want = MEMORY_PRIORITY_LOW;
+    const char* mode = "low";
+    if (raw == "verylow" || raw == "very_low" || raw == "1") {
+        want = MEMORY_PRIORITY_VERY_LOW;
+        mode = "verylow";
+    } else if (raw == "normal" || raw == "5") {
+        want = MEMORY_PRIORITY_NORMAL;
+        mode = "normal";
+    } else if (raw == "below_normal" || raw == "belownormal" || raw == "4") {
+        want = MEMORY_PRIORITY_BELOW_NORMAL;
+        mode = "below_normal";
+    }
+    if (qemuMemPrioPid_ == qemuPid_ && qemuMemPrioValue_ == want) return;
+    ULONG before = 0, after = 0;
+    DWORD err = 0;
+    bool ok = SetQemuMemoryPriority(qemuPid_, want, before, after, err);
+    Logf("MEMPRI %s reason=%s pid=%lu desired=%s(%lu) before=%s(%lu) after=%s(%lu) err=%lu",
+         ok ? "run" : "fail", reason, (unsigned long)qemuPid_, mode, (unsigned long)want,
+         MemoryPriorityName(before), (unsigned long)before,
+         MemoryPriorityName(after), (unsigned long)after, (unsigned long)err);
+    if (ok) {
+        qemuMemPrioPid_ = qemuPid_;
+        qemuMemPrioValue_ = want;
     }
 }
 
@@ -616,6 +711,8 @@ void Engine::OnInstanceLost(const char* reason) {
     instState_ = InstanceState::Stopped;
     qemuPid_ = 0;
     instSinceMs_ = 0;
+    qemuMemPrioPid_ = 0;
+    qemuMemPrioValue_ = 0;
     bootReclaimPending_ = false;
     noWindowSinceMs_ = 0;
     idleReclaimDone_ = false;
@@ -797,6 +894,13 @@ void Engine::Handle(const Task& t) {
             startupDone_ = true;
             break;
         case TaskKind::Launch:
+            if (exiting_) {
+                Logf("LAUNCH dropped pkg=%s (exit in progress)", t.arg.c_str());
+                break;
+            }
+            /* 新的启动请求到来时，取消尚未执行的关窗 drop_caches/回收计时，
+             * 避免“关 A 后马上开 B”时迟到的 close-minimize 回收拖住 B。 */
+            CancelDropCache("launch");
             /* §37 in-flight guard: Enqueue dedup only sees queued tasks;
              * a second click while the first launch is executing used
              * to run a whole duplicate (show-only after, but it also
@@ -812,6 +916,10 @@ void Engine::Handle(const Task& t) {
             DoClose(t.arg, "user");
             break;
         case TaskKind::StartInstance:
+            if (exiting_) {
+                LogLine("INSTANCE start dropped (exit in progress)");
+                break;
+            }
             if (ready_) {
                 LogLine("INSTANCE start requested but already ready");
             } else if (!EnsureInstance()) {
@@ -1598,6 +1706,8 @@ void Engine::StopQemu(const char* reason, int graceMs) {
     instState_ = InstanceState::Stopped;
     qemuPid_ = 0;
     instSinceMs_ = 0;
+    qemuMemPrioPid_ = 0;
+    qemuMemPrioValue_ = 0;
     stopping_ = false;
     ClearAppStates();
     bootReclaimPending_ = false;
@@ -1618,30 +1728,59 @@ void Engine::KillQemuNow() {
     }
 }
 
-void Engine::ShutdownForHostExit(int timeoutMs) {
-    if (!worker_.joinable()) return;
+bool Engine::HasRunningInstance() {
+    InstanceSnapshot s = GetInstanceSnapshot();
+    if (s.state != InstanceState::Stopped) return true;
+    if (s.qemuPid != 0 && s.pidAlive) return true;
+    return !FindQemuPids().empty();
+}
+
+bool Engine::StopInstanceAndWait(int timeoutMs, const char* reason, bool forceOnTimeout) {
+    exiting_.store(true); /* drop queued Launch/StartInstance so shutdown cannot respawn QEMU */
+    const char* rsn = (reason && reason[0]) ? reason : "exit";
+    if (!worker_.joinable()) return FindQemuPids().empty();
     if (!ready_ && qemuPid_ == 0 && FindQemuPids().empty()) {
-        LogLine("HOST_EXIT no running instance");
-        return;
+        Logf("EXIT no running instance reason=%s", rsn);
+        return true;
     }
-    Logf("HOST_EXIT graceful stop begin timeout=%dms ready=%d state=%d", timeoutMs, ready_ ? 1 : 0,
+    Logf("EXIT stop begin reason=%s timeout=%dms ready=%d state=%d", rsn, timeoutMs, ready_ ? 1 : 0,
          (int)instState_);
     abortBoot_ = true; /* unblock a cold-boot wait so the stop task can run */
     std::unique_lock<std::mutex> lk(exitMu_);
     exitStopDone_ = false;
     {
         std::lock_guard<std::mutex> g(qmu_);
-        q_.push_front(Task{TaskKind::StopInstance, ""});
+        q_.push_front(Task{TaskKind::StopInstance, rsn});
     }
     qcv_.notify_all();
     bool done = exitCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this] { return exitStopDone_; });
     lk.unlock();
-    if (done) {
-        LogLine("HOST_EXIT graceful stop finished");
+    if (!done) {
+        Logf("EXIT stop timeout after %dms reason=%s%s", timeoutMs, rsn,
+             forceOnTimeout ? "; force terminating qemu" : "");
+        if (forceOnTimeout) KillQemuNow();
+    } else {
+        Logf("EXIT stop task finished reason=%s", rsn);
+    }
+    DWORD tracked = qemuPid_;
+    bool alive = !FindQemuPids().empty() || (tracked != 0 && IsPidAlive(tracked));
+    if (alive) {
+        Logf("EXIT stop failed reason=%s qemu still alive", rsn);
+        exiting_.store(false); /* manager stays resident; allow user to launch/start again */
+        return false;
+    }
+    Logf("EXIT stop success reason=%s", rsn);
+    return true;
+}
+
+void Engine::ShutdownForHostExit(int timeoutMs) {
+    Logf("HOST_EXIT graceful stop begin timeout=%dms ready=%d state=%d", timeoutMs, ready_ ? 1 : 0,
+         (int)instState_);
+    if (!StopInstanceAndWait(timeoutMs, "host-exit", true)) {
+        LogLine("HOST_EXIT stop failed");
         return;
     }
-    Logf("HOST_EXIT graceful stop timeout after %dms; force terminating qemu", timeoutMs);
-    KillQemuNow();
+    LogLine("HOST_EXIT graceful stop finished");
 }
 
 /* Free-window / fixed-orientation mode (see docs\待做\P0-自由窗口可调大小-工单.md):
@@ -2056,6 +2195,7 @@ bool Engine::AttachAll() {
     dataResizeAttempts_ = 0;
     dataResizeNextMs_ = 0;
     ready_ = true;
+    ApplyQemuMemoryPriority("attach");
     Logf("GUI_READY apps=%zu", Apps().size());
     if (ui_) PostMessageW(ui_, WM_P0_READY, 0, 0);
     return true;
@@ -2188,10 +2328,11 @@ bool Engine::AnyAppWindow() {
     return false;
 }
 
-bool Engine::InterruptibleSleep(int ms) {
+bool Engine::InterruptibleSleep(int ms, bool abortOnUserActivity) {
     uint64_t end = NowMs() + (uint64_t)(ms > 0 ? ms : 0);
     while (NowMs() < end) {
         if (stop_ || stopping_ || restarting_ || !ready_ || HasPendingWork()) return false;
+        if (abortOnUserActivity && (AnyAppWindow() || !launching_.empty())) return false;
         uint64_t left = end - NowMs();
         Sleep((DWORD)(left > 80 ? 80 : left));
     }
@@ -2249,14 +2390,24 @@ bool Engine::RunMemoryReclaim(const char* reason) {
         Logf("RECLAIM skip reason=%s pending_user_task=1", reason);
         return false;
     }
+    /* 宿主低内存压力回收可能发生在有窗口时（smart 策略明确允许）；
+     * 其余策略的回收都应在出现新窗口/新启动时让路。 */
+    bool abortOnUserActivity = std::string(reason) != "host-low-pressure";
+    if (abortOnUserActivity && AnyAppWindow()) {
+        Logf("RECLAIM skip reason=%s visible_app=1", reason);
+        return false;
+    }
     VmConfig vc = GetVmConfig();
     int ramMb = vc.memMb;
     if (ramMb < 512) ramMb = 512;
-    int defMax = ramMb * 3 / 4;  // 3072 -> 2304，与早期动态脚本一致
+    /* 最大压入上限只保留 500MB 底线（ramMb-500），不再使用固定 3/4 比例；
+     * 实际压到哪里由粗压/probe/MemAvailable.floor 反馈决定。env 覆盖也不得突破该底线。 */
+    int maxAllowed = ramMb - 500;
+    if (maxAllowed < 0) maxAllowed = 0;
+    int defMax = maxAllowed;
     int maxInflate = EnvInt("P0MGR_RECLAIM_MAX_INFLATE_MB", defMax);
-    int maxAllowed = ramMb > 768 ? ramMb - 512 : ramMb / 2;
     if (maxInflate > maxAllowed) maxInflate = maxAllowed;
-    if (maxInflate < 128) maxInflate = 128;
+    if (maxInflate < 0) maxInflate = 0;
     int coarseStep = EnvInt("P0MGR_RECLAIM_COARSE_MB", 128);
     int probeStep = EnvInt("P0MGR_RECLAIM_PROBE_MB", 32);
     int coarseStopAvail = EnvInt("P0MGR_RECLAIM_COARSE_AVAIL_MB", 300);
@@ -2311,6 +2462,10 @@ bool Engine::RunMemoryReclaim(const char* reason) {
 
     // Phase 1: coarse inflation until guest MemAvailable <= coarseStopAvail.
     while (stopReason.empty()) {
+        if (abortOnUserActivity && (HasPendingWork() || !launching_.empty() || AnyAppWindow())) {
+            stopReason = "interrupted";
+            break;
+        }
         if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
         int next = std::min(inflate + coarseStep, maxInflate);
         double actualAvail = -1.0;
@@ -2318,7 +2473,7 @@ bool Engine::RunMemoryReclaim(const char* reason) {
             stopReason = "qmp_set_failed";
             break;
         }
-        if (!InterruptibleSleep(settleMs)) { stopReason = "interrupted"; break; }
+        if (!InterruptibleSleep(settleMs, abortOnUserActivity)) { stopReason = "interrupted"; break; }
         double actualMb = -1.0;
         if (!qmp.QueryBalloonMb(actualMb)) { stopReason = "qmp_query_failed"; break; }
         double actualInflate = ramMb - actualMb;
@@ -2349,6 +2504,10 @@ bool Engine::RunMemoryReclaim(const char* reason) {
 
     // Phase 2: small probes; shrink step after a weak release and stop after 2 weak releases.
     while (stopReason.empty()) {
+        if (abortOnUserActivity && (HasPendingWork() || !launching_.empty() || AnyAppWindow())) {
+            stopReason = "interrupted";
+            break;
+        }
         if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
         if (haveLastMem && lastMem.availMb < minAvailFloor) {
             stopReason = "memavailable_floor";
@@ -2361,7 +2520,7 @@ bool Engine::RunMemoryReclaim(const char* reason) {
             stopReason = "qmp_set_failed";
             break;
         }
-        if (!InterruptibleSleep(settleMs)) { stopReason = "interrupted"; break; }
+        if (!InterruptibleSleep(settleMs, abortOnUserActivity)) { stopReason = "interrupted"; break; }
         double actualMb = -1.0;
         if (!qmp.QueryBalloonMb(actualMb)) { stopReason = "qmp_query_failed"; break; }
         double actualInflate = ramMb - actualMb;
@@ -2420,6 +2579,30 @@ bool Engine::RunMemoryReclaim(const char* reason) {
          (zOrig1 - zOrig0) / 1048576.0, (zUsed1 - zUsed0) / 1048576.0);
     lastReclaimEndMs_ = NowMs();
     return true;
+}
+
+bool Engine::RunWorkingSetTrim(const char* reason, const char* after) {
+    if (EnvStr("P0MGR_WORKINGSET_TRIM", "1") == "0") {
+        Logf("WMTRIM skip reason=%s after=%s disabled", reason, after);
+        return false;
+    }
+    if (!ready_ || stopping_ || restarting_ || qemuPid_ == 0 || !IsPidAlive(qemuPid_)) {
+        Logf("WMTRIM skip reason=%s after=%s qemu_unavailable", reason, after);
+        return false;
+    }
+    if (AnyAppWindow() || HasPendingWork() || !launching_.empty()) {
+        Logf("WMTRIM skip reason=%s after=%s visible_or_pending=1", reason, after);
+        return false;
+    }
+    uint64_t t0 = NowMs();
+    double wsBefore = -1.0, wsAfter = -1.0;
+    DWORD lastErr = 0;
+    bool ok = TrimQemuWorkingSet(qemuPid_, wsBefore, wsAfter, lastErr);
+    Logf("WMTRIM %s reason=%s after=%s ok=%d err=%lu ws_before=%.1f ws_after=%.1f d_ws=%.1f elapsed_ms=%llu",
+         ok ? "run" : "fail", reason, after, ok ? 1 : 0, (unsigned long)lastErr,
+         wsBefore, wsAfter, (wsBefore >= 0 && wsAfter >= 0) ? (wsBefore - wsAfter) : 0.0,
+         (unsigned long long)(NowMs() - t0));
+    return ok;
 }
 
 /* 独立 FPR 动作（free-page-reporting）：与 DROPCACHE / RECLAIM 分开记日志。
@@ -2559,8 +2742,12 @@ void Engine::MaybeMemoryPolicyTriggers() {
                     Logf("RECLAIM trigger reason=idle-no-window idle_sec=%d policy=minimize action=dropcache+reclaim",
                          idleSec);
                     RunDropCache();
-                    if (reclaimEnabled) RunMemoryReclaim("idle-no-window");
+                    bool actionOk = false;
+                    if (reclaimEnabled) actionOk = RunMemoryReclaim("idle-no-window");
                     else Logf("RECLAIM skip reason=idle-no-window disabled");
+                    /* 显式工作集裁剪只挂在这个“无任何可见窗口持续 idleSec”的时机，
+                     * 且要求完整回收完成后才执行。 */
+                    if (actionOk) RunWorkingSetTrim("idle-no-window", "reclaim");
                 } else {
                     Logf("MEM_POLICY trigger reason=idle-no-window idle_sec=%d policy=smart action=dropcache+fpr",
                          idleSec);
@@ -2597,10 +2784,11 @@ void Engine::MaybeRunScheduledDropCache() {
              stopping_ ? 1 : 0, restarting_ ? 1 : 0, serial_.alive() ? 1 : 0);
         return;
     }
-    RunDropCache();
     VmConfig vc = GetVmConfig();
     if (vc.memPolicy == MemPolicy::Minimize) {
-        /* 最小化：每次关窗后完整回收；FPR 合并进该次回收期间一起完成，不单独再发。 */
+        /* 最小化：每次关窗后完整回收；FPR 合并进该次回收期间一起完成，不单独再发。
+         * 但如果此时已有别的应用窗口/快照（典型：关 A 后立刻开 B，B 已 Live 但窗口还没出），
+         * 不能启动完整回收，否则 balloon inflate 会把 B 的启动拖住几十秒。 */
         if (EnvStr("P0MGR_RECLAIM", "1") == "0") {
             Logf("RECLAIM skip reason=close-minimize disabled");
             return;
@@ -2609,10 +2797,16 @@ void Engine::MaybeRunScheduledDropCache() {
             Logf("RECLAIM skip reason=close-minimize pending_user_task=1 pkg=%s", pkg.c_str());
             return;
         }
+        if (AnyAppWindow()) {
+            Logf("RECLAIM skip reason=close-minimize visible_app=1 pkg=%s", pkg.c_str());
+            return;
+        }
+        RunDropCache();
         Logf("FPR merged reason=close-minimize policy=minimize pkg=%s (during reclaim)", pkg.c_str());
         Logf("RECLAIM trigger reason=close-minimize policy=minimize pkg=%s fpr=merged", pkg.c_str());
         RunMemoryReclaim("close-minimize");
     } else {
+        RunDropCache();
         /* 智能：关窗后只做独立 FPR；完整回收仅在宿主低内存时由 MaybeMemoryPolicyTriggers 触发。 */
         Logf("FPR trigger reason=close-smart policy=smart pkg=%s (independent; reclaim only on host low memory)",
              pkg.c_str());
@@ -3273,6 +3467,10 @@ void Engine::DoLaunch(const std::string& pkg) {
             if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
             return;
         }
+    }
+    if (exiting_) {
+        Logf("LAUNCH drop pkg=%s (exit in progress)", pkg.c_str());
+        return;
     }
     AppRuntime cur = StateOf(pkg);
     if (!HasApp(pkg)) {

@@ -50,6 +50,19 @@ bool ForwardInstall(const std::wstring& pipeName, const std::string& apkPath, in
     return true;
 }
 
+// 唤醒已驻留/隐藏到托盘的管理器主窗
+bool ForwardShow(const std::wstring& pipeName, int connectMs) {
+    p0::PipeClient pc;
+    if (!pc.Connect(pipeName, connectMs)) return false;
+    p0::Json req = p0::Json::Obj();
+    req.set("show", p0::Json::Bool(true));
+    if (!pc.SendFrame(req.dump())) return false;
+    std::string resp;
+    pc.RecvFrame(resp, 2000);
+    p0::Logf("FORWARD show resp=%s", resp.c_str());
+    return true;
+}
+
 // 拉起自身 GUI（分离进程）
 bool SpawnSelfGui() {
     std::wstring exe = p0::ExePath();
@@ -71,11 +84,26 @@ bool SpawnSelfGui() {
     return false;
 }
 
-int RunGuiMode(HINSTANCE inst) {
-    // 单实例：已有驻留实例则直接退出（只留一个 GUI）
+int RunGuiMode(HINSTANCE inst, const std::wstring& pipeName) {
+    // 单实例：已有驻留实例则唤醒/恢复其主窗（可能隐藏在托盘），只留一个 GUI
     HANDLE mtx = CreateMutexW(nullptr, FALSE, p0::kMutexName);
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
-        p0::LogLine("SECOND instance detected, exit");
+        p0::LogLine("SECOND instance detected, show existing window");
+        bool shown = false;
+        for (int i = 0; i < 10 && !shown; ++i) {
+            if (ForwardShow(pipeName, 300)) {
+                shown = true;
+                break;
+            }
+            HWND w = FindWindowW(L"P0MgrMainWnd", nullptr);
+            if (w) {
+                PostMessageW(w, WM_P0_SHOW, 0, 0);
+                shown = true;
+                break;
+            }
+            Sleep(100);
+        }
+        p0::Logf("SECOND instance show existing ok=%d", shown ? 1 : 0);
         CloseHandle(mtx);
         return 0;
     }
@@ -210,5 +238,5 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         p0::Logf("unknown arg: %s", p0::WideToUtf8(a1).c_str());
     }
     if (argv) LocalFree(argv);
-    return RunGuiMode(inst);
+    return RunGuiMode(inst, pipeName);
 }

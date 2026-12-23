@@ -114,6 +114,8 @@ public:
     void PostStopInstance();
     void PostRestartInstance();
     void ShutdownForHostExit(int timeoutMs);  /* graceful guest poweroff on Windows shutdown/logoff only (not GUI close) */
+    bool StopInstanceAndWait(int timeoutMs, const char* reason, bool forceOnTimeout);
+    bool HasRunningInstance();                /* 供托盘“彻底退出”确认：受管实例或本机 QEMU 存在即 true */
     void PostSetFreezeMask(bool on);   /* task 1: freeze presentation switch (persist + push to QEMU) */
     bool FreezeMask() const { return freezeMask_; }
     void PostSetVmConfig(const VmConfig& c);  /* 选项页：最大内存/CPU/运行模式/空闲超时/data 上限/ZRAM 算法/内存偏好（持久化，部分重启生效） */
@@ -194,13 +196,15 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     void CancelDropCache(const char* reason);
     void RunDropCache();
     void ConfigureGuestZram();
+    void ApplyQemuMemoryPriority(const char* reason);
     bool RunMemoryReclaim(const char* reason);
+    bool RunWorkingSetTrim(const char* reason, const char* after);
     bool RunFpr(const char* reason);            /* 独立 FPR 动作：确认 balloon/FPR 可用并等待一次上报窗口 */
     void PollHostMemoryPressure();              /* 宿主低内存检测（通知 + 可用物理内存水位，带迟滞） */
     void MaybeMemoryPolicyTriggers();
     bool AnyAppWindow();
     bool HasPendingWork();
-    bool InterruptibleSleep(int ms);
+    bool InterruptibleSleep(int ms, bool abortOnUserActivity = false);
     void MaybeResizeData();
     int PickFreeScreen();
     int PickFreeScreenExcept(int exceptDisp);
@@ -227,6 +231,7 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     uint64_t topsCacheAtMs_ = 0;
     std::atomic<bool> stop_{false};
     std::atomic<bool> abortBoot_{false};   /* task 3: host-exit stop aborts a cold boot wait */
+    std::atomic<bool> exiting_{false};     /* tray/host exit in progress: drop queued/new launches */
     std::atomic<bool> ready_{false};
     std::atomic<bool> stopping_{false};    /* UI: user stop in flight -> show "正在停止" + spinner */
     std::atomic<bool> restarting_{false};  /* UI: restart = stop then start in flight -> "正在重启" + spinner */
@@ -267,6 +272,8 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     uint64_t busyUntilMs_ = 0;
     InstanceState instState_ = InstanceState::Stopped;
     DWORD qemuPid_ = 0;
+    DWORD qemuMemPrioPid_ = 0;   /* worker-only: 已成功设置内存优先级的 QEMU pid */
+    ULONG qemuMemPrioValue_ = 0; /* worker-only: 已设置的 ProcessMemoryPriority 值 */
     std::string coldLoadingPkg_;  /* worker-only: pkg whose cold-boot loading window is requested */
     std::mutex pendingLoadingMu_; /* UI PostLaunch adds, worker DrainPendingLoading sends */
     std::vector<std::string> pendingLoading_;

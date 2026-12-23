@@ -61,6 +61,18 @@ bool g_testMode = false;
 bool g_closing = false;
 bool g_swapOccluded = false;
 
+// 托盘：关闭主窗只隐藏，进程/引擎 worker/单实例管道继续驻留。
+bool g_windowHidden = false;
+bool g_exitRequested = false;     // 真正退出：WM_CLOSE 不再隐藏
+bool g_exitWaitingStop = false;   // 托盘“关闭实例并退出”后台停止中
+bool g_trayAdded = false;
+HICON g_appIcon = nullptr;
+UINT g_taskbarCreatedMsg = 0;
+NOTIFYICONDATAW g_nid{};
+std::wstring g_trayTip;
+std::thread g_exitStopThread;
+enum { ID_TRAY_OPEN = 1, ID_TRAY_EXIT = 2 };
+
 // 按需渲染：仅在输入/状态变化/动画期间出帧，空闲时不占 GPU。
 // （旧实现每帧无条件 Render + Present(1,0)，弱 GPU 上闲置也持续 20-30% 占用。）
 bool g_uiDirty = true;
@@ -2153,8 +2165,197 @@ UiAnimKind UiAnimating() {
     return UiAnimKind::None;
 }
 
+// ---------------- 托盘 ----------------
+void TrayAddOrUpdate();
+
+void TraySetTooltip(const std::wstring& tip) {
+    if (!g_hwnd || tip.empty()) return;
+    if (tip == g_trayTip) return;
+    g_trayTip = tip;
+    if (!g_trayAdded) {
+        TrayAddOrUpdate();
+        return;
+    }
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = NIF_TIP;
+    wcsncpy_s(nid.szTip, g_trayTip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void TrayAddOrUpdate() {
+    if (!g_hwnd) return;
+    if (g_trayTip.empty()) g_trayTip = L"P0 管理器";
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_P0_TRAY;
+    nid.hIcon = g_appIcon ? g_appIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    wcsncpy_s(nid.szTip, g_trayTip.c_str(), _TRUNCATE);
+    BOOL ok = Shell_NotifyIconW(g_trayAdded ? NIM_MODIFY : NIM_ADD, &nid);
+    if (!ok && g_trayAdded) {
+        ok = Shell_NotifyIconW(NIM_ADD, &nid);
+        if (ok) LogLine("TRAY re-add icon");
+    }
+    if (ok) {
+        if (!g_trayAdded) LogLine("TRAY icon added");
+        g_trayAdded = true;
+        g_nid = nid;
+    } else {
+        Logf("TRAY icon update failed err=%lu added=%d", (unsigned long)GetLastError(), g_trayAdded ? 1 : 0);
+    }
+}
+
+void TrayRemove() {
+    if (!g_hwnd || !g_trayAdded) return;
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = 0;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayAdded = false;
+    LogLine("TRAY icon removed");
+}
+
+void TrayBalloon(const wchar_t* title, const wchar_t* text, DWORD flags = NIIF_INFO) {
+    if (!g_hwnd || !g_trayAdded || !text || !text[0]) return;
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = NIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, title ? title : L"P0 管理器", _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text, _TRUNCATE);
+    nid.dwInfoFlags = flags;
+    nid.uTimeout = 8000;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void UpdateTrayStatusTip() {
+    if (!g_hwnd) return;
+    if (!g_eng) {
+        TraySetTooltip(L"P0 管理器");
+        return;
+    }
+    wchar_t buf[160] = {};
+    if (g_exitWaitingStop) {
+        wcscpy_s(buf, L"P0 管理器 - 正在关闭实例…");
+    } else {
+        InstanceSnapshot s = g_eng->GetInstanceSnapshot();
+        if (s.stopping) {
+            wcscpy_s(buf, L"P0 管理器 - 正在停止实例…");
+        } else if (s.restarting) {
+            wcscpy_s(buf, L"P0 管理器 - 正在重启实例…");
+        } else if (s.state == InstanceState::Stopped && !s.pidAlive) {
+            wcscpy_s(buf, L"P0 管理器 - 未运行实例");
+        } else if (s.qemuPid != 0) {
+            swprintf_s(buf, L"P0 管理器 - 实例运行中 (PID %lu)", (unsigned long)s.qemuPid);
+        } else {
+            wcscpy_s(buf, L"P0 管理器 - 实例启动中");
+        }
+    }
+    TraySetTooltip(buf);
+}
+
+void RestoreMainWindow() {
+    if (!g_hwnd) return;
+    const bool wasHidden = g_windowHidden;
+    g_windowHidden = false;
+    if (IsIconic(g_hwnd))
+        ShowWindow(g_hwnd, SW_RESTORE);
+    else
+        ShowWindow(g_hwnd, SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+    g_swapOccluded = IsIconic(g_hwnd) != 0;
+    if (wasHidden) {
+        g_uiDirty = true;
+        g_forceFramesUntilMs = NowMs() + 250;
+        LogLine("TRAY show main window");
+    }
+    UpdateTrayStatusTip();
+}
+
+void HideToTray() {
+    if (!g_hwnd || g_windowHidden) return;
+    g_windowHidden = true;
+    ShowWindow(g_hwnd, SW_HIDE);
+    TrayAddOrUpdate();
+    UpdateTrayStatusTip();
+    /* Closing the manager must NOT stop the QEMU instance: keep worker and
+     * self-pipe running while only the main window is hidden. */
+    LogLine("TRAY hide main window (instance left running)");
+}
+
+void BeginTrayExit();
+
+void ShowTrayMenu() {
+    if (!g_hwnd) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"打开管理器");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (g_exitWaitingStop ? MF_GRAYED : 0), ID_TRAY_EXIT, L"彻底退出");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    const UINT cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, g_hwnd,
+                                    nullptr);
+    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd == ID_TRAY_OPEN)
+        RestoreMainWindow();
+    else if (cmd == ID_TRAY_EXIT)
+        BeginTrayExit();
+}
+
+void BeginTrayExit() {
+    if (!g_hwnd || g_exitWaitingStop) return;
+    LogLine("TRAY exit requested");
+    const bool hasInstance = g_eng && g_eng->HasRunningInstance();
+    if (!hasInstance) {
+        LogLine("TRAY exit stop_instance=0 (no running instance)");
+        g_exitRequested = true;
+        TrayRemove();
+        DestroyWindow(g_hwnd);
+        return;
+    }
+    const int r = MessageBoxW(g_hwnd,
+                              L"检测到 Android 实例正在运行。\n\n"
+                              L"是：优雅关闭实例并退出管理器\n"
+                              L"否：仅退出管理器，实例继续运行\n"
+                              L"取消：返回托盘",
+                              L"彻底退出 P0 管理器",
+                              MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3 | MB_SETFOREGROUND);
+    Logf("TRAY exit choice=%d", r);
+    if (r == IDCANCEL) {
+        LogLine("TRAY exit canceled");
+        return;
+    }
+    if (r == IDNO) {
+        LogLine("TRAY exit stop_instance=0");
+        g_exitRequested = true;
+        TrayRemove();
+        DestroyWindow(g_hwnd);
+        return;
+    }
+    if (r == IDYES) {
+        LogLine("TRAY exit stop_instance=1 (stopping instance)");
+        g_exitWaitingStop = true;
+        TraySetTooltip(L"P0 管理器 - 正在关闭实例…");
+        if (g_exitStopThread.joinable()) g_exitStopThread.join();
+        Engine* eng = g_eng;
+        HWND hwnd = g_hwnd;
+        g_exitStopThread = std::thread([eng, hwnd] {
+            const bool ok = eng && eng->StopInstanceAndWait(20000, "tray-exit", true);
+            if (hwnd) PostMessageW(hwnd, WM_P0_EXIT_STOP_DONE, ok ? 1 : 0, 0);
+        });
+    }
+}
+
 // ---------------- 窗口过程 ----------------
 LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (g_taskbarCreatedMsg && msg == g_taskbarCreatedMsg) {
+        LogLine("TRAY TaskbarCreated -> re-add icon");
+        g_trayAdded = false;
+        TrayAddOrUpdate();
+        return 0;
+    }
     if (msg == WM_TOUCH) {
         OnTouchMessage(h, w, l);
         return 0;
@@ -2212,6 +2413,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             g_errorScrollTop = true;
             g_errorCopied = false;
             if (!g_testMode) g_errorPending = true;
+            if (g_windowHidden) TrayBalloon(L"P0 管理器 - 错误", e.c_str(), NIIF_WARNING);
             return 0;
         }
         case WM_P0_INFO: {
@@ -2238,23 +2440,74 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         }
         case WM_CLOSE:
             LogLine("UI WM_CLOSE (main window)");
-            if (g_closing) return 0;
-            g_closing = true;
-            /* Closing the manager must NOT stop the QEMU instance: leave it
-             * running so the next manager start attaches to it. */
-            LogLine("UI WM_CLOSE leave instance running");
-            DestroyWindow(h);
+            if (g_exitRequested) {
+                DestroyWindow(h);
+                return 0;
+            }
+            if (g_exitWaitingStop) {
+                LogLine("UI WM_CLOSE ignored while stopping instance");
+                return 0;
+            }
+            HideToTray();
             return 0;
+        case WM_P0_SHOW:
+            LogLine("UI WM_P0_SHOW");
+            RestoreMainWindow();
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(w) == ID_TRAY_OPEN) {
+                RestoreMainWindow();
+                return 0;
+            }
+            if (LOWORD(w) == ID_TRAY_EXIT) {
+                BeginTrayExit();
+                return 0;
+            }
+            break;
+        case WM_P0_TRAY: {
+            const UINT ev = LOWORD(l);
+            if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+                RestoreMainWindow();
+            } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                ShowTrayMenu();
+            }
+            return 0;
+        }
+        case WM_P0_EXIT_STOP_DONE: {
+            if (g_exitStopThread.joinable()) g_exitStopThread.join();
+            const bool ok = (w != 0);
+            g_exitWaitingStop = false;
+            Logf("TRAY exit stop done ok=%d", ok ? 1 : 0);
+            if (ok) {
+                g_exitRequested = true;
+                TrayRemove();
+                DestroyWindow(h);
+            } else {
+                UpdateTrayStatusTip();
+                if (!g_testMode) {
+                    MessageBoxW(h, L"关闭实例失败，管理器继续驻留托盘。请查看日志后重试或手动停止实例。",
+                                L"P0 管理器 - 错误", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+                }
+            }
+            return 0;
+        }
         case WM_QUERYENDSESSION:
             Logf("UI WM_QUERYENDSESSION lparam=0x%llx", (unsigned long long)l);
             if (g_eng) g_eng->ShutdownForHostExit(12000);
             return TRUE;
         case WM_ENDSESSION:
             Logf("UI WM_ENDSESSION ending=%d", (int)w);
-            if (w && g_eng) g_eng->ShutdownForHostExit(12000);
+            if (w) {
+                g_exitRequested = true;
+                g_exitWaitingStop = false;
+                TrayRemove();
+                if (g_exitStopThread.joinable()) g_exitStopThread.join();
+                if (g_eng) g_eng->ShutdownForHostExit(12000);
+            }
             return 0;
         case WM_DESTROY:
             LogLine("UI WM_DESTROY (main window)");
+            TrayRemove();
             g_touch = TouchState{};
             g_touchSynth.clear();
             PostQuitMessage(0);
@@ -2286,6 +2539,10 @@ void SelfPipeThread() {
                     Logf("SELF pipe install apk=%s", apk.c_str());
                     g_eng->PostInstallApk(Utf8ToWide(apk));
                 }
+                if (j["show"].asBool(false)) {
+                    LogLine("SELF pipe show");
+                    if (g_hwnd) PostMessageW(g_hwnd, WM_P0_SHOW, 0, 0);
+                }
             }
             PipeWriteFrame(conn, "{\"ok\":true}");
         }
@@ -2309,8 +2566,11 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"P0MgrMainWnd";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_appIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = g_appIcon;
+    wc.hIconSm = g_appIcon;
     RegisterClassExW(&wc);
+    g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     UINT dpi = 96;
     {
@@ -2339,6 +2599,9 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         return 1;
     }
     g_hwnd = hwnd;
+    g_trayTip = L"P0 管理器";
+    TrayAddOrUpdate();
+    UpdateTrayStatusTip();
     // 注册触控：接收 WM_TOUCH 原始触点（由 OnTouchMessage 做单指滑动列表/惯性 + 合成点击）。
     // TWF_WANTPALM：不因手掌接触延迟触摸响应。
     if (RegisterTouchWindow(hwnd, TWF_WANTPALM)) {
@@ -2403,6 +2666,12 @@ int RunGui(HINSTANCE inst, Engine* eng) {
             DispatchMessageW(&msg);
         }
         if (done) break;
+        if (g_windowHidden) {
+            // 隐藏到托盘：不出帧/Present，仅泵消息并定期刷新托盘提示
+            UpdateTrayStatusTip();
+            MsgWaitForMultipleObjectsEx(0, nullptr, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
         if (g_swapOccluded || !g_rtv) {
             // 最小化/无后台缓冲：挂起等消息，不轮询不出帧（CPU/GPU 均为 0）
             MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -2568,6 +2837,8 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         CloseHandle(g_animWaitTimer);
         g_animWaitTimer = nullptr;
     }
+    if (g_exitStopThread.joinable()) g_exitStopThread.join();
+    TrayRemove();
     g_selfStop = true;
     g_selfSrv.Stop();
     if (g_selfThread.joinable()) g_selfThread.join();
