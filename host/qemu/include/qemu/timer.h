@@ -824,11 +824,21 @@ extern int64_t clock_start;
 #ifdef _WIN32
 extern int64_t clock_freq;
 
+/*
+ * P0: monotonic host clock that does NOT include Windows sleep/standby time.
+ * Windows QueryPerformanceCounter keeps counting while the host is suspended,
+ * so after a long standby QEMU's virtual clock would jump by the sleep gap
+ * and destabilize the guest (observed: SurfaceFlinger stops compositing and
+ * system_server later dies after waking the host).  QueryUnbiasedInterruptTime
+ * uses the same clock base but excludes suspend time, matching Linux
+ * CLOCK_MONOTONIC semantics that QEMU uses on other hosts.
+ */
+int64_t qemu_p0_win_monotonic_ns(void);
+bool qemu_p0_win_monotonic_excludes_suspend(void);
+
 static inline int64_t get_clock(void)
 {
-    LARGE_INTEGER ti;
-    QueryPerformanceCounter(&ti);
-    return muldiv64(ti.QuadPart, NANOSECONDS_PER_SECOND, clock_freq);
+    return qemu_p0_win_monotonic_ns();
 }
 
 #else

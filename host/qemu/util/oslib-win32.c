@@ -36,6 +36,90 @@
 #include "qemu/error-report.h"
 #include <malloc.h>
 
+/*
+ * P0 host-sleep-safe monotonic clock for QEMU timers.
+ * QueryPerformanceCounter (the old get_clock implementation) includes time
+ * spent in Windows modern standby / sleep.  QEMU virtual/realtime clocks are
+ * derived from get_clock(), so a long standby made them jump by the whole
+ * sleep duration right after wake-up, which stalled the Android guest.
+ *
+ * QueryUnbiasedInterruptTimePrecise is the same underlying timebase with
+ * suspend time excluded (Linux CLOCK_MONOTONIC equivalent).  Resolve it
+ * dynamically so the build does not need an extra onecore import library.
+ */
+typedef BOOL (WINAPI *P0QueryUnbiasedInterruptTimePrecise)(PULONGLONG);
+
+static volatile LONG p0_win_clock_state; /* 0=uninit, 2=initializing, 1=ready */
+static P0QueryUnbiasedInterruptTimePrecise p0_win_unbiased_fn;
+static LONGLONG p0_win_qpc_freq;
+static int p0_win_unbiased_ok;
+
+static void p0_win_clock_init_once(void)
+{
+    HMODULE mods[2];
+    LARGE_INTEGER f;
+    int i;
+
+    /* On Windows 10/11 this API is exported by KernelBase.dll (not always
+     * re-exported by Kernel32.dll), so try both modules. */
+    mods[0] = GetModuleHandleW(L"kernel32.dll");
+    mods[1] = GetModuleHandleW(L"kernelbase.dll");
+    for (i = 0; i < 2 && !p0_win_unbiased_fn; i++) {
+        if (mods[i]) {
+            p0_win_unbiased_fn = (P0QueryUnbiasedInterruptTimePrecise)
+                GetProcAddress(mods[i], "QueryUnbiasedInterruptTimePrecise");
+        }
+    }
+    QueryPerformanceFrequency(&f);
+    p0_win_qpc_freq = f.QuadPart > 0 ? f.QuadPart : 1;
+    p0_win_unbiased_ok = p0_win_unbiased_fn != NULL;
+    if (!p0_win_unbiased_ok) {
+        fprintf(stderr, "[p0-clock] QueryUnbiasedInterruptTimePrecise unavailable; "
+                        "falling back to QPC (host sleep will still jump QEMU clock)\n");
+    } else {
+        fprintf(stderr, "[p0-clock] using QueryUnbiasedInterruptTimePrecise "
+                        "(suspend-excluding QEMU clock)\n");
+    }
+}
+
+static void p0_win_clock_ensure_init(void)
+{
+    if (p0_win_clock_state == 1) {
+        return;
+    }
+    if (InterlockedCompareExchange(&p0_win_clock_state, 2, 0) == 0) {
+        p0_win_clock_init_once();
+        InterlockedExchange(&p0_win_clock_state, 1);
+    } else {
+        while (p0_win_clock_state != 1) {
+            SwitchToThread();
+        }
+    }
+}
+
+bool qemu_p0_win_monotonic_excludes_suspend(void)
+{
+    p0_win_clock_ensure_init();
+    return p0_win_unbiased_ok != 0;
+}
+
+int64_t qemu_p0_win_monotonic_ns(void)
+{
+    p0_win_clock_ensure_init();
+    if (p0_win_unbiased_ok) {
+        ULONGLONG u = 0;
+        p0_win_unbiased_fn(&u);
+        /* QueryUnbiasedInterruptTimePrecise returns 100ns units. */
+        return (int64_t)(u * 100ULL);
+    } else {
+        LARGE_INTEGER ti;
+        QueryPerformanceCounter(&ti);
+        return (int64_t)((ti.QuadPart / p0_win_qpc_freq) * 1000000000LL +
+                         ((ti.QuadPart % p0_win_qpc_freq) * 1000000000LL) /
+                             p0_win_qpc_freq);
+    }
+}
+
 static int get_allocation_granularity(void)
 {
     SYSTEM_INFO system_info;

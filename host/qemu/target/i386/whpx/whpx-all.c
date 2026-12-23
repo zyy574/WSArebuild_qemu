@@ -1119,6 +1119,163 @@ static int whpx_get_tsc(CPUState *cpu)
     return 0;
 }
 
+#ifdef _WIN32
+/*
+ * P0: compensate a guest TSC jump caused by Windows host sleep/standby.
+ *
+ * While the host is suspended, the WHPX partition reference time (and thus
+ * the guest TSC visible to Android) can advance by the whole sleep duration.
+ * A multi-minute jump breaks SurfaceFlinger's vsync/composer timing even
+ * though the guest CPU keeps executing.  We periodically sample each vCPU's
+ * guest TSC together with QEMU's suspend-excluding monotonic clock; when the
+ * guest TSC advanced much more than wall time elapsed, the excess is removed
+ * via WHvX64RegisterTscVirtualOffset.  Sampling only happens roughly every
+ * 2 seconds (and definitely detects a jump because GetTickCount64 includes
+ * sleep), so the VM-exit fast path stays cheap.
+ *
+ * Baselines are reset whenever QEMU transitions the VM to running (e.g.
+ * QMP stop/cont).  A sleep that happened while the VM was already paused
+ * therefore does not trigger a rewind of a TSC that was frozen during pause.
+ */
+#define P0_WHV_X64_REGISTER_TSC_VIRTUAL_OFFSET ((WHV_REGISTER_NAME)0x00002087)
+
+typedef struct P0WhpxTscGuard {
+    uint64_t last_tsc;
+    int64_t last_ns;
+    uint64_t last_tick_ms;
+    uint64_t rewound_ticks;
+    uint32_t iter;
+    uint32_t gen;
+    bool have;
+    bool fail_logged;
+} P0WhpxTscGuard;
+
+static P0WhpxTscGuard p0_tsc_guards[64];
+static volatile uint32_t p0_tsc_guard_gen;
+
+static void p0_whpx_tsc_guard_reset(void)
+{
+    p0_tsc_guard_gen++;
+}
+
+static bool p0_whpx_read_guest_tsc(CPUState *cpu, uint64_t *out)
+{
+    WHV_REGISTER_NAME name = WHvX64RegisterTsc;
+    WHV_REGISTER_VALUE val = {};
+    HRESULT hr;
+
+    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &val);
+    if (FAILED(hr)) {
+        return false;
+    }
+    *out = val.Reg64;
+    return true;
+}
+
+static bool p0_whpx_rewind_tsc(CPUState *cpu, uint64_t jump, const char *why)
+{
+    WHV_REGISTER_NAME name = P0_WHV_X64_REGISTER_TSC_VIRTUAL_OFFSET;
+    WHV_REGISTER_VALUE val = {};
+    HRESULT hr;
+
+    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &val);
+    if (FAILED(hr)) {
+        return false;
+    }
+    val.Reg64 -= jump;
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &val);
+    if (FAILED(hr)) {
+        return false;
+    }
+    fprintf(stderr, "[p0-host-resume] cpu=%u tsc_rewind=%.3fs (%s)\n",
+            cpu->cpu_index, (double)jump / 1000000000.0, why);
+    return true;
+}
+
+static void p0_whpx_tsc_guard_before_run(CPUState *cpu)
+{
+    X86CPU *x86_cpu;
+    CPUX86State *env;
+    P0WhpxTscGuard *s;
+    uint64_t cur_tsc, actual, expected, tol, dt_ns, tsc_khz;
+    uint32_t gen;
+    int64_t now;
+    uint64_t tc;
+
+    if (cpu->cpu_index < 0 ||
+        cpu->cpu_index >= (int)(sizeof(p0_tsc_guards) / sizeof(p0_tsc_guards[0]))) {
+        return;
+    }
+    if (!qemu_p0_win_monotonic_excludes_suspend()) {
+        return;
+    }
+    x86_cpu = X86_CPU(cpu);
+    env = &x86_cpu->env;
+    if (env->tsc_khz <= 0) {
+        return;
+    }
+    s = &p0_tsc_guards[cpu->cpu_index];
+    gen = p0_tsc_guard_gen;
+    if (s->gen != gen) {
+        s->gen = gen;
+        s->have = false;
+        s->iter = 0;
+        s->rewound_ticks = 0;
+    }
+    if (s->have) {
+        if (++s->iter < 512) {
+            return;
+        }
+        s->iter = 0;
+        tc = GetTickCount64();
+        if (tc >= s->last_tick_ms && tc - s->last_tick_ms < 2000) {
+            return;
+        }
+    }
+
+    if (!p0_whpx_read_guest_tsc(cpu, &cur_tsc)) {
+        return;
+    }
+    now = qemu_p0_win_monotonic_ns();
+    if (!s->have || now <= s->last_ns) {
+        s->have = true;
+        s->last_tsc = cur_tsc;
+        s->last_ns = now;
+        s->last_tick_ms = GetTickCount64();
+        return;
+    }
+
+    dt_ns = (uint64_t)(now - s->last_ns);
+    tsc_khz = (uint64_t)env->tsc_khz;
+    expected = (dt_ns / 1000000000ULL) * tsc_khz * 1000ULL +
+               ((dt_ns % 1000000000ULL) * tsc_khz) / 1000000ULL;
+    actual = cur_tsc - s->last_tsc;
+    /* 0.2% frequency tolerance + 50ms, in TSC ticks. */
+    tol = expected / 500ULL + tsc_khz * 50ULL;
+    if (actual > expected + tol) {
+        uint64_t jump = actual - expected;
+        if (p0_whpx_rewind_tsc(cpu, jump, "host-sleep-gap")) {
+            s->last_tsc = cur_tsc - jump;
+            s->rewound_ticks += jump;
+            s->last_ns = now;
+            s->last_tick_ms = GetTickCount64();
+            return;
+        }
+        if (!s->fail_logged) {
+            s->fail_logged = true;
+            fprintf(stderr, "[p0-host-resume] cpu=%u failed to write TSC virtual offset\n",
+                    cpu->cpu_index);
+        }
+    }
+    s->last_tsc = cur_tsc;
+    s->last_ns = now;
+    s->last_tick_ms = GetTickCount64();
+}
+#endif
+
 /* X64 Extended Control Registers */
 static void whpx_get_xcrs(CPUState *cpu)
 {
@@ -2797,6 +2954,10 @@ int whpx_vcpu_run(CPUState *cpu)
 
         whpx_inject_exceptions(cpu);
 
+#ifdef _WIN32
+        p0_whpx_tsc_guard_before_run(cpu);
+#endif
+
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
@@ -3244,6 +3405,12 @@ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 
     if (running) {
         env->tsc_valid = false;
+#ifdef _WIN32
+        /* Fresh TSC guard baseline after any stop/pause transition; this also
+         * keeps a sleep that occurred while QMP-paused from being "rewound"
+         * on the wrong assumption that the guest TSC advanced. */
+        p0_whpx_tsc_guard_reset();
+#endif
     }
 }
 
