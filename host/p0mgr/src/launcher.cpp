@@ -757,7 +757,7 @@ NativeLaunchResult LaunchNativeQemu() {
     Logf("LAUNCH x64 cpu split=%s smp=%d dual=%d p=%d e=%d",
          clusterSplit.c_str(), smp, dualCluster ? 1 : 0, pCores, eCores);
     int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
-    const std::string clocksource = EnvStr("P0_CLOCKSOURCE", "tsc");
+    const std::string clocksource = EnvStr("P0_CLOCKSOURCE", "hpet");
     const std::string guestVsync = EnvStr("P0_GUEST_VSYNC", "120");
     const std::string flushInterval = EnvStr("P0_FLUSH_INTERVAL", "800");
     const bool serialOff = EnvStr("P0_SERIAL_CONSOLE", "") == "0";

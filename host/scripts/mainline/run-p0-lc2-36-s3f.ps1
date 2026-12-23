@@ -51,7 +51,7 @@ Set-Content -LiteralPath (Join-Path $log 'data-cap.txt') -Value $dataLine -Encod
 
 $consolePart = if ($env:P0_SERIAL_CONSOLE -eq '0') { "console=ttynull" } else { "console=ttyS0,115200" }
 $androidConsole = if ($env:P0_SERIAL_CONSOLE -eq '0') { "androidboot.console=ttynull" } else { "androidboot.console=ttyS0" }
-$clocksource = if ($env:P0_CLOCKSOURCE) { $env:P0_CLOCKSOURCE } else { 'pit' }
+$clocksource = if ($env:P0_CLOCKSOURCE) { $env:P0_CLOCKSOURCE } else { 'hpet' }
 $guestVsync  = if ($env:P0_GUEST_VSYNC) { $env:P0_GUEST_VSYNC } else { '120' }
 $flushInterval = if ($env:P0_FLUSH_INTERVAL) { $env:P0_FLUSH_INTERVAL } else { '800' }
 $extraAppend = if ($env:P0_EXTRA_APPEND) { $env:P0_EXTRA_APPEND } else { '' }
