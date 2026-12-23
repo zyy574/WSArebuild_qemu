@@ -1188,34 +1188,76 @@ public:
             // occasionally the rendering is incorrect after hibernating and
             // waking up windows.
             // wglMakeCurrent will sometimes fail for a short period of time
-            // in such situation.
-            //
-            // For a stricter test, in addition to checking the return value, we
-            // might also want to check its error code. On my computer in such
-            // situation GetLastError() returns 0 (which is documented as
-            // success code). This is not a documented behaviour and is
-            // unreliable. But in case one needs to use it, here is the code:
-            //
-            //      while (!(isSuccess = dispatch->wglMakeCurrent(hdcDraw, hdcContext))
-            //           && GetLastError()==0) Sleep(16);
-            //
-
-            int count = 100;
-            while (!dispatch->wglMakeCurrent(hdcDraw, hdcContext)
-                   && --count > 0
-                   && !GetLastError()) {
+            // in such situation.  It can also fail with ERROR_BUSY when the
+            // same context is still current on another thread; retry until
+            // the other thread releases it, and never report success unless
+            // the call really succeeded and the expected context is current.
+            BOOL ok = FALSE;
+            DWORD lastErr = 0;
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                SetLastError(0);
+                ok = dispatch->wglMakeCurrent(hdcDraw, hdcContext);
+                if (ok) break;
+                lastErr = GetLastError();
+                if (lastErr != 0 && lastErr != ERROR_BUSY) break;
                 Sleep(16);
             }
-            if (count <= 0) {
-                D("Error: wglMakeCurrent() failed, error %d\n", (int)GetLastError());
+            if (!ok) {
+                fprintf(stderr,
+                        "[p0-gl] wglMakeCurrent FAILED: hdc=%p ctx=%p err=%lu tid=%lu\n",
+                        (void*)hdcDraw, (void*)hdcContext, (unsigned long)lastErr,
+                        (unsigned long)GetCurrentThreadId());
+                fflush(stderr);
                 return false;
+            }
+            if (hdcContext && dispatch->wglGetCurrentContext) {
+                HGLRC actualCtx = dispatch->wglGetCurrentContext();
+                if (actualCtx != hdcContext) {
+                    fprintf(stderr,
+                            "[p0-gl] WGL current mismatch after makeCurrent: want=%p got=%p hdc=%p tid=%lu\n",
+                            (void*)hdcContext, (void*)actualCtx, (void*)hdcDraw,
+                            (unsigned long)GetCurrentThreadId());
+                    fflush(stderr);
+                    return false;
+                }
             }
             ret = true;
         } else if (!dispatch->wglMakeContextCurrent) {
+            fprintf(stderr, "[p0-gl] wglMakeContextCurrent missing (read=%p draw=%p ctx=%p)\n",
+                    (void*)hdcRead, (void*)hdcDraw, (void*)hdcContext);
+            fflush(stderr);
             return false;
         } else {
-            ret = dispatch->wglMakeContextCurrent(
-                    hdcDraw, hdcRead, hdcContext);
+            BOOL ok = FALSE;
+            DWORD lastErr = 0;
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                SetLastError(0);
+                ok = dispatch->wglMakeContextCurrent(hdcDraw, hdcRead, hdcContext);
+                if (ok) break;
+                lastErr = GetLastError();
+                if (lastErr != 0 && lastErr != ERROR_BUSY) break;
+                Sleep(16);
+            }
+            if (!ok) {
+                fprintf(stderr,
+                        "[p0-gl] wglMakeContextCurrent FAILED: read=%p draw=%p ctx=%p err=%lu tid=%lu\n",
+                        (void*)hdcRead, (void*)hdcDraw, (void*)hdcContext,
+                        (unsigned long)lastErr, (unsigned long)GetCurrentThreadId());
+                fflush(stderr);
+                return false;
+            }
+            if (hdcContext && dispatch->wglGetCurrentContext) {
+                HGLRC actualCtx = dispatch->wglGetCurrentContext();
+                if (actualCtx != hdcContext) {
+                    fprintf(stderr,
+                            "[p0-gl] WGL dual current mismatch after makeCurrent: want=%p got=%p tid=%lu\n",
+                            (void*)hdcContext, (void*)actualCtx,
+                            (unsigned long)GetCurrentThreadId());
+                    fflush(stderr);
+                    return false;
+                }
+            }
+            ret = true;
         }
 
         if (ret) {

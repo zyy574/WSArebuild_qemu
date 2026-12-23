@@ -540,11 +540,57 @@ GL_APICALL void  GL_APIENTRY glBindAttribLocation(GLuint program, GLuint index, 
     }
 }
 
+// Before passing a VBO byte offset to the host glVertexAttribPointer*, make
+// sure the host's ARRAY_BUFFER binding really refers to the buffer the guest
+// shadow state thinks is bound.  Otherwise the host driver records the guest
+// offset as a client pointer in its VAO and dereferences it at draw time
+// (OpenGLOn12 AV in vertex upload).  If the guest local name no longer has a
+// global name (e.g. deleted through a shared context), leave the host VAO
+// untouched instead of installing a bogus client pointer.
+static bool s_p0HostArrayBufferReady(GLEScontext* ctx, const char* where) {
+    GLuint local = ctx->getBuffer(GL_ARRAY_BUFFER);
+    if (!local || !ctx->shareGroup().get()) return false;
+    GLuint expected = ctx->shareGroup()->getGlobalName(
+            NamedObjectType::VERTEXBUFFER, local);
+    GLint host = 0;
+    ctx->dispatcher().glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &host);
+    if (expected == 0) {
+        static int s_skipLog = 0;
+        if (s_skipLog++ < 4) {
+            fprintf(stderr, "[p0-gl] skip host VertexAttribPointer at %s: local=%u has no global buffer (host=%d)\n",
+                    where, local, host);
+            fflush(stderr);
+        }
+        return false;
+    }
+    if (static_cast<GLuint>(host) != expected) {
+        static int s_fixLog = 0;
+        if (s_fixLog++ < 8) {
+            fprintf(stderr, "[p0-gl] repair host ARRAY_BUFFER at %s: local=%u expected=%u host=%d\n",
+                    where, local, expected, host);
+            fflush(stderr);
+        }
+        ctx->dispatcher().glBindBuffer(GL_ARRAY_BUFFER, expected);
+    }
+    return true;
+}
+
 GL_APICALL void  GL_APIENTRY glBindBuffer(GLenum target, GLuint buffer){
     GET_CTX();
     SET_ERROR_IF(!GLESv2Validate::bufferTarget(ctx, target), GL_INVALID_ENUM);
 
+    GLuint prevBuffer = ctx->getBuffer(target);
     GLuint globalBufferName = ctx->bindBuffer(target,buffer);
+    if (buffer != 0 && globalBufferName == 0) {
+        // Never leave shadow state claiming a buffer is bound when the host
+        // could not create/bind it (e.g. transiently no current WGL context).
+        ctx->bindBuffer(target, prevBuffer);
+        globalBufferName = prevBuffer ? ctx->shareGroup()->getGlobalName(
+                NamedObjectType::VERTEXBUFFER, prevBuffer) : 0;
+        fprintf(stderr, "[p0-gl] glBindBuffer failed to materialize local=%u on target=0x%x, restored local=%u global=%u\n",
+                buffer, target, prevBuffer, globalBufferName);
+        fflush(stderr);
+    }
     ctx->dispatcher().glBindBuffer(target, globalBufferName);
 }
 
@@ -4682,7 +4728,7 @@ GL_APICALL void  GL_APIENTRY glVertexAttribPointer(GLuint index, GLint size, GLe
     if (type == GL_HALF_FLOAT_OES) type = GL_HALF_FLOAT;
 
     s_glPrepareVertexAttribPointer(ctx, index, size, type, normalized, stride, ptr, 0, false);
-    if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+    if (s_p0HostArrayBufferReady(ctx, "glVertexAttribPointer")) {
         ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribPointer(index, size, type, normalized, stride, ptr);
     }
@@ -4694,7 +4740,7 @@ GL_APICALL void  GL_APIENTRY glVertexAttribPointerWithDataSize(GLuint index, GLi
     if (type == GL_HALF_FLOAT_OES) type = GL_HALF_FLOAT;
 
     s_glPrepareVertexAttribPointer(ctx, index, size, type, normalized, stride, ptr, dataSize, false);
-    if (ctx->isBindedBuffer(GL_ARRAY_BUFFER)) {
+    if (s_p0HostArrayBufferReady(ctx, "glVertexAttribPointerWithDataSize")) {
         ctx->invalidateClientPointerCache();
         ctx->dispatcher().glVertexAttribPointer(index, size, type, normalized, stride, ptr);
     }
@@ -5283,3 +5329,7 @@ GL_APICALL GLenum GL_APIENTRY glGetGraphicsResetStatusEXT() {
 
 } // namespace translator
 } // namespace gles2
+
+
+
+
