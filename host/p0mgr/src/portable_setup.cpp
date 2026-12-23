@@ -508,13 +508,14 @@ std::wstring WriteDefaults(const std::wstring& root, const Probe& p) {
     auto addBool = [&](const char* k, bool v) { if (j[k].isNull()) j.set(k, Json::Bool(v)); };
     addNum("memMb", p.defaultMemMb);
     addNum("cpuCores", p.defaultCpu);
+    addNum("eCores", p0::HostDefaultECores());
     addStr("runMode", "ondemand");
     addNum("idleTimeoutSec", 300);
     addNum("dataMaxGb", 64);
     addStr("zramAlg", "lz4");
     addStr("memPolicy", "smart");
     addBool("vulkanEnabled", p.defaultVulkan);
-    addBool("freezeMask", false);
+    addBool("freezeMask", true);
     return p0::WriteFileAll(path, j.dump()) ? L"" : (L"写入 settings.json 失败: " + path);
 }
 

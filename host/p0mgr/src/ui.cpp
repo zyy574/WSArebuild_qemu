@@ -92,6 +92,27 @@ bool g_cardRectValid = false;
 UINT g_dpi = 96;
 float g_scale = 1.0f;
 
+UINT QueryWindowEffectiveDpi(HWND hwnd) {
+    if (!hwnd) return 0;
+    typedef UINT(WINAPI* FnGetDpiForWindow)(HWND);
+    static FnGetDpiForWindow fn = nullptr;
+    static bool probed = false;
+    if (!probed) {
+        probed = true;
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) fn = (FnGetDpiForWindow)(void*)GetProcAddress(u, "GetDpiForWindow");
+    }
+    if (fn) {
+        UINT d = fn(hwnd);
+        if (d >= 72 && d <= 960) return d;
+    }
+    HDC dc = GetDC(hwnd);
+    if (!dc) return 0;
+    UINT d = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(hwnd, dc);
+    return (d >= 72 && d <= 960) ? d : 0;
+}
+
 // 单实例转发服务端线程
 PipeServer g_selfSrv;
 std::thread g_selfThread;
@@ -1415,11 +1436,13 @@ void RenderOptions() {
     //       只在提交时把值规整到合法范围。
     struct OptionsDraft {
         bool loaded = false;
-        bool freeze = false;
-        int mem = 3072, cpu = 4, idle = 300, mode = 0, dataMax = 64;
+        bool freeze = true;
+        int mem = 3072, cpu = 4, ecpu = 4, idle = 300, mode = 0, dataMax = 64;
         std::string zram = "lz4";
         int policy = 1;  // 0=最小化内存占用, 1=智能管理
         bool vulkan = true;
+        float densityK = 0.65f;
+        float fontScaleK = 1.05f;
     };
     static OptionsDraft d;
     auto reloadFromEngine = [&]() {
@@ -1428,12 +1451,15 @@ void RenderOptions() {
         VmConfig c = g_eng->GetVmConfig();
         d.mem = c.memMb;
         d.cpu = c.cpuCores;
+        d.ecpu = c.eCores;
         d.idle = c.idleTimeoutSec;
         d.dataMax = c.dataMaxGb;
         d.mode = (c.runMode == RunMode::Always) ? 1 : 0;
         d.zram = c.zramAlg;
         d.policy = (c.memPolicy == MemPolicy::Minimize) ? 0 : 1;
         d.vulkan = c.vulkanEnabled;
+        d.densityK = (float)c.densityK;
+        d.fontScaleK = (float)c.fontScaleK;
         d.loaded = true;
     };
     if (!d.loaded && g_eng) reloadFromEngine();
@@ -1444,9 +1470,11 @@ void RenderOptions() {
         VmConfig c = g_eng->GetVmConfig();
         MemPolicy draftPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
         dirty = (d.freeze != g_eng->FreezeMask() || d.mem != c.memMb || d.cpu != c.cpuCores ||
+                 d.ecpu != c.eCores ||
                  d.idle != c.idleTimeoutSec || d.dataMax != c.dataMaxGb ||
                  d.mode != (int)c.runMode || d.zram != c.zramAlg || draftPolicy != c.memPolicy ||
-                 d.vulkan != c.vulkanEnabled);
+                 d.vulkan != c.vulkanEnabled || fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
+                 fabsf(d.fontScaleK - (float)c.fontScaleK) > 0.0005f);
     }
 
     // 冻结画面
@@ -1485,22 +1513,26 @@ void RenderOptions() {
             {
                 const p0::HostCpuTopology topo = p0::GetHostCpuTopology();
                 const int pMax = topo.pCores > 0 ? topo.pCores : 1;
-                // 预留给后续的大小核分组：当前只开放 P 核，其余组置灰显示本机总数。
+                const int eMax = topo.eCores > 0 ? topo.eCores : 0;
+                // P/E 双簇已启用；LPE 与超线程仍为预留项，置灰显示本机总数。
                 struct CpuGroupRow {
                     const char* label;
                     const char* id;
                     int total;
+                    int* value;
+                    int minAllowed;
+                    int maxAllowed;
                     bool enabled;
                 };
-                const CpuGroupRow rows[4] = {
-                    {"P 核", "##cpuCoresP", topo.pCores, true},
-                    {"E 核", "##cpuCoresE", topo.eCores, false},
-                    {"LPE 核", "##cpuCoresLpe", topo.lpeCores, false},
-                    {"超线程", "##cpuCoresHt", topo.htThreads, false},
+                CpuGroupRow rows[4] = {
+                    {"P 核", "##cpuCoresP", topo.pCores, &d.cpu, 1, pMax, true},
+                    {"E 核", "##cpuCoresE", topo.eCores, &d.ecpu, 0, eMax, eMax > 0},
+                    {"LPE 核", "##cpuCoresLpe", topo.lpeCores, nullptr, 0, 0, false},
+                    {"超线程", "##cpuCoresHt", topo.htThreads, nullptr, 0, 0, false},
                 };
                 for (int i = 0; i < 4; ++i) {
-                    const CpuGroupRow& row = rows[i];
-                    int value = row.enabled ? d.cpu : 0;
+                    CpuGroupRow& row = rows[i];
+                    int value = row.enabled && row.value ? *row.value : 0;
                     ImGui::PushID(i);
                     if (!row.enabled) ImGui::BeginDisabled();
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 12 * s);
@@ -1511,16 +1543,18 @@ void RenderOptions() {
                     const bool active = ImGui::IsItemActive();
                     ImGui::SameLine(0, 8 * s);
                     ImGui::Text("/ %d", row.total);
-                    if (row.enabled) {
-                        if (changed) d.cpu = value;
-                        if (d.cpu < 1) d.cpu = 1;
-                        if (!active && d.cpu > pMax) d.cpu = pMax;
+                    if (row.enabled && row.value) {
+                        if (changed) *row.value = value;
+                        if (*row.value < row.minAllowed) *row.value = row.minAllowed;
+                        if (!active && *row.value > row.maxAllowed) *row.value = row.maxAllowed;
                     }
                     if (!row.enabled) ImGui::EndDisabled();
                     ImGui::PopID();
                 }
-                DimWrapped("当前仅支持设置 P 核数（上限为本机 P 核总数）；E 核、LPE 核与超线程分组暂不支持分配。"
-                           "非异构机型将物理核心总数作为 P 核总数；默认取 P 核总数且不超过 6。");
+                DimWrapped("P 核：1..本机 P 核总数（默认取 P 核总数且不超过 6）；"
+                           "E 核：0..本机 E 核总数（默认取 min(4, 本机 E 核总数)，可用 0 关闭 E 核簇）；"
+                           "LPE 核与超线程暂不支持分配。vCPU 总数为 P 核数 + E 核数，"
+                           "双簇开启时 guest 前台 cpuset 绑定 big 簇、后台 cpuset 绑定 little 簇。");
             }
 
             ImGui::TextUnformatted("ZRAM 压缩算法");
@@ -1576,6 +1610,31 @@ void RenderOptions() {
     ImGui::Spacing();
     ImGui::Separator();
 
+    // 显示缩放（混合模式：density + font_scale）
+    SectionHeader("显示缩放（混合模式）");
+    {
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
+            ImGui::TextUnformatted("显示密度倍率（density）");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputFloat("##densityK", &d.densityK, 0.05f, 0.10f, "%.2f");
+            DimWrapped("Android display density = 物理 density × Windows 缩放比例 × 该倍率；"
+                       "纯比例计算，不保留 100% 基线。越小整体布局越紧凑。范围 0.50–2.00。");
+
+            ImGui::TextUnformatted("字体缩放倍率（font_scale）");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputFloat("##fontScaleK", &d.fontScaleK, 0.05f, 0.10f, "%.2f");
+            DimWrapped("在 display density 缩放结果之上再额外缩放 Android 字体（只影响文字，"
+                       "不改变图标、间距和布局）。范围 0.50–2.00。");
+
+            DimWrapped("默认 density 0.65（ARM 200% 缩放时约 277）、font_scale 1.05 为混合模式："
+                       "整体按 Windows 缩放纯比例向下调，字体在整体缩放基础上再放大 5%；两项均立即生效。");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
     // 数据目录
     SectionHeader("数据目录");
     {
@@ -1618,19 +1677,31 @@ void RenderOptions() {
             int mem = d.mem < 512 ? 512 : (d.mem > 16384 ? 16384 : d.mem);
             const p0::HostCpuTopology topo = p0::GetHostCpuTopology();
             const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+            const int eMax = topo.eCores > 0 ? topo.eCores : 0;
             int cpu = d.cpu < 1 ? 1 : (d.cpu > pMax ? pMax : d.cpu);
+            int ecpu = d.ecpu < 0 ? 0 : (d.ecpu > eMax ? eMax : d.ecpu);
             int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
             int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
-            d.mem = mem; d.cpu = cpu; d.idle = idle; d.dataMax = dataMax;
+            float densityK = d.densityK;
+            if (densityK < 0.50f) densityK = 0.50f;
+            if (densityK > 2.00f) densityK = 2.00f;
+            float fontScaleK = d.fontScaleK;
+            if (fontScaleK < 0.50f) fontScaleK = 0.50f;
+            if (fontScaleK > 2.00f) fontScaleK = 2.00f;
+            d.mem = mem; d.cpu = cpu; d.ecpu = ecpu; d.idle = idle; d.dataMax = dataMax;
+            d.densityK = densityK; d.fontScaleK = fontScaleK;
             VmConfig c;
             c.memMb = mem;
             c.cpuCores = cpu;
+            c.eCores = ecpu;
             c.idleTimeoutSec = idle;
             c.dataMaxGb = dataMax;
             c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
             c.zramAlg = (d.zram == "zstd") ? "zstd" : "lz4";
             c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
             c.vulkanEnabled = d.vulkan;
+            c.densityK = densityK;
+            c.fontScaleK = fontScaleK;
             const VmConfig old = g_eng->GetVmConfig();
             const bool oldFreeze = g_eng->FreezeMask();
             std::string restartFields;
@@ -1640,13 +1711,14 @@ void RenderOptions() {
             };
             if (c.memMb != old.memMb) addRestartField("最大内存");
             if (c.cpuCores != old.cpuCores) addRestartField("CPU 核心数");
+            if (c.eCores != old.eCores) addRestartField("E 核数");
             if (c.zramAlg != old.zramAlg) addRestartField("ZRAM 算法");
             if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
             if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
-            Logf("UI options apply freeze=%d maxMem=%d cpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
-                 d.freeze ? 1 : 0, c.memMb, c.cpuCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
+                 d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
                  c.zramAlg.c_str(), c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                 c.vulkanEnabled ? 1 : 0);
+                 c.vulkanEnabled ? 1 : 0, c.densityK, c.fontScaleK);
             g_eng->PostSetFreezeMask(d.freeze);
             g_eng->PostSetVmConfig(c);
             const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
@@ -2397,6 +2469,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 ClearIconCache();  // 图标按新 DPI 的显示尺寸重新下采样解码
                 ApplyStyleAndFonts(true);
             }
+            if (g_eng && nd >= 72) g_eng->SetHostDpi((int)nd);
             return 0;
         }
         case WM_P0_REFRESH:
@@ -2599,6 +2672,14 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         return 1;
     }
     g_hwnd = hwnd;
+    {
+        UINT wdpi = QueryWindowEffectiveDpi(hwnd);
+        if (wdpi >= 72 && wdpi != g_dpi) {
+            g_dpi = wdpi;
+            g_scale = (float)wdpi / 96.0f;
+        }
+        if (eng) eng->SetHostDpi((int)g_dpi);
+    }
     g_trayTip = L"P0 管理器";
     TrayAddOrUpdate();
     UpdateTrayStatusTip();

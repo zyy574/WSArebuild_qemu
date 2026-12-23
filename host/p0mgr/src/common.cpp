@@ -334,6 +334,13 @@ int HostDefaultCpuCores() {
     return p;
 }
 
+int HostDefaultECores() {
+    int e = GetHostCpuTopology().eCores;
+    if (e < 0) e = 0;
+    if (e > 4) e = 4;
+    return e;
+}
+
 std::wstring ResolveLaunchScript() {
     const std::string over = EnvStr("P0MGR_LAUNCH_SCRIPT", "");
     if (!over.empty()) return Utf8ToWide(over);

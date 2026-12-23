@@ -586,6 +586,35 @@ NativeLaunchResult LaunchNativeQemu() {
 
     int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", HostDefaultCpuCores()));
     if (smp < 1) smp = HostDefaultCpuCores();
+    // ARM dual-cluster topology: split big:little.  p0mgr now injects explicit
+    // P/E vCPU counts; fall back to legacy 4:4 when only smp=8 is provided.
+    int pCores = EnvInt("P0_QEMU_CPU_P_CORES", -1);
+    int eCores = EnvInt("P0_QEMU_CPU_E_CORES", -1);
+    std::string clusterSplit;
+    if (pCores >= 1 && eCores >= 0) {
+        smp = pCores + eCores;
+        if (smp < 1) smp = 1;
+        clusterSplit = std::to_string(pCores) + ":" + std::to_string(eCores);
+    } else {
+        clusterSplit = EnvStr("P0_VCPU_CLUSTER_SPLIT", smp == 8 ? "4:4" : "");
+    }
+    unsigned clusterCores = 0, clusterLittle = 0;
+    const bool splitOk =
+        sscanf(clusterSplit.c_str(), "%u:%u", &clusterCores, &clusterLittle) == 2 &&
+        clusterCores > 0 && clusterLittle > 0 && (int)(clusterCores + clusterLittle) == smp;
+    const bool dualCluster = splitOk && clusterCores == clusterLittle;
+    if (splitOk) {
+        env.SetUtf8("P0_VCPU_CLUSTER_SPLIT", clusterSplit);
+    } else {
+        env.Clear(L"P0_VCPU_CLUSTER_SPLIT");
+    }
+    if (dualCluster) {
+        env.SetUtf8("P0_GUEST_LITTLE_CAP", EnvStr("P0_GUEST_LITTLE_CAP", "870"));
+    } else {
+        env.Clear(L"P0_GUEST_LITTLE_CAP");
+    }
+    Logf("LAUNCH arm64 cpu split=%s smp=%d dual=%d p=%d e=%d",
+         clusterSplit.c_str(), smp, dualCluster ? 1 : 0, pCores, eCores);
     int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
     if (memMb < 1024) memMb = 1024;
     std::string dispSize = EnvStr("P0_DISPLAY_SIZE", "1280x720");
@@ -623,7 +652,12 @@ NativeLaunchResult LaunchNativeQemu() {
     add(L"-M"); add(L"virt,gic-version=3");
     add(L"-accel"); add(L"whpx");
     add(L"-cpu"); add(L"max");
-    add(L"-smp"); add(L"cores=" + std::to_wstring(smp));
+    add(L"-smp");
+    if (dualCluster) {
+        add(L"clusters=2,cores=" + std::to_wstring(clusterCores));
+    } else {
+        add(L"cores=" + std::to_wstring(smp));
+    }
     add(L"-m"); add(std::to_wstring(memMb));
     add(L"-display"); add(L"none");
     add(L"-monitor"); add(L"none");
@@ -682,6 +716,7 @@ NativeLaunchResult LaunchNativeQemu() {
     env.SetUtf8("P0_GUEST_IP", "10.0.2.15");
     env.SetUtf8("P0_TOUCH_TIMING", "1");
     env.SetUtf8("P0_MULTI_PAINT", "1");
+    env.SetUtf8("P0_VCPU_BIGBIND", EnvStr("P0_VCPU_BIGBIND", "1"));
     const std::string extraAppend = EnvStr(
         "P0_EXTRA_APPEND",
         "androidboot.qemu.external.displays=0,1280,720,160,0,1,1280,720,160,0,2,1280,720,160,0");
@@ -693,6 +728,34 @@ NativeLaunchResult LaunchNativeQemu() {
 
     int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", HostDefaultCpuCores()));
     if (smp < 1) smp = HostDefaultCpuCores();
+    int pCores = EnvInt("P0_QEMU_CPU_P_CORES", -1);
+    int eCores = EnvInt("P0_QEMU_CPU_E_CORES", -1);
+    if (pCores >= 1 && eCores >= 0) {
+        smp = pCores + eCores;
+        if (smp < 1) smp = 1;
+    } else {
+        pCores = smp;
+        eCores = 0;
+    }
+    const bool dualCluster = (pCores > 0 && eCores > 0);
+    const std::string clusterSplit = std::to_string(pCores) + ":" + std::to_string(eCores);
+    if (dualCluster) {
+        env.SetUtf8("P0_VCPU_CLUSTER_SPLIT", clusterSplit);
+    } else {
+        env.Clear(L"P0_VCPU_CLUSTER_SPLIT");
+    }
+    std::string cpusetPart;
+    if (dualCluster) {
+        const std::string bigMask =
+            pCores == 1 ? "0" : ("0-" + std::to_string(pCores - 1));
+        const std::string littleMask =
+            eCores == 1 ? std::to_string(pCores)
+                        : (std::to_string(pCores) + "-" + std::to_string(pCores + eCores - 1));
+        cpusetPart = "androidboot.p0.bigcpus=" + bigMask +
+                     " androidboot.p0.littlecpus=" + littleMask + " ";
+    }
+    Logf("LAUNCH x64 cpu split=%s smp=%d dual=%d p=%d e=%d",
+         clusterSplit.c_str(), smp, dualCluster ? 1 : 0, pCores, eCores);
     int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
     const std::string clocksource = EnvStr("P0_CLOCKSOURCE", "tsc");
     const std::string guestVsync = EnvStr("P0_GUEST_VSYNC", "120");
@@ -731,7 +794,7 @@ NativeLaunchResult LaunchNativeQemu() {
         "androidboot.qemu.virtiowifi=1 androidboot.qemu.settings.system.screen_off_timeout=2147483647 " +
         hwcodecPart +
         "androidboot.qemu.camera_hq_edge_processing=0 androidboot.qemu.camera_protocol_ver=1 " +
-        std::string(kAdbPubKey) + "bootconfig ";
+        cpusetPart + std::string(kAdbPubKey) + "bootconfig ";
 
     const std::wstring logcatFile = JoinPath(logDir, L"guest-logcat.txt");
     DeleteFileIfExists(logcatFile);

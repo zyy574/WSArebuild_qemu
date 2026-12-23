@@ -66,6 +66,7 @@ int HostPhysicalCoreCount();
 int HostPCoreCount();       // 异构取最高 EfficiencyClass 核心数；非异构=物理核心数
 int HostDefaultMemMb();     // <=16G 取一半；>16G 取 8G
 int HostDefaultCpuCores();  // P 核数，上限 6
+int HostDefaultECores();    // E 核默认数：min(4, 本机 E 核总数)；非异构为 0
 // 冷启脚本：从 exe 目录向上找 ..\api36\launch-36-s3f.ps1（bin\x64 布局与根布局皆可）
 std::wstring ResolveLaunchScript();
 

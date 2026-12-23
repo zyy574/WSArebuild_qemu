@@ -56,6 +56,7 @@ def serial_cmd(cmd):
 def base_env(mem, cpu, mode, idle):
     e = os.environ.copy()
     e.update({'P0MGR_QEMU_MEM_MB':str(mem), 'P0MGR_QEMU_CPU_CORES':str(cpu),
+              'P0MGR_QEMU_E_CORES':'0',
               'P0MGR_RUN_MODE':mode, 'P0MGR_IDLE_TIMEOUT_SEC':str(idle),
               'P0MGR_SERIAL_PORT':'7002', 'P0MGR_SELF_PIPE':r'\\.\pipe\p0mgr'})
     return e

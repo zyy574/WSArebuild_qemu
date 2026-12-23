@@ -267,10 +267,70 @@ def run_s5():
         r.stop()
 
 
+def run_s6():
+    """关 A 后延迟窗口内马上启动 B：应取消尚未执行的 drop_caches/回收，不得卡住 B。"""
+    r = Runner('min_cancel', (17370, 17371, 17372), 'minimize', {
+        'P0MGR_DROPCACHE_DELAY_MS': '3000',
+    })
+    try:
+        if not r.start():
+            return False, 'attach_not_ready'
+        subprocess.run([EXE, '--launch', 'com.demo.alpha'], env=r.env, capture_output=True, timeout=30)
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=Live'), 20, 'alpha live'):
+            return False, 'launch'
+        lm = len(r.logtext())
+        r.mockctl('emit', event='CLOSE_REQ', disp=2, pkg='com.demo.alpha')
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=NotRunning', since=lm), 15, 'closed'):
+            return False, 'close'
+        if not r.wait(lambda: r.log_has(r'DROPCACHE arm pkg=com\.demo\.alpha', since=lm), 8, 'drop armed'):
+            return False, 'drop_arm'
+        subprocess.run([EXE, '--launch', 'com.demo.beta'], env=r.env, capture_output=True, timeout=30)
+        ok_cancel = r.wait(lambda: r.log_has(r'DROPCACHE cancel reason=launch', since=lm), 8, 'drop cancel')
+        ok_live = r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.beta state=Live'), 20, 'beta live')
+        time.sleep(3.6)
+        tail = r.logtext()[lm:]
+        no_reclaim = re.search(r'RECLAIM (trigger|start).*reason=close-minimize', tail) is None
+        no_drop = re.search(r'DROPCACHE run ok=1', tail) is None
+        ok = ok_cancel and ok_live and no_reclaim and no_drop
+        return ok, 'cancel=%s beta_live=%s no_reclaim=%s no_drop=%s' % (
+            ok_cancel, ok_live, no_reclaim, no_drop)
+    finally:
+        r.stop()
+
+
+def run_s7():
+    """关 A 时 B 窗口仍可见：close-minimize 应跳过完整回收，不干扰 B。"""
+    r = Runner('min_visible', (17380, 17381, 17382), 'minimize', {
+        'P0MGR_DROPCACHE_DELAY_MS': '1200',
+    })
+    try:
+        if not r.start():
+            return False, 'attach_not_ready'
+        subprocess.run([EXE, '--launch', 'com.demo.alpha'], env=r.env, capture_output=True, timeout=30)
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=Live'), 20, 'alpha live'):
+            return False, 'launch_alpha'
+        subprocess.run([EXE, '--launch', 'com.demo.beta'], env=r.env, capture_output=True, timeout=30)
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.beta state=Live'), 20, 'beta live'):
+            return False, 'launch_beta'
+        lm = len(r.logtext())
+        r.mockctl('emit', event='CLOSE_REQ', disp=2, pkg='com.demo.alpha')
+        if not r.wait(lambda: r.log_has(r'STATE pkg=com\.demo\.alpha state=NotRunning', since=lm), 15, 'closed'):
+            return False, 'close'
+        ok_skip = r.wait(lambda: r.log_has(r'RECLAIM skip reason=close-minimize visible_app=1', since=lm), 8, 'skip visible')
+        time.sleep(0.8)
+        tail = r.logtext()[lm:]
+        no_reclaim = re.search(r'RECLAIM (trigger|start).*reason=close-minimize', tail) is None
+        ok = ok_skip and no_reclaim
+        return ok, 'skip=%s no_reclaim=%s' % (ok_skip, no_reclaim)
+    finally:
+        r.stop()
+
+
 def main():
     all_ok = True
     for name, fn in (('S1_smart_close', run_s1), ('S2_smart_host_low', run_s2), ('S3_minimize_close', run_s3),
-                     ('S4_smart_reconcile_exit', run_s4), ('S5_minimize_reconcile_exit', run_s5)):
+                     ('S4_smart_reconcile_exit', run_s4), ('S5_minimize_reconcile_exit', run_s5),
+                     ('S6_minimize_launch_cancel', run_s6), ('S7_minimize_visible_skip', run_s7)):
         try:
             ok, detail = fn()
         except Exception as ex:

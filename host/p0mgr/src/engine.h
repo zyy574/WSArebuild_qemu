@@ -39,12 +39,18 @@ enum class MemPolicy { Smart, Minimize };
 // 实例/VM 配置（选项页编辑，写入 data\settings.json）
 struct VmConfig {
     int memMb = 3072;          // 最大内存（guest 最大内存 / balloon 上限 MB，QEMU -m）
-    int cpuCores = 4;          // QEMU -smp cores
+    int cpuCores = 4;          // P 核 vCPU 数（QEMU -smp cores 的一部分；双簇 big 簇）
+    int eCores = 4;            // E 核 vCPU 数（双簇 little 簇）；0=仅 P 核/单簇
     RunMode runMode = RunMode::OnDemand;
     int idleTimeoutSec = 300;  // 按需模式无窗口多久自动关实例；0=禁用
     int dataMaxGb = 64;        // data 分区虚拟容量上限 GiB（稀疏 qcow2；下次启动生效，缩小需重置）
     std::string zramAlg = "lz4"; // guest zram 压缩算法："lz4" / "zstd"（下次启动生效）
     MemPolicy memPolicy = MemPolicy::Smart; // 内存管理偏好（立即生效）
+    // 显示缩放（混合模式，立即生效）：
+    //   densityK  : Android display density = 物理 density × Windows 缩放比例 × densityK
+    //   fontScaleK: Android font_scale（在 density 缩放之外额外只缩放文字）
+    double densityK = 0.65;   // 默认：200% Windows 缩放时 213*2*0.65≈277（等比例锚定 277）
+    double fontScaleK = 1.05;
     // 全局 Vulkan 开关（P0_GFX_VULKAN=1/0；下次启动实例生效）
     // ARM64 上 Vulkan 适配暂时挂起，默认关闭；x64 默认开启。
 #if defined(_M_ARM64)
@@ -119,6 +125,8 @@ public:
     void PostSetFreezeMask(bool on);   /* task 1: freeze presentation switch (persist + push to QEMU) */
     bool FreezeMask() const { return freezeMask_; }
     void PostSetVmConfig(const VmConfig& c);  /* 选项页：最大内存/CPU/运行模式/空闲超时/data 上限/ZRAM 算法/内存偏好（持久化，部分重启生效） */
+    /* 宿主窗口 effective DPI（WM_DPICHANGED / GetDpiForWindow）；用于 Android display density 跟随 Windows 缩放。 */
+    void SetHostDpi(int dpi);
     VmConfig GetVmConfig() const;             /* 加锁拷贝，供 UI 显示 */
     void ApplyVmConfigAtBoot();               /* 把内存/CPU/ZRAM/内存偏好写入当前进程环境，供 SpawnLauncher 继承 */
     void PostInstallApk(const std::wstring& apkPath); /* install an APK into the guest and refresh catalog */
@@ -137,7 +145,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, Shutdown };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, ApplyDensity, Shutdown };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -184,7 +192,15 @@ private:
     /* P0 H1: true physical 1:1 external display mode via guest HWC3 property. */
     bool EnsureWmOverrideReset(int disp);
     bool ApplyDisplayPhysicalSize(int disp, int w, int h, const char* why);
-bool SetDisplayPower(int disp, bool on); /* managed external display power on/off (guest SF skips OFF displays) */
+    /* 混合显示缩放：density 按 Windows 缩放纯比例计算，font_scale 独立乘字体倍率；
+     * 两者都在 attach / DPI 变化 / 设置变化 / 对账时幂等下发。 */
+    void ApplyAllDisplayDensities(const char* why);
+    bool ApplyDisplayDensity(int disp, int hostDpi, double densityK, const char* why, int* outTarget = nullptr);
+    bool ResetDisplayDensity(int disp, const char* why);
+    void ApplyAndroidFontScale(double target, const char* why);
+    bool ApplyAndroidFontScaleSerial(double target, const char* why);
+    int HostDpiForDisplay(int disp);
+    bool SetDisplayPower(int disp, bool on); /* managed external display power on/off (guest SF skips OFF displays) */
     /* Host appframe minimized/restored: SF-only display power so the guest
      * activity stays resumed while SF/HWC stops composing that screen. */
     bool SetWindowMinimized(int disp, bool minimized);
@@ -233,10 +249,26 @@ bool SetDisplayPower(int disp, bool on); /* managed external display power on/of
     std::atomic<bool> abortBoot_{false};   /* task 3: host-exit stop aborts a cold boot wait */
     std::atomic<bool> exiting_{false};     /* tray/host exit in progress: drop queued/new launches */
     std::atomic<bool> ready_{false};
+    std::atomic<int> hostDpi_{96};         /* UI thread 写入；worker 读取，计算 density 目标 */
+    struct DensityState {
+        int hostDpi = -1;
+        int target = -1;
+        double densityK = -1.0;
+        bool ok = false;
+        uint64_t attemptMs = 0;
+    };
+    std::map<int, DensityState> densityState_;      /* worker-only: 上次成功下发/校验的 density */
+    std::map<int, HWND> densityFrameHwnd_;          /* worker-only: disp -> P0AppFrame HWND（用于 per-monitor DPI） */
+    struct FontScaleState {
+        double target = -1.0;
+        bool ok = false;
+        uint64_t attemptMs = 0;
+    };
+    FontScaleState fontScaleState_;                 /* worker-only: 上次成功下发/校验的 Android font_scale */
     std::atomic<bool> stopping_{false};    /* UI: user stop in flight -> show "正在停止" + spinner */
     std::atomic<bool> restarting_{false};  /* UI: restart = stop then start in flight -> "正在重启" + spinner */
     bool freshColdBoot_ = false;           /* worker-only: current AttachAll follows a cold boot */
-    std::atomic<bool> freezeMask_{false};  /* task 1: true = fixed mask (blank + icon), false = real frame */
+    std::atomic<bool> freezeMask_{true};  /* 默认勾选：true = 固定遮罩（不抓帧），false = 实时帧 */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
     uint64_t idleSinceMs_ = 0;             /* worker-only: 首个“无任何应用窗口”的时刻；0=尚未进入空闲 */
     uint64_t dropCacheDueMs_ = 0;          /* worker-only: D 的延迟 drop_caches 到期时刻；0=无待办 */

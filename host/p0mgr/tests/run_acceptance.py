@@ -202,6 +202,7 @@ def base_env(cold=False):
         'P0MGR_AGENT_PORT': str(AGENT_PORT),
         'P0MGR_SERIAL_PORT': str(SERIAL_PORT),
         'P0MGR_CTL_PIPE': CTL_PIPE,
+        'P0MGR_FREEZE_MASK': '0',  # 冻结遮罩默认改为勾选；旧流程用显式 0 保持实时帧，8b 单独设 1
         'P0MGR_LAUNCH_SCRIPT': LAUNCH_SCRIPT,
         'P0MGR_DISABLE_AMHELPER': '1',  # §44: mock has no guest helper; serial paths under test
         # 跨应用跳转要搬 guest task（AmHelper MOVETASK）；mock 没有 guest helper，

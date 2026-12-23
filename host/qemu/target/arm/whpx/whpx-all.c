@@ -392,15 +392,27 @@ static void whpx_psci_cpu_off(ARMCPU *arm_cpu)
 }
 
 #ifdef _WIN32
-/* P0 (T05 V0): soft-bind this vCPU thread to the highest-EfficiencyClass
- * CPU Sets (big-core class) via SetThreadSelectedCpuSets, so the Windows
- * scheduler cannot park vCPUs on little cores. Class-level soft bind:
- * the thread may migrate freely within the big class (boost/parking
- * preserved). Env-gated: P0_VCPU_BIGBIND=1. One log line per vCPU. */
+/* P0 (T05 V1): soft-bind this vCPU thread to the highest-EfficiencyClass
+ * CPU cluster. Default mode is only a scheduler HINT:
+ * SetThreadIdealProcessorEx names a big-core logical processor, but the
+ * thread's allowed CPU set stays the whole system (no affinitized subset),
+ * so Windows core parking keeps accounting for it as normal movable work
+ * and cannot get stuck parking the subset the vCPU is restricted to
+ * (MS Learn: core parking is not always optimal when threads are
+ * affinitized to a non-trivial subset of CPUs). The old CPU-set binding
+ * (which left the big cluster parked at its min P-state under load) is
+ * kept for A/B via env value "cpuset".
+ * Env-gated: P0_VCPU_BIGBIND=1 (or "ideal") -> ideal-processor hint;
+ *            P0_VCPU_BIGBIND=cpuset          -> SetThreadSelectedCpuSets.
+ * SMT is not enabled yet: ideal targets are chosen per physical core
+ * (RelationProcessorCore), never per logical SMT sibling.
+ * One log line per vCPU. */
 typedef BOOL (WINAPI *P0PFN_GetSystemCpuSetInformation)(
     SYSTEM_CPU_SET_INFORMATION *, ULONG, PULONG, HANDLE, ULONG);
 typedef BOOL (WINAPI *P0PFN_SetThreadSelectedCpuSets)(
     HANDLE, const ULONG *, ULONG);
+typedef BOOL (WINAPI *P0PFN_SetThreadIdealProcessorEx)(
+    HANDLE, PPROCESSOR_NUMBER, PPROCESSOR_NUMBER);
 
 /* P0 (ARM64 EcoQoS): mark this QEMU process as performance-sensitive by
  * clearing ExecutionSpeed throttling on the process itself. This is a
@@ -457,35 +469,183 @@ static void p0_whpx_disable_ecoqos(void)
     fflush(stderr);
 }
 
+static void p0_sort_cpu_list(USHORT *grp, BYTE *num, ULONG n)
+{
+    ULONG k;
+
+    /* Order by (Group, LogicalProcessorIndex) so vCPU -> host core mapping is
+     * deterministic. */
+    for (k = 1; k < n; k++) {
+        USHORT g = grp[k];
+        BYTE c = num[k];
+        ULONG j = k;
+
+        while (j > 0 && (grp[j - 1] > g ||
+                         (grp[j - 1] == g && num[j - 1] > c))) {
+            grp[j] = grp[j - 1];
+            num[j] = num[j - 1];
+            j--;
+        }
+        grp[j] = g;
+        num[j] = c;
+    }
+}
+
+typedef struct {
+    USHORT grp;
+    BYTE num;
+    BYTE eff;
+    unsigned threads;
+} P0PhysCore;
+
+/* Collect one representative logical processor per physical core.  Windows
+ * exposes SMT siblings as separate logical CPUs with the same EfficiencyClass;
+ * mapping guest vCPUs by logical-processor index would therefore place two
+ * vCPUs on two threads of the same physical core.  SMT is intentionally not
+ * exposed to the guest for now: choose the lowest logical index in each core
+ * as the deterministic ideal target and leave its siblings to the host
+ * scheduler. */
+static ULONG p0_collect_phys_cores(const SYSTEM_CPU_SET_INFORMATION *info,
+                                   ULONG info_len, P0PhysCore **out,
+                                   ULONG *smt_ignored)
+{
+    typedef BOOL (WINAPI *P0PFN_GetLogicalProcessorInformationEx)(
+        LOGICAL_PROCESSOR_RELATIONSHIP,
+        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PDWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    P0PFN_GetLogicalProcessorInformationEx pGet;
+    DWORD len = 0, off;
+    BYTE *buf;
+    P0PhysCore *cores;
+    ULONG cap, n = 0, smt = 0, i;
+
+    *out = NULL;
+    if (smt_ignored) {
+        *smt_ignored = 0;
+    }
+    pGet = (P0PFN_GetLogicalProcessorInformationEx)
+        (k32 ? (void *)GetProcAddress(k32,
+                                      "GetLogicalProcessorInformationEx")
+             : NULL);
+    if (!pGet) {
+        return 0;
+    }
+    pGet(RelationProcessorCore, NULL, &len);
+    if (!len) {
+        return 0;
+    }
+    buf = g_malloc0(len);
+    if (!pGet(RelationProcessorCore,
+              (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        g_free(buf);
+        return 0;
+    }
+    cap = len / 8 + 1;
+    cores = g_malloc0(sizeof(*cores) * cap);
+    for (off = 0; off + sizeof(DWORD) * 2 <= len;) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e =
+            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+
+        if (e->Size < sizeof(DWORD) * 2 || off + e->Size > len) {
+            break;
+        }
+        if (e->Relationship == RelationProcessorCore) {
+            USHORT best_g = 0xffff;
+            BYTE best_n = 0;
+            unsigned threads = 0, bit;
+            WORD gi;
+
+            for (gi = 0; gi < e->Processor.GroupCount; gi++) {
+                USHORT g = e->Processor.GroupMask[gi].Group;
+                KAFFINITY mask = e->Processor.GroupMask[gi].Mask;
+
+                for (bit = 0; bit < sizeof(KAFFINITY) * 8; bit++) {
+                    if (mask & ((KAFFINITY)1 << bit)) {
+                        threads++;
+                        if (g < best_g || (g == best_g && bit < best_n)) {
+                            best_g = g;
+                            best_n = (BYTE)bit;
+                        }
+                    }
+                }
+            }
+            if (threads && n < cap) {
+                BYTE eff = e->Processor.EfficiencyClass;
+                bool found = false;
+
+                for (i = 0; i < info_len / sizeof(*info); i++) {
+                    if (info[i].Type == CpuSetInformation &&
+                        info[i].CpuSet.Group == best_g &&
+                        info[i].CpuSet.LogicalProcessorIndex == best_n) {
+                        eff = info[i].CpuSet.EfficiencyClass;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    eff = e->Processor.EfficiencyClass;
+                }
+                cores[n].grp = best_g;
+                cores[n].num = best_n;
+                cores[n].eff = eff;
+                cores[n].threads = threads;
+                n++;
+                if (threads > 1) {
+                    smt += threads - 1;
+                }
+            }
+        }
+        off += e->Size;
+    }
+    g_free(buf);
+    if (!n) {
+        g_free(cores);
+        return 0;
+    }
+    for (i = 1; i < n; i++) {
+        P0PhysCore c = cores[i];
+        ULONG j = i;
+
+        while (j > 0 && (cores[j - 1].grp > c.grp ||
+                         (cores[j - 1].grp == c.grp &&
+                          cores[j - 1].num > c.num))) {
+            cores[j] = cores[j - 1];
+            j--;
+        }
+        cores[j] = c;
+    }
+    *out = cores;
+    if (smt_ignored) {
+        *smt_ignored = smt;
+    }
+    return n;
+}
+
 static void p0_whpx_soft_bind_big(unsigned cpu_index)
 {
     static bool s_bound[128];
-    ULONG len = 0, i, n_big = 0;
+    ULONG len = 0, i, n_big = 0, n_little = 0;
     SYSTEM_CPU_SET_INFORMATION *info;
-    ULONG *ids;
-    BYTE max_eff = 0;
-    BOOL ok;
-    P0PFN_GetSystemCpuSetInformation pGetInfo;
-    P0PFN_SetThreadSelectedCpuSets pSetSets;
+    BYTE max_eff = 0, min_eff = 0;
+    const char *env;
     HMODULE k32;
+    P0PFN_GetSystemCpuSetInformation pGetInfo;
 
     if (cpu_index >= 128 || s_bound[cpu_index]) {
         return;
     }
     s_bound[cpu_index] = true;
-    if (!getenv("P0_VCPU_BIGBIND")) {
+    env = getenv("P0_VCPU_BIGBIND");
+    if (!env || !env[0]) {
         return;
     }
     /* Resolve dynamically: QEMU's _WIN32_WINNT gating hides these
-     * declarations even though the struct type is visible. */
+     * declarations even though the struct types are visible. */
     k32 = GetModuleHandleW(L"kernel32.dll");
     pGetInfo = (P0PFN_GetSystemCpuSetInformation)
         (k32 ? (void *)GetProcAddress(k32, "GetSystemCpuSetInformation")
              : NULL);
-    pSetSets = (P0PFN_SetThreadSelectedCpuSets)
-        (k32 ? (void *)GetProcAddress(k32, "SetThreadSelectedCpuSets")
-             : NULL);
-    if (!pGetInfo || !pSetSets) {
+    if (!pGetInfo) {
         fprintf(stderr, "[p0-vcpu-bind] cpu=%u unresolved\n", cpu_index);
         fflush(stderr);
         return;
@@ -499,24 +659,194 @@ static void p0_whpx_soft_bind_big(unsigned cpu_index)
         g_free(info);
         return;
     }
+    min_eff = 0xff;
     for (i = 0; i < len / sizeof(*info); i++) {
-        if (info[i].Type == CpuSetInformation &&
-            info[i].CpuSet.EfficiencyClass > max_eff) {
-            max_eff = info[i].CpuSet.EfficiencyClass;
+        if (info[i].Type == CpuSetInformation) {
+            BYTE eff = info[i].CpuSet.EfficiencyClass;
+
+            if (eff > max_eff) {
+                max_eff = eff;
+            }
+            if (eff < min_eff) {
+                min_eff = eff;
+            }
         }
     }
-    ids = g_malloc0(sizeof(ULONG) * (len / sizeof(*info) + 1));
     for (i = 0; i < len / sizeof(*info); i++) {
-        if (info[i].Type == CpuSetInformation &&
-            info[i].CpuSet.EfficiencyClass == max_eff) {
-            ids[n_big++] = info[i].CpuSet.Id;
+        if (info[i].Type == CpuSetInformation) {
+            BYTE eff = info[i].CpuSet.EfficiencyClass;
+
+            if (eff == max_eff) {
+                n_big++;
+            } else if (eff == min_eff) {
+                n_little++;
+            }
         }
     }
-    ok = n_big ? pSetSets(GetCurrentThread(), ids, n_big) : FALSE;
-    fprintf(stderr, "[p0-vcpu-bind] cpu=%u eff_max=%u sets=%u ok=%d\n",
-            cpu_index, (unsigned)max_eff, n_big, (int)ok);
-    fflush(stderr);
-    g_free(ids);
+
+    if (strcmp(env, "cpuset") == 0) {
+        P0PFN_SetThreadSelectedCpuSets pSetSets;
+        ULONG *ids;
+        BOOL ok;
+
+        pSetSets = (P0PFN_SetThreadSelectedCpuSets)
+            (k32 ? (void *)GetProcAddress(k32, "SetThreadSelectedCpuSets")
+                 : NULL);
+        if (!pSetSets) {
+            fprintf(stderr, "[p0-vcpu-bind] cpu=%u mode=cpuset unresolved\n",
+                    cpu_index);
+            fflush(stderr);
+            g_free(info);
+            return;
+        }
+        ids = g_malloc0(sizeof(ULONG) * (n_big + 1));
+        n_big = 0;
+        for (i = 0; i < len / sizeof(*info); i++) {
+            if (info[i].Type == CpuSetInformation &&
+                info[i].CpuSet.EfficiencyClass == max_eff) {
+                ids[n_big++] = info[i].CpuSet.Id;
+            }
+        }
+        ok = n_big ? pSetSets(GetCurrentThread(), ids, n_big) : FALSE;
+        fprintf(stderr, "[p0-vcpu-bind] cpu=%u mode=cpuset eff_max=%u "
+                "sets=%u ok=%d\n", cpu_index, (unsigned)max_eff, n_big,
+                (int)ok);
+        fflush(stderr);
+        g_free(ids);
+    } else {
+        P0PFN_SetThreadIdealProcessorEx pSetIdeal;
+        PROCESSOR_NUMBER tgt, prev;
+        ULONG cap = len / sizeof(*info) + 1;
+        USHORT *grp_big = g_malloc0(sizeof(USHORT) * cap);
+        BYTE *num_big = g_malloc0(sizeof(BYTE) * cap);
+        USHORT *grp_lit = g_malloc0(sizeof(USHORT) * cap);
+        BYTE *num_lit = g_malloc0(sizeof(BYTE) * cap);
+        unsigned want_big = 0, want_little = 0;
+        const char *split = getenv("P0_VCPU_CLUSTER_SPLIT");
+        bool use_split = false;
+        P0PhysCore *phys_cores = NULL;
+        ULONG n_phys = 0, smt_ignored = 0;
+        ULONG idx, k;
+        BOOL ok = FALSE;
+
+        if (split && split[0]) {
+            unsigned b = 0, l = 0;
+            char tail = 0;
+
+            if (sscanf(split, "%u:%u%c", &b, &l, &tail) == 2 &&
+                b > 0 && l > 0) {
+                want_big = b;
+                want_little = l;
+            } else {
+                fprintf(stderr, "[p0-vcpu-bind] cpu=%u bad_split=%s\n",
+                        cpu_index, split);
+                fflush(stderr);
+            }
+        }
+        pSetIdeal = (P0PFN_SetThreadIdealProcessorEx)
+            (k32 ? (void *)GetProcAddress(k32, "SetThreadIdealProcessorEx")
+                 : NULL);
+        if (pSetIdeal && n_big) {
+            ULONG kb = 0, kl = 0;
+
+            n_phys = p0_collect_phys_cores(info, len, &phys_cores,
+                                           &smt_ignored);
+            if (n_phys && phys_cores) {
+                for (k = 0; k < n_phys; k++) {
+                    BYTE eff = phys_cores[k].eff;
+
+                    if (eff == max_eff && kb < cap) {
+                        grp_big[kb] = phys_cores[k].grp;
+                        num_big[kb] = phys_cores[k].num;
+                        kb++;
+                    } else if (eff == min_eff && eff != max_eff &&
+                               kl < cap) {
+                        grp_lit[kl] = phys_cores[k].grp;
+                        num_lit[kl] = phys_cores[k].num;
+                        kl++;
+                    }
+                }
+                g_free(phys_cores);
+                phys_cores = NULL;
+            } else {
+                /* Fallback when core topology is unavailable: legacy logical
+                 * processor list. */
+                for (i = 0; i < len / sizeof(*info); i++) {
+                    if (info[i].Type == CpuSetInformation) {
+                        BYTE eff = info[i].CpuSet.EfficiencyClass;
+
+                        if (eff == max_eff && kb < cap) {
+                            grp_big[kb] = info[i].CpuSet.Group;
+                            num_big[kb] = info[i].CpuSet.LogicalProcessorIndex;
+                            kb++;
+                        } else if (eff == min_eff && eff != max_eff &&
+                                   kl < cap) {
+                            grp_lit[kl] = info[i].CpuSet.Group;
+                            num_lit[kl] = info[i].CpuSet.LogicalProcessorIndex;
+                            kl++;
+                        }
+                    }
+                }
+            }
+            n_big = kb;
+            n_little = kl;
+            p0_sort_cpu_list(grp_big, num_big, n_big);
+            p0_sort_cpu_list(grp_lit, num_lit, n_little);
+
+            /* Dual-cluster mode: vCPU [0, want_big) targets host big cores and
+             * vCPU [want_big, want_big + want_little) targets host little
+             * cores, one vCPU per physical core via ideal hints.  If the host
+             * exposes no distinct little class, fall back to the legacy
+             * all-big mapping. */
+            use_split = (want_big && want_little && n_little);
+            if (want_big && want_little && !n_little) {
+                fprintf(stderr, "[p0-vcpu-bind] cpu=%u split=%u:%u "
+                        "fallback=no_little eff_max=%u eff_min=%u\n",
+                        cpu_index, want_big, want_little,
+                        (unsigned)max_eff, (unsigned)min_eff);
+            }
+            memset(&tgt, 0, sizeof(tgt));
+            memset(&prev, 0, sizeof(prev));
+            if (use_split) {
+                bool is_big = cpu_index < want_big;
+
+                if (is_big) {
+                    idx = cpu_index % n_big;
+                    tgt.Group = grp_big[idx];
+                    tgt.Number = num_big[idx];
+                } else {
+                    idx = (cpu_index - want_big) % n_little;
+                    tgt.Group = grp_lit[idx];
+                    tgt.Number = num_lit[idx];
+                }
+            } else {
+                idx = cpu_index % n_big;
+                tgt.Group = grp_big[idx];
+                tgt.Number = num_big[idx];
+            }
+            ok = pSetIdeal(GetCurrentThread(), &tgt, &prev);
+            fprintf(stderr, "[p0-vcpu-bind] cpu=%u mode=ideal eff_max=%u "
+                    "eff_min=%u big=%u little=%u phys=%lu smt_ignored=%lu "
+                    "phys_fallback=%d split=%u:%u cl=%s "
+                    "target=%u:%u prev=%u:%u ok=%d\n",
+                    cpu_index, (unsigned)max_eff, (unsigned)min_eff,
+                    n_big, n_little, (unsigned long)n_phys,
+                    (unsigned long)smt_ignored, n_phys ? 0 : 1,
+                    want_big, want_little,
+                    use_split ? ((cpu_index < want_big) ? "big" : "little")
+                              : "big-fallback",
+                    (unsigned)tgt.Group, (unsigned)tgt.Number,
+                    (unsigned)prev.Group, (unsigned)prev.Number, (int)ok);
+        } else {
+            fprintf(stderr, "[p0-vcpu-bind] cpu=%u mode=ideal "
+                    "unresolved big=%u\n", cpu_index, n_big);
+        }
+        fflush(stderr);
+        g_free(grp_big);
+        g_free(num_big);
+        g_free(grp_lit);
+        g_free(num_lit);
+    }
     g_free(info);
 }
 #endif

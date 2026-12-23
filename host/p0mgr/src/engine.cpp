@@ -26,6 +26,46 @@ static bool IsManagedScreen(int disp) {
     return false;
 }
 
+/* 宿主窗口 effective DPI（PerMonitorV2）。动态取 GetDpiForWindow，失败回退 96。 */
+static UINT QueryWindowDpi(HWND hwnd) {
+    if (!hwnd) return 0;
+    typedef UINT(WINAPI* FnGetDpiForWindow)(HWND);
+    static FnGetDpiForWindow fn = nullptr;
+    static bool probed = false;
+    if (!probed) {
+        probed = true;
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) fn = (FnGetDpiForWindow)(void*)GetProcAddress(u, "GetDpiForWindow");
+    }
+    if (fn) {
+        UINT d = fn(hwnd);
+        if (d >= 72 && d <= 960) return d;
+    }
+    HDC dc = GetDC(hwnd);
+    if (!dc) return 0;
+    UINT d = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(hwnd, dc);
+    return (d >= 72 && d <= 960) ? d : 0;
+}
+
+/* 解析 `wm density -d N` 输出：
+ *   Physical density: 160
+ *   Override density: 208   （无 override 时该行不存在） */
+static void ParseWmDensityOutput(const std::string& out, int& physical, int& overrideDensity) {
+    physical = -1;
+    overrideDensity = -1;
+    auto parseAfter = [&](const char* key) -> int {
+        size_t p = out.find(key);
+        if (p == std::string::npos) return -1;
+        p += strlen(key);
+        while (p < out.size() && (out[p] == ' ' || out[p] == '\t')) ++p;
+        if (p >= out.size() || !isdigit((unsigned char)out[p])) return -1;
+        return atoi(out.c_str() + p);
+    };
+    physical = parseAfter("Physical density:");
+    overrideDensity = parseAfter("Override density:");
+}
+
 /* task 1 + 本轮：所有设置持久化在 data\settings.json；env 可覆盖用于测试/部署。
  * 保留未知字段（读-改-写），避免一处设置覆盖掉另一处。 */
 static std::wstring SettingsPath() { return DataDir() + L"\\settings.json"; }
@@ -332,10 +372,10 @@ static bool LoadFreezeMaskSetting() {
     std::string env = EnvStr("P0MGR_FREEZE_MASK", "");
     if (!env.empty()) return env != "0";
     std::string s;
-    if (!ReadFileAll(SettingsPath(), s)) return false;
+    if (!ReadFileAll(SettingsPath(), s)) return true;
     Json j;
-    if (!Json::parse(s, j)) return false;
-    return j["freezeMask"].asBool(false);
+    if (!Json::parse(s, j)) return true;
+    return j["freezeMask"].asBool(true);
 }
 
 /* 保存单个字段到 settings.json，读-改-写保留其它字段（含 freezeMask）。 */
@@ -354,16 +394,20 @@ static VmConfig LoadVmConfig() {
     VmConfig c;
     c.memMb = HostDefaultMemMb();
     c.cpuCores = HostDefaultCpuCores();
+    c.eCores = HostDefaultECores();
     std::string s;
     Json j;
     if (ReadFileAll(SettingsPath(), s) && Json::parse(s, j) && j.isObj()) {
         c.memMb = j["memMb"].asInt(c.memMb);
         c.cpuCores = j["cpuCores"].asInt(c.cpuCores);
+        c.eCores = j["eCores"].asInt(c.eCores);
         c.idleTimeoutSec = j["idleTimeoutSec"].asInt(c.idleTimeoutSec);
         c.dataMaxGb = j["dataMaxGb"].asInt(c.dataMaxGb);
         c.zramAlg = NormalizeZramAlg(j["zramAlg"].asStr(c.zramAlg));
         c.memPolicy = NormalizeMemPolicy(j["memPolicy"].asStr(MemPolicyName(c.memPolicy)));
         c.vulkanEnabled = j["vulkanEnabled"].asBool(c.vulkanEnabled);
+        c.densityK = j["densityK"].asNum(c.densityK);
+        c.fontScaleK = j["fontScaleK"].asNum(c.fontScaleK);
         std::string rm = j["runMode"].asStr("");
         c.runMode = (rm == "always") ? RunMode::Always : RunMode::OnDemand;
     }
@@ -371,6 +415,7 @@ static VmConfig LoadVmConfig() {
     std::string e;
     if (!(e = EnvStr("P0MGR_QEMU_MEM_MB", "")).empty()) c.memMb = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_QEMU_CPU_CORES", "")).empty()) c.cpuCores = atoi(e.c_str());
+    if (!(e = EnvStr("P0MGR_QEMU_E_CORES", "")).empty()) c.eCores = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_IDLE_TIMEOUT_SEC", "")).
             empty()) c.idleTimeoutSec = atoi(e.c_str());  // 0=禁用自动关
     if (!(e = EnvStr("P0MGR_DATA_MAX_GB", "")).empty()) c.dataMaxGb = atoi(e.c_str());
@@ -382,22 +427,35 @@ static VmConfig LoadVmConfig() {
         std::string v = LowerAscii(e);
         c.vulkanEnabled = !(v == "0" || v == "false" || v == "off" || v == "no");
     }
+    if (!(e = EnvStr("P0MGR_DENSITY_K", "")).empty()) c.densityK = atof(e.c_str());
+    if (!(e = EnvStr("P0MGR_FONT_SCALE_K", "")).empty()) c.fontScaleK = atof(e.c_str());
+    const HostCpuTopology topo = GetHostCpuTopology();
+    const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+    const int eMax = topo.eCores > 0 ? topo.eCores : 0;
     c.memMb = ClampInt(c.memMb, 512, 16384);
-    c.cpuCores = ClampInt(c.cpuCores, 1, 64);
+    c.cpuCores = ClampInt(c.cpuCores, 1, pMax);
+    c.eCores = ClampInt(c.eCores, 0, eMax);
     c.idleTimeoutSec = ClampInt(c.idleTimeoutSec, 0, 86400);
     c.dataMaxGb = ClampInt(c.dataMaxGb, 8, 512);
+    if (c.densityK < 0.5) c.densityK = 0.5;
+    if (c.densityK > 2.0) c.densityK = 2.0;
+    if (c.fontScaleK < 0.5) c.fontScaleK = 0.5;
+    if (c.fontScaleK > 2.0) c.fontScaleK = 2.0;
     return c;
 }
 
 static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("memMb", Json::Num(c.memMb));
     StoreSettingField("cpuCores", Json::Num(c.cpuCores));
+    StoreSettingField("eCores", Json::Num(c.eCores));
     StoreSettingField("idleTimeoutSec", Json::Num(c.idleTimeoutSec));
     StoreSettingField("dataMaxGb", Json::Num(c.dataMaxGb));
     StoreSettingField("runMode", Json::Str(c.runMode == RunMode::Always ? "always" : "ondemand"));
     StoreSettingField("zramAlg", Json::Str(c.zramAlg));
     StoreSettingField("memPolicy", Json::Str(MemPolicyName(c.memPolicy)));
     StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
+    StoreSettingField("densityK", Json::Num(c.densityK));
+    StoreSettingField("fontScaleK", Json::Num(c.fontScaleK));
 }
 
 Engine::~Engine() {
@@ -419,10 +477,10 @@ bool Engine::Start(HWND ui) {
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
     Logf("BALLOON env=%s", EnvStr("P0_BALLOON", "(unset)").c_str());
     Logf("SETTINGS freezeMask=%d (env=%s)", freezeMask_ ? 1 : 0, EnvStr("P0MGR_FREEZE_MASK", "").c_str());
-    Logf("SETTINGS vm maxMemMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d",
-         vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
+    Logf("SETTINGS vm maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
+         vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.eCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
          vmConfig_.idleTimeoutSec, vmConfig_.dataMaxGb, vmConfig_.zramAlg.c_str(), MemPolicyName(vmConfig_.memPolicy),
-         vmConfig_.vulkanEnabled ? 1 : 0);
+         vmConfig_.vulkanEnabled ? 1 : 0, vmConfig_.densityK, vmConfig_.fontScaleK);
     Logf("ENV launch=native-cpp serialPort=%d qmpPort=%d selfPipe=%s",
          EnvInt("P0MGR_SERIAL_PORT", 7002), EnvInt("P0MGR_QMP_PORT", 14466),
          EnvStr("P0MGR_SELF_PIPE", "(default)").c_str());
@@ -493,6 +551,12 @@ void Engine::Enqueue(TaskKind k, const std::string& arg) {
                 }
             }
         }
+        /* Coalesce density reapply requests: at most one pending; it reads the
+         * latest hostDpi_ / frame DPI when it actually runs. */
+        if (k == TaskKind::ApplyDensity) {
+            for (const auto& t : q_)
+                if (t.kind == TaskKind::ApplyDensity) return;
+        }
         q_.push_back(Task{k, arg});
     }
     qcv_.notify_all();
@@ -552,18 +616,35 @@ void Engine::PostSetFreezeMask(bool on) { Enqueue(TaskKind::SetFreezeMask, on ? 
 void Engine::PostSetVmConfig(const VmConfig& c) {
     // 参数规范化（与 LoadVmConfig 一致），避免 UI 传入越界值进入启动脚本
     VmConfig n = c;
+    const HostCpuTopology topo = GetHostCpuTopology();
+    const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+    const int eMax = topo.eCores > 0 ? topo.eCores : 0;
     n.memMb = ClampInt(n.memMb, 512, 16384);
-    n.cpuCores = ClampInt(n.cpuCores, 1, 64);
+    n.cpuCores = ClampInt(n.cpuCores, 1, pMax);
+    n.eCores = ClampInt(n.eCores, 0, eMax);
     n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
     n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
     n.zramAlg = NormalizeZramAlg(n.zramAlg);
     n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
-    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan
-    char buf[192];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d", n.memMb, n.cpuCores,
+    if (n.densityK < 0.5) n.densityK = 0.5;
+    if (n.densityK > 2.0) n.densityK = 2.0;
+    if (n.fontScaleK < 0.5) n.fontScaleK = 0.5;
+    if (n.fontScaleK > 2.0) n.fontScaleK = 2.0;
+    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d", n.memMb, n.cpuCores,
              n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb,
-             n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0);
+             n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0,
+             n.densityK, n.fontScaleK, n.eCores);
     Enqueue(TaskKind::SetVmConfig, buf);
+}
+
+void Engine::SetHostDpi(int dpi) {
+    if (dpi < 72 || dpi > 960) return;
+    int old = hostDpi_.exchange(dpi);
+    if (old == dpi) return;
+    Logf("HOSTDPI dpi=%d scale=%.3f (was %d)", dpi, dpi / 96.0, old);
+    if (worker_.joinable()) Enqueue(TaskKind::ApplyDensity);
 }
 
 VmConfig Engine::GetVmConfig() const {
@@ -581,8 +662,12 @@ void Engine::ApplyVmConfigAtBoot() {
     snprintf(buf, sizeof(buf), "%d", c.memMb);
     SetEnvironmentVariableW(L"P0_QEMU_MEM_MB", Utf8ToWide(buf).c_str());
     SetEnvironmentVariableW(L"P0_BALLOON_MAX_MB", Utf8ToWide(buf).c_str());
-    snprintf(buf, sizeof(buf), "%d", c.cpuCores);
+    snprintf(buf, sizeof(buf), "%d", c.cpuCores + c.eCores);
     SetEnvironmentVariableW(L"P0_QEMU_SMP_CORES", Utf8ToWide(buf).c_str());
+    snprintf(buf, sizeof(buf), "%d", c.cpuCores);
+    SetEnvironmentVariableW(L"P0_QEMU_CPU_P_CORES", Utf8ToWide(buf).c_str());
+    snprintf(buf, sizeof(buf), "%d", c.eCores);
+    SetEnvironmentVariableW(L"P0_QEMU_CPU_E_CORES", Utf8ToWide(buf).c_str());
     snprintf(buf, sizeof(buf), "%d", c.dataMaxGb);
     SetEnvironmentVariableW(L"P0_DATA_MAX_GB", Utf8ToWide(buf).c_str());
     SetEnvironmentVariableW(L"P0_ZRAM_ALG", Utf8ToWide(c.zramAlg).c_str());
@@ -949,25 +1034,37 @@ void Engine::Handle(const Task& t) {
         }
         case TaskKind::SetVmConfig: {
             VmConfig n = GetVmConfig();
-            int mode = 0, vk = n.vulkanEnabled ? 1 : 0;
+            int mode = 0, vk = n.vulkanEnabled ? 1 : 0, ec = n.eCores;
+            double dk = n.densityK, fk = n.fontScaleK;
             char alg[16] = {0}, pol[16] = {0};
-            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d",
+            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d",
                                &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec, &n.dataMaxGb,
-                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk);
+                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec);
             if (got >= 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
                 if (got >= 6) n.zramAlg = NormalizeZramAlg(alg);
                 if (got >= 7) n.memPolicy = NormalizeMemPolicy(pol);
                 if (got >= 8) n.vulkanEnabled = vk != 0;
+                if (got >= 9) n.densityK = dk;
+                if (got >= 10) n.fontScaleK = fk;
+                if (got >= 11) n.eCores = ec;
             } else {
                 n = GetVmConfig();
             }
+            const HostCpuTopology topo = GetHostCpuTopology();
+            const int pMax = topo.pCores > 0 ? topo.pCores : 1;
+            const int eMax = topo.eCores > 0 ? topo.eCores : 0;
             n.memMb = ClampInt(n.memMb, 512, 16384);
-            n.cpuCores = ClampInt(n.cpuCores, 1, 64);
+            n.cpuCores = ClampInt(n.cpuCores, 1, pMax);
+            n.eCores = ClampInt(n.eCores, 0, eMax);
             n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
             n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
             n.zramAlg = NormalizeZramAlg(n.zramAlg);
             n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
+            if (n.densityK < 0.5) n.densityK = 0.5;
+            if (n.densityK > 2.0) n.densityK = 2.0;
+            if (n.fontScaleK < 0.5) n.fontScaleK = 0.5;
+            if (n.fontScaleK > 2.0) n.fontScaleK = 2.0;
             {
                 std::lock_guard<std::mutex> g(mu_);
                 vmConfig_ = n;
@@ -975,10 +1072,14 @@ void Engine::Handle(const Task& t) {
             StoreVmConfig(n);
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d (下次冷启生效)",
-                 n.memMb, n.cpuCores, n.runMode == RunMode::Always ? "always" : "ondemand",
+            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
+                 n.memMb, n.cpuCores, n.eCores, n.runMode == RunMode::Always ? "always" : "ondemand",
                  n.idleTimeoutSec, n.dataMaxGb, n.zramAlg.c_str(), MemPolicyName(n.memPolicy),
-                 n.vulkanEnabled ? 1 : 0);
+                 n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK);
+            /* 显示缩放倍率立即生效：清空缓存，已就绪则马上重算 density + font_scale。 */
+            densityState_.clear();
+            fontScaleState_ = FontScaleState{};
+            if (ready_ && serial_.alive()) ApplyAllDisplayDensities("settings");
             /* 切到“始终运行”且实例未起：立即拉起；切到“按需”且当前空闲：重置计时即可。 */
             if (n.runMode == RunMode::Always && !ready_ && instState_ == InstanceState::Stopped) {
                 LogLine("SETTINGS runMode=always: auto-starting instance");
@@ -989,6 +1090,9 @@ void Engine::Handle(const Task& t) {
         }
         case TaskKind::IdleStop:
             if (ready_ && !stopping_ && !restarting_) StopQemu("idle-timeout-explicit", 15000);
+            break;
+        case TaskKind::ApplyDensity:
+            ApplyAllDisplayDensities("host-dpi");
             break;
         case TaskKind::InstallApk:
             InstallApk(t.arg);
@@ -2194,8 +2298,12 @@ bool Engine::AttachAll() {
     dataResizePending_ = true;
     dataResizeAttempts_ = 0;
     dataResizeNextMs_ = 0;
+    densityState_.clear();
+    densityFrameHwnd_.clear();
+    fontScaleState_ = FontScaleState{};
     ready_ = true;
     ApplyQemuMemoryPriority("attach");
+    ApplyAllDisplayDensities("attach");
     Logf("GUI_READY apps=%zu", Apps().size());
     if (ui_) PostMessageW(ui_, WM_P0_READY, 0, 0);
     return true;
@@ -3213,6 +3321,210 @@ bool Engine::ResetDisplayLogicalSize(int disp) {
     return ok;
 }
 
+int Engine::HostDpiForDisplay(int disp) {
+    auto it = densityFrameHwnd_.find(disp);
+    if (it != densityFrameHwnd_.end() && it->second && IsWindow(it->second)) {
+        UINT d = QueryWindowDpi(it->second);
+        if (d >= 72 && d <= 960) return (int)d;
+    }
+    int hd = hostDpi_.load();
+    return (hd >= 72 && hd <= 960) ? hd : 96;
+}
+
+bool Engine::ResetDisplayDensity(int disp, const char* why) {
+    if (disp <= 0 || !IsManagedScreen(disp)) return false;
+    if (!ready_ || !serial_.alive()) return false;
+    const std::string su = SuPrefix();
+    const std::string dstr = std::to_string(disp);
+    const uint64_t t0 = NowMs();
+    std::string cur = serial_.Run(su + " wm density -d " + dstr, 5000, true, 0);
+    int phys = -1, over = -1;
+    ParseWmDensityOutput(cur, phys, over);
+    if (over <= 0) {
+        Logf("DENSITY reset-skip disp=%d physical=%d no_override why=%s", disp, phys, why ? why : "");
+        return true;
+    }
+    std::string setOut = serial_.Run(
+        su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm density reset -d " + dstr + "\"",
+        10000, true, 0);
+    const uint64_t deadline = NowMs() + 1200;
+    std::string getOut = cur;
+    int p2 = -1, o2 = -1;
+    bool ok = false;
+    do {
+        getOut = serial_.Run(su + " wm density -d " + dstr, 5000, true, 0);
+        ParseWmDensityOutput(getOut, p2, o2);
+        if (p2 > 0 && o2 <= 0) {
+            ok = true;
+            break;
+        }
+    } while (NowMs() < deadline);
+    Logf("DENSITY reset disp=%d physical=%d target=physical ok=%d elapsed_ms=%llu why=%s get=[%s] set=[%s]",
+         disp, p2 > 0 ? p2 : phys, ok ? 1 : 0, (unsigned long long)(NowMs() - t0), why ? why : "",
+         getOut.c_str(), setOut.c_str());
+    return ok;
+}
+
+bool Engine::ApplyDisplayDensity(int disp, int hostDpi, double densityK, const char* why, int* outTarget) {
+    if (outTarget) *outTarget = -1;
+    if (disp <= 0 || !IsManagedScreen(disp)) return false;
+    if (!ready_ || !serial_.alive()) return false;
+    const std::string su = SuPrefix();
+    const std::string dstr = std::to_string(disp);
+    const uint64_t t0 = NowMs();
+    std::string cur = serial_.Run(su + " wm density -d " + dstr, 5000, true, 0);
+    int phys = -1, over = -1;
+    ParseWmDensityOutput(cur, phys, over);
+    if (phys <= 0) {
+        /* fail-open：拿不到物理 density 时不改 guest，也不阻塞启动/窗口路径 */
+        Logf("DENSITY skip disp=%d hostdpi=%d reason=no_physical why=%s raw=[%s]", disp, hostDpi,
+             why ? why : "", cur.c_str());
+        return false;
+    }
+    double k = densityK;
+    if (k < 0.5) k = 0.5;
+    if (k > 2.0) k = 2.0;
+    const double scale = hostDpi > 0 ? (double)hostDpi / 96.0 : 1.0;
+    /* 纯比例、不保基线：density = physical * winScale * densityK。 */
+    const double factor = scale * k;
+    int target = (int)llround((double)phys * factor);
+    if (target < 120) target = 120;
+    if (target > 640) target = 640;
+    if (outTarget) *outTarget = target;
+    const int effective = over > 0 ? over : phys;
+    if (target == phys) {
+        if (over > 0) {
+            Logf("DENSITY clear disp=%d hostdpi=%d k=%.2f physical=%d target=%d old_override=%d why=%s", disp,
+                 hostDpi, k, phys, target, over, why ? why : "");
+            return ResetDisplayDensity(disp, why);
+        }
+        Logf("DENSITY skip disp=%d hostdpi=%d k=%.2f physical=%d target=%d actual=%d why=%s (baseline)",
+             disp, hostDpi, k, phys, target, effective, why ? why : "");
+        return true;
+    }
+    if (effective == target) {
+        Logf("DENSITY skip disp=%d hostdpi=%d k=%.2f physical=%d target=%d actual=%d why=%s (already applied)",
+             disp, hostDpi, k, phys, target, effective, why ? why : "");
+        return true;
+    }
+    std::string setOut = serial_.Run(
+        su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; wm density " + std::to_string(target) +
+            " -d " + dstr + "\"",
+        10000, true, 0);
+    const uint64_t deadline = NowMs() + 1200;
+    std::string getOut = cur;
+    int p2 = -1, o2 = -1;
+    bool ok = false;
+    do {
+        getOut = serial_.Run(su + " wm density -d " + dstr, 5000, true, 0);
+        ParseWmDensityOutput(getOut, p2, o2);
+        int actual = o2 > 0 ? o2 : p2;
+        if (actual == target) {
+            ok = true;
+            break;
+        }
+    } while (NowMs() < deadline);
+    int actual = o2 > 0 ? o2 : p2;
+    if (actual <= 0) actual = effective;
+    Logf("DENSITY run disp=%d hostdpi=%d k=%.2f physical=%d target=%d actual=%d ok=%d elapsed_ms=%llu why=%s get=[%s] set=[%s]",
+         disp, hostDpi, k, phys, target, actual, ok ? 1 : 0, (unsigned long long)(NowMs() - t0),
+         why ? why : "", getOut.c_str(), setOut.c_str());
+    return ok;
+}
+
+static bool ParseFontScaleMarker(const std::string& out, double& value) {
+    size_t p = out.find("P0FS:");
+    if (p == std::string::npos) return false;
+    const char* q = out.c_str() + p + 5;
+    while (*q == ' ' || *q == '\t') ++q;
+    if (strncmp(q, "null", 4) == 0) {
+        value = 1.0;  // 未设置过 font_scale 时系统默认 1.0
+        return true;
+    }
+    char* end = nullptr;
+    double v = strtod(q, &end);
+    if (!end || end == q) return false;
+    value = v;
+    return true;
+}
+
+static bool QueryGuestFontScale(SerialConsole& serial, const std::string& su, double& value) {
+    std::string out = serial.Run(
+        su + " sh -c \"exec 0</dev/null 2>/dev/null; echo P0FS:$(settings get system font_scale)\"",
+        5000, true, 0);
+    return ParseFontScaleMarker(out, value);
+}
+
+bool Engine::ApplyAndroidFontScaleSerial(double target, const char* why) {
+    if (!ready_ || !serial_.alive()) return false;
+    if (target < 0.5) target = 0.5;
+    if (target > 2.0) target = 2.0;
+    const std::string su = SuPrefix();
+    const uint64_t t0 = NowMs();
+    double cur = 1.0;
+    if (!QueryGuestFontScale(serial_, su, cur)) {
+        Logf("FONTSCALE skip reason=no_value target=%.3f why=%s (fail-open)", target, why ? why : "");
+        return false;
+    }
+    if (fabs(cur - target) < 0.005) {
+        Logf("FONTSCALE skip target=%.3f actual=%.3f why=%s (already applied)", target, cur, why ? why : "");
+        return true;
+    }
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "%.3f", target);
+    std::string setOut = serial_.Run(
+        su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; settings put system font_scale " + std::string(vbuf) + "\"",
+        10000, true, 0);
+    const uint64_t deadline = NowMs() + 1500;
+    double actual = cur;
+    bool ok = false;
+    do {
+        if (QueryGuestFontScale(serial_, su, actual) && fabs(actual - target) < 0.005) {
+            ok = true;
+            break;
+        }
+    } while (NowMs() < deadline);
+    Logf("FONTSCALE run target=%.3f actual=%.3f ok=%d elapsed_ms=%llu why=%s set=[%s]", target, actual,
+         ok ? 1 : 0, (unsigned long long)(NowMs() - t0), why ? why : "", setOut.c_str());
+    return ok;
+}
+
+void Engine::ApplyAndroidFontScale(double target, const char* why) {
+    if (!ready_ || !serial_.alive()) return;
+    if (target < 0.5) target = 0.5;
+    if (target > 2.0) target = 2.0;
+    if (fontScaleState_.target >= 0 && fabs(fontScaleState_.target - target) < 0.0005) {
+        if (fontScaleState_.ok) return;
+        if (NowMs() - fontScaleState_.attemptMs < 15000) return;
+    }
+    FontScaleState st;
+    st.target = target;
+    st.attemptMs = NowMs();
+    st.ok = ApplyAndroidFontScaleSerial(target, why);
+    fontScaleState_ = st;
+}
+
+void Engine::ApplyAllDisplayDensities(const char* why) {
+    if (!ready_ || !serial_.alive()) return;
+    const VmConfig vc = GetVmConfig();
+    for (int s : kScreens) {
+        const int hd = HostDpiForDisplay(s);
+        auto it = densityState_.find(s);
+        if (it != densityState_.end() && it->second.hostDpi == hd &&
+            fabs(it->second.densityK - vc.densityK) < 0.0005) {
+            if (it->second.ok) continue;
+            if (NowMs() - it->second.attemptMs < 15000) continue;
+        }
+        DensityState st;
+        st.hostDpi = hd;
+        st.densityK = vc.densityK;
+        st.attemptMs = NowMs();
+        st.ok = ApplyDisplayDensity(s, hd, vc.densityK, why, &st.target);
+        densityState_[s] = st;
+    }
+    ApplyAndroidFontScale(vc.fontScaleK, why);
+}
+
 bool Engine::ApplyFrameLogicalSize(int disp, int w, int h, int nativeW, int nativeH, bool userSized) {
     (void)nativeW;
     (void)nativeH;
@@ -3986,6 +4298,13 @@ bool Engine::Reconcile() {
             std::set<int> minDisp;
             for (const auto& a : apps)
                 if (a.dispGuest >= 0 && a.minimized) minDisp.insert(a.dispGuest);
+            /* Per-monitor DPI: remember each managed display's P0AppFrame HWND
+             * so density follows the window's actual monitor scale. */
+            densityFrameHwnd_.clear();
+            for (const auto& a : apps) {
+                if (a.hwnd && IsManagedScreen(a.dispGuest))
+                    densityFrameHwnd_[a.dispGuest] = (HWND)(uintptr_t)a.hwnd;
+            }
             std::vector<std::pair<int, std::string>> lives;
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -3997,6 +4316,7 @@ bool Engine::Reconcile() {
                 SetWindowMinimized(lv.first, minDisp.count(lv.first) != 0);
         }
     }
+    ApplyAllDisplayDensities("reconcile");
     return true;
 }
 
