@@ -1950,11 +1950,11 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
     }
 
     DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
-    if (rcEnc->hasAsyncFrameCommands()) {
-        rcEnc->rcMakeCurrentAsync(rcEnc, ctxHandle, drawHandle, readHandle);
-    } else {
-        rcEnc->rcMakeCurrent(rcEnc, ctxHandle, drawHandle, readHandle);
-    }
+    // Keep eglMakeCurrent synchronous even when async frame commands are enabled:
+    // rcMakeCurrentAsync returns before the host has switched contexts, which races
+    // with subsequent work and causes black video playback (e.g. Bilibili HD).
+    // Other async commands (HWC rcComposeAsync / rcDestroySyncKHRAsync) stay enabled.
+    rcEnc->rcMakeCurrent(rcEnc, ctxHandle, drawHandle, readHandle);
 
     //Now make the local bind
     if (context) {
