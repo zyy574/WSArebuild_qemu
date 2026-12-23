@@ -2597,6 +2597,8 @@ void Engine::ConfigureGuestZram() {
 }
 
 /* 完整内存回收：按早期验证过的动态反馈算法压 balloon。
+ * 0) 首跳：根据 guest MemAvailable 一次性压到 (MemAvailable - 安全余量)，
+ *    把确定为空闲的部分直接吃掉，不再按 128MB 逐步试探；
  * 1) 粗压：每步 CoarseStepMb，直到 guest MemAvailable <= coarseStopAvail；
  * 2) 试探：每步 ProbeStepMb；若本步释放不足（max(dWS,dCM) < max(8, step*0.4)）
  *    则步长减半并计数，连续 2 次弱释放 / 触及 MemAvailable 下限 / 收回量不足
@@ -2643,13 +2645,13 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
     if (maxInflate > maxAllowed) maxInflate = maxAllowed;
     if (maxInflate < 0) maxInflate = 0;
     int coarseStep = EnvInt("P0MGR_RECLAIM_COARSE_MB", 128);
-    int probeStep = EnvInt("P0MGR_RECLAIM_PROBE_MB", 32);
+    int probeStep = EnvInt("P0MGR_RECLAIM_PROBE_MB", 128);
     int coarseStopAvail = EnvInt("P0MGR_RECLAIM_COARSE_AVAIL_MB", 300);
     int minAvailFloor = EnvInt("P0MGR_RECLAIM_FLOOR_MB", 40);
-    int settleMs = EnvInt("P0MGR_RECLAIM_SETTLE_MS", 1200);
+    int settleMs = EnvInt("P0MGR_RECLAIM_SETTLE_MS", 200);
     if (coarseStep < 8) coarseStep = 8;
     if (probeStep < 8) probeStep = 8;
-    if (settleMs < 200) settleMs = 200;
+    if (settleMs < 100) settleMs = 100;
 
     uint64_t t0 = NowMs();
     std::string memout = serial_.Run("cat /proc/meminfo", 8000, false, 0);
@@ -2688,11 +2690,70 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
     ParseZramStats(zs0, zOrig0, zCompr0, zUsed0);
 
     int inflate = 0;
-    int lastGoodInflate = 0;
+    if (actual0 >= 0.0 && actual0 <= (double)ramMb) {
+        double curInflate = (double)ramMb - actual0;
+        if (curInflate > 0.0) inflate = (int)(curInflate + 0.5);
+    }
+    if (inflate > maxInflate) inflate = maxInflate;
+    int lastGoodInflate = inflate;
     int noRelease = 0;
     int curProbeStep = probeStep;
     std::string stopReason;
     bool haveLastMem = true;
+
+    // Phase 0: one-shot jump to consume clearly-free guest memory (MemAvailable - reserve).
+    if (abortOnUserActivity && (HasPendingWork() || !launching_.empty() || AnyAppWindow())) {
+        stopReason = "interrupted";
+    }
+    if (stopReason.empty()) {
+        int jumpReserve = EnvInt("P0MGR_RECLAIM_JUMP_RESERVE_MB", 512);
+        if (jumpReserve < 64) jumpReserve = 64;
+        int jumpTimeoutMs = EnvInt("P0MGR_RECLAIM_JUMP_TIMEOUT_MS", 24000);
+        if (jumpTimeoutMs < 1000) jumpTimeoutMs = 1000;
+        double candD = gm.availMb - (double)jumpReserve;
+        int jumpTarget = candD > 0.0 ? (int)(candD + 0.5) : 0;
+        if (jumpTarget > maxInflate) jumpTarget = maxInflate;
+        if (jumpTarget > inflate + 32) {
+            uint64_t tj = NowMs();
+            double actualAvail = -1.0;
+            bool setOk = qmp.BalloonSetAvailableMbWait((double)(ramMb - jumpTarget), jumpTimeoutMs, actualAvail);
+            if (!setOk) {
+                Logf("RECLAIM jump skip reason=qmp_set_failed target=%d timeout_ms=%d", jumpTarget, jumpTimeoutMs);
+            } else if (!InterruptibleSleep(settleMs, abortOnUserActivity)) {
+                stopReason = "interrupted";
+            } else {
+                double actualMb = -1.0;
+                if (!qmp.QueryBalloonMb(actualMb)) {
+                    stopReason = "qmp_query_failed";
+                } else {
+                    double actualInflate = ramMb - actualMb;
+                    gm = ParseGuestMemInfo(serial_.Run("cat /proc/meminfo", 8000, false, 0));
+                    double ws = 0.0;
+                    haveWS = ReadHostQemuWsMb(qemuPid_, ws);
+                    if (!gm.ok) {
+                        stopReason = "guest_meminfo_unavailable";
+                    } else {
+                        int applied = (int)(actualInflate + 0.5);
+                        if (applied < 0) applied = 0;
+                        if (applied > maxInflate) applied = maxInflate;
+                        double dWS = haveWS ? (prevWS - ws) : 0.0;
+                        double dCM = prevCM - (gm.cachedMb + gm.mappedMb);
+                        Logf("RECLAIM jump target=%d inflate=%d avail=%.1f actual=%.1f dWS=%.1f dCM=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f elapsed_ms=%llu",
+                             jumpTarget, applied, (double)(ramMb - jumpTarget), actualMb, dWS, dCM,
+                             haveWS ? ws : -1.0, gm.availMb, gm.cachedMb, gm.mappedMb,
+                             (unsigned long long)(NowMs() - tj));
+                        if (haveWS) prevWS = ws;
+                        prevCM = gm.cachedMb + gm.mappedMb;
+                        lastMem = gm;
+                        haveLastMem = true;
+                        inflate = applied;
+                        if (actualInflate >= (double)(jumpTarget - 8)) lastGoodInflate = jumpTarget;
+                        else if (applied > lastGoodInflate) lastGoodInflate = applied;
+                    }
+                }
+            }
+        }
+    }
 
     // Phase 1: coarse inflation until guest MemAvailable <= coarseStopAvail.
     while (stopReason.empty()) {
@@ -2701,6 +2762,10 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
             break;
         }
         if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
+        if (haveLastMem && lastMem.availMb <= (double)coarseStopAvail) {
+            Logf("RECLAIM switch_to_probe memAvail=%.1f <= %.0f", lastMem.availMb, (double)coarseStopAvail);
+            break;
+        }
         int next = std::min(inflate + coarseStep, maxInflate);
         double actualAvail = -1.0;
         if (!qmp.BalloonSetAvailableMbWait((double)(ramMb - next), 1800, actualAvail)) {
@@ -2743,12 +2808,15 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
             break;
         }
         if (inflate >= maxInflate) { stopReason = "max_inflate"; break; }
-        if (haveLastMem && lastMem.availMb < minAvailFloor) {
-            stopReason = "memavailable_floor";
-            break;
-        }
         if (noRelease >= 2) { stopReason = "no_release_plateau"; break; }
-        int next = std::min(inflate + curProbeStep, maxInflate);
+        int step = curProbeStep;
+        if (haveLastMem) {
+            double room = lastMem.availMb - (double)minAvailFloor;
+            if (room < 16.0) { stopReason = "memavailable_floor"; break; }
+            if ((double)step > room) step = (int)room;
+            if (step < 16) step = 16;
+        }
+        int next = std::min(inflate + step, maxInflate);
         double actualAvail = -1.0;
         if (!qmp.BalloonSetAvailableMbWait((double)(ramMb - next), 1800, actualAvail)) {
             stopReason = "qmp_set_failed";
@@ -2764,7 +2832,7 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
         if (!gm.ok) { stopReason = "guest_meminfo_unavailable"; break; }
         double dWS = haveWS ? (prevWS - ws) : 0.0;
         double dCM = prevCM - (gm.cachedMb + gm.mappedMb);
-        double minRelease = std::max(8.0, curProbeStep * 0.4);
+        double minRelease = std::max(8.0, step * 0.4);
         double release = std::max(dWS, dCM);
         std::string note;
         if (actualMb >= 0 && actualInflate < next - 8) {
@@ -2776,7 +2844,7 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
             char b[128];
             snprintf(b, sizeof(b), "weak_release(score=%.1f<thr=%.1f,noRelease=%d)", release, minRelease, noRelease);
             note = b;
-            curProbeStep = std::max(16, curProbeStep / 2);
+            curProbeStep = std::max(16, step / 2);
         } else {
             noRelease = 0;
             char b[128];
@@ -2785,8 +2853,8 @@ bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
             lastGoodInflate = next;
             curProbeStep = probeStep;
         }
-        Logf("RECLAIM probe inflate=%d step=%d avail=%.1f actual=%.1f note=%s dWS=%.1f dCM=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f",
-             next, curProbeStep, (double)(ramMb - next), actualMb, note.c_str(), dWS, dCM,
+        Logf("RECLAIM probe inflate=%d step=%d cur=%d avail=%.1f actual=%.1f note=%s dWS=%.1f dCM=%.1f ws=%.1f memAvail=%.1f cached=%.1f mapped=%.1f",
+             next, step, curProbeStep, (double)(ramMb - next), actualMb, note.c_str(), dWS, dCM,
              haveWS ? ws : -1.0, gm.availMb, gm.cachedMb, gm.mappedMb);
         if (haveWS) prevWS = ws;
         prevCM = gm.cachedMb + gm.mappedMb;
