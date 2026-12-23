@@ -1,21 +1,49 @@
-# WSArebuild by qemu— Android on Windows 运行环境
+# WSArebuild — Windows 上的 Android 运行环境
 
-本目录是 WSArebuild 当前主线的完整源代码副本，用于对外开源发布。主线是一条在 Windows 上运行 Android（API 36）的技术路线：
+WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支持 **x64（WHPX）** 与 **Windows on ARM（WoA ARM64）**，提供接近原生桌面应用的窗口、输入、图形加速和内存回收体验，并内置 KernelSU。
 
-- **宿主虚拟机**：QEMU 11.1.90（MSVC / clang-cl 原生构建，x64 走 WHPX 加速，另含 WoA ARM64 移植）
-- **图形后端**：gfxstream（Apache-2.0，自编 `libgfxstream_backend.dll`，支持多显示、宿主 Direct3D11/OpenGL 呈现）
-- **宿主管理器**：`p0mgr`（Win32 + Direct3D11 + Dear ImGui，负责启动实例、窗口/输入/外设桥接）
-- **Guest 侧**：AOSP API 36 GSI / 镜像 + KernelSU 内置内核（x64 为定制 GSI，ARM64 为 stock emulator 镜像 + 自编内核）
-- **Guest 代理**：`AmHelper`（`p0am.dex`，shell 身份常驻）与 `hostime.apk`（输入法 + 目录服务）
+当前项目处于**可用测试阶段**：核心的启动、图形、窗口、输入和空闲停机链路已经打通，现阶段重点放在兼容性、性能优化和发行体验上。
 
-> 本包只包含**源码与构建脚本**，不包含编译产物、系统镜像、模拟器官方二进制和工具链，详见“未包含的内容”。
-> 本项目仍在**早期开发阶段**，源码刚整理出来可能残缺，release尚未整理好。
+## 核心优势
+
+- **大小核调度更合理**：把 Windows 的 P 核 / E 核正确映射给 Android，前台应用优先使用大核、后台任务留给小核；管理器里可以直接调整 P 核 / E 核数量，默认 4 大核 + 4 小核（小核不足时按实际数量开启），避免前台应用被错误地调度到小核上。
+- **挂机几乎不占资源，回来很快**：没有任何可见窗口一段时间（默认 90 秒）后自动压缩内存并暂停实例。实测任务管理器工作集：管理器自身约 **56 MB（x64）/ 68 MB（ARM，200% 缩放）**，实例本体 QEMU 暂停并裁剪后约 **2 MB（1.6～1.8 MB）**，CPU 基本为 0；重新打开应用时约 1～5 秒恢复画面。zram 默认按 Guest 最大内存的 100% 配置，可在管理器中调整，最高 150%。
+- **高刷流畅，3D 直通显卡**：支持 120Hz 上屏，应用画面通过 gfxstream 直接走宿主显卡（零拷贝），已打通 WGL → GLES 与 Vulkan 加速；NVIDIA、AMD 显卡均实测正常，Intel 核显的图形加速路径尚未实测。
+- **像桌面软件一样开应用**：最多同时打开 3 个独立应用窗口，支持拖动、缩放、最小化与关闭；可以直接使用 Windows 输入法向 Android 应用输入中文，无需在 Guest 内安装输入法。
+- **不依赖系统应用能力**：自由窗口、输入法直输等功能不依赖特定系统应用或厂商 ROM，理论上任何 GSI 都可以通过适配获得这些能力。
+- **支持 Windows on ARM**：原生 ARM64 版本可在 Snapdragon 8cx Gen 3 等 WoA 设备上运行，已验证启动、120Hz 呈现、输入与内存回收；WoA 的 Vulkan 加速尚未实测。
+- **自带 KernelSU**：x64 与 ARM64 内核均集成 KernelSU，无需额外刷入即可使用 root 能力。
+
+## 功能进度矩阵
+
+图例：✅ 已实现并实测　◐ 已实现，仅部分路径验证　未测 对应硬件或路径尚未实测　计划中 尚未实现　— 不适用
+
+| 平台 / GPU | 异构 CPU 映射 | 空闲回收与停机 | 120Hz 上屏 | WGL → GLES | Vulkan 加速 | 零拷贝 GPU | 自由窗口 ≤3 | 输入法直输 | KernelSU | WoA 支持 | 任意 GSI 快速适配（计划） | 浏览器内链直通（计划） | 文件系统共享（计划） | GLES/Vulkan 增强（计划） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
+| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
+| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
+| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 计划中 | 计划中 | 计划中 |
+
+说明：
+
+- x64 NVIDIA 与 AMD 已实测，AMD 结果与 NVIDIA 基本一致。
+- Intel 核显的 WGL → GLES、Vulkan 与零拷贝 GPU 路径尚未单独实测；x64 的通用能力由同一条 x64 主线提供。
+- ARM64 8cx Gen 3 已支持 GL 零拷贝路径与 120Hz 呈现，Vulkan 加速尚未实测。
+- “计划中”功能尚未实现，包括：任意 GSI 快速适配、应用内链直接打开 Windows 浏览器、文件系统共享，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
+
+## 快速开始
+
+从 Releases 下载对应的 `x64` 或 `arm64` 发行包，解压后运行 `p0mgr.exe` 即可启动管理器，由其负责实例启动、窗口管理、外设桥接、内存策略和设置调整。
+
+> 本仓库主要包含源码与构建脚本，不包含编译产物、系统镜像、Android Emulator 官方二进制和工具链，详见“未包含的内容”。
+
 ---
 
 ## 一、目录结构
 
-```
-open-source/
+```text
+WSArebuild/
 ├── README.md                        本文件
 ├── LICENSES/                        各组件许可证原文与索引
 ├── patches/                         相对上游的 diff 与文件变更清单
@@ -32,23 +60,21 @@ open-source/
 │   └── scripts/
 │       ├── mainline/                x64 主线启动/联调脚本（launch/run/fhci/wifi-prep/net-boot/setdpi）
 │       ├── build/                   QEMU 构建脚本（build_msvc.ps1）、msvc-shim、补丁、DPI 清单、T3-lite 脚本
-│       ├── deps/                    T2 第三方依赖构建脚本、CMake 端口、交叉编译文件与报告
-│       └── arm64/                   ARM64 主线启动脚本与 R158 分发包说明
+│       ├── deps/                    第三方依赖构建脚本、CMake 端口、交叉编译文件与报告
+│       └── arm64/                   ARM64 主线启动脚本与分发包说明
 ├── guest/
 │   ├── gsi-x64/                     x64 GSI 分支构建脚本（patch vendor / initrd / userdata）
 │   ├── kernel-x64/                  x64 KernelSU 内核构建脚本、配置、构建记录、KernelSU v3.3.2 源码
-│   └── arm64/                       ARM64 guest 镜像/内核构建脚本、配置、R158 验证工具
+│   └── arm64/                       ARM64 guest 镜像/内核构建脚本、配置、验证工具
 └── third_party/
     ├── aemu/                        aemu（Android emulator host-common，emu-36-1-release）
     ├── abseil/                      abseil-cpp（头文件/库构建所需源码）
     └── deps/                        glib / pixman / libffi 等第三方依赖源码包及 SOURCES.md
 ```
 
----
-
 ## 二、组件与上游基线
 
-| 组件 | 本包路径 | 上游基线 | 说明 |
+| 组件 | 本仓库路径 | 上游基线 | 说明 |
 | --- | --- | --- | --- |
 | QEMU | `host/qemu/` | QEMU 11.1.90，commit `df41f099cdd016a026b85308fd9cb50a06aba7d4`（gitlab.com/qemu-project/qemu） | MSVC/clang-cl 移植；新增 `hw/misc/p0_*`、`hw/net/virtio-wifi.c`、`goldfish_*` 设备、`include/msvc-posix.h`、WHPX ARM64/多显示/输入/冻结遮罩等改动；`hw/display`、`hw/input`、`ui/`、`target/*/whpx` 等多处修改 |
 | gfxstream | `host/gfxstream/` | `0eb17af5d0216fce174aa63abe6098367931a20f`（github.com/google/gfxstream） | Windows WGL 后端、多显示 paint 任务、捕获位图、呈现签名导出等；约 39 个文件修改 |
@@ -64,63 +90,44 @@ open-source/
 
 `patches/` 下提供了相对上游的 diff（不含上游为符号链接的文件，避免 Windows 换行/链接差异导致 diff 失败）以及完整的修改/新增文件清单，便于代码审计。
 
----
-
 ## 三、构建环境
 
-| 工具 | 版本/路径（原开发机） | 用途 |
+| 工具 | 版本/参考环境 | 用途 |
 | --- | --- | --- |
 | Visual Studio | VS 2022/2026 Community，MSVC v14.51，Windows SDK 10.0.26100.0 | MSVC 运行库、`rc.exe`、`mt.exe` |
 | LLVM/clang-cl | LLVM 23.1.6（`llvm-msvc/`，x86_64 版本同时用于 x64 和 arm64 交叉编译） | 构建 gfxstream / aemu / QEMU |
-| CMake + Ninja | VS 自带（CMake 4.2.x / Ninja 1.13.x） | gfxstream、aemu、T2 依赖 |
+| CMake + Ninja | VS 自带（CMake 4.2.x / Ninja 1.13.x） | gfxstream、aemu、第三方依赖 |
 | Python | 3.13 + meson 1.12.1 + pkgconf 3.0.11 | QEMU configure / meson、依赖构建 |
 | Git for Windows | 需要其 `usr/bin`（bash、sed 等） | QEMU configure |
 | WSL2 Ubuntu | Ubuntu clang 21 / LLD 21 / gcc 15 | 编译 Android 内核 |
-| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | 原开发机 `output/p0/rro-tools/` | 编译 `hostime.apk` 与 `p0am.dex` |
-| Android Emulator 36.1/37.4.2 官方包 | 原开发机 `output/p0/emu/emulator/` | 提供运行时 DLL 与生成 import libs（`work/SPIKE-A/import-libs`） |
+| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | 构建工具目录 | 编译 `hostime.apk` 与 `p0am.dex` |
+| Android Emulator 36.1/37.4.2 官方包 | 官方 emulator 目录 | 提供运行时 DLL 与生成 import libs |
+
+以下构建路径为参考目录布局，实际使用时需要根据本机环境调整脚本中的路径参数。
 
 ### 构建顺序
 
-1. **第三方依赖 sysroot（原 `work/T2`）**
-   - 解压 `third_party/deps/*.tar.*` 到 `T2/src/`；
-   - 运行 `host/scripts/deps/build_deps.ps1`（x64）或 `build_deps_arm64.ps1`（arm64），产出 `T2/sysroot`（glib、pixman、libffi、pcre2、zlib、libpng、lz4、libxml2）。
-2. **aemu 静态库（原 `work/T3-lite`）**
-   - 运行 `host/scripts/build/build_t3lite.ps1`（源码来源改为 `third_party/aemu` 或保留 `D:\aemu36`），产出 `aemu-host-common.lib`、`aemu-base.lib`、`logging-base.lib` 等。
-3. **gfxstream（原 `gfxstream-build-clangcl` / `gfxstream-build-clangcl-arm64`）**
-   - 用 clang-cl + Ninja + CMake 构建 `host/gfxstream`，`BUILD_STANDALONE=ON`、`CMAKE_BUILD_TYPE=Release`；arm64 加 `CMAKE_SYSTEM_PROCESSOR=ARM64`（x64 clang-cl 交叉编译）；
-   - 产出 `gfxstream_backend.dll` 以及 `gfxstream_backend_static.lib`、`gfxstream_host_common.lib` 等静态库；
-   - 注意：gfxstream 后端源码包含需要代码生成的模块，按上游 CMake 流程执行即可。
-4. **QEMU（原 `work/T1`）**
-   - 将 `host/qemu/` 放到 `work/T1/qemu-src-msvc`；
-   - 检查并修改 `host/scripts/build/build_msvc.ps1` 中的路径（`$GSB`、`$T3`、`$ImpLibs`、`$T2Sysroot`、`$LlvmBase` 等）；`$ImpLibs` 中的 import lib 由官方 Android Emulator 的 DLL 导出生成；
-   - 运行 `build_msvc.ps1`（可选 `-Arch arm64`）；
-   - **每次重建 exe 后必须运行 `host/scripts/mainline/setdpi.ps1`** 注入 PerMonitorV2 DPI 清单，否则窗口尺寸/缩放会出错。
-5. **p0mgr**：在 `host/p0mgr/` 运行 `build.ps1`（默认同时构建 x64 与 arm64，产物在 `bin\`）。
-6. **AmHelper**：在 `host/amhelper/` 运行 `build-amhelper.ps1`，产出 `p0am.dex`（依赖 `output/p0/rro-tools` 目录布局）。
-7. **HostIME**：在 `host/hostime/` 运行 `build-hostime.ps1`，产出 `hostime.apk`（依赖 `output/p0/rro-tools`）。
-8. **Guest 镜像**
-   - x64 GSI：`guest/gsi-x64/make-gsi-branch.ps1` 及其 `scripts/`（patch vendor / initrd / userdata）；
-   - x64 内核：在 WSL 中运行 `guest/kernel-x64/build-ksu-kernel.ps1`（调用 `scripts/build-ksu-kernel.sh`，下载 kernel/common 并集成 KernelSU），再用 `scripts/make-ksu-branch-images.sh` 生成 initrd/vendor；
-   - arm64：`guest/arm64/build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
-9. **运行**：按照原 `output/p0/api36/` 的布局放置 QEMU exe、`libgfxstream_backend.dll`、`slirp-0.dll`、官方 emulator `lib64` 依赖、`share/qemu` BIOS、镜像与 `initrd`/`vendor`，运行 `host/scripts/mainline/launch-36-s3f.ps1` 或 `p0mgr.exe`；各脚本内 `$img/$bios/$run/$log` 等路径同样需要按本地环境调整。
-
----
+1. **第三方依赖 sysroot**：解压 `third_party/deps/*.tar.*` 到依赖源码目录，运行 `host/scripts/deps/build_deps.ps1`（x64）或 `build_deps_arm64.ps1`（arm64），产出 glib、pixman、libffi、pcre2、zlib、libpng、lz4、libxml2 的 sysroot。
+2. **aemu 静态库**：运行 `host/scripts/build/build_t3lite.ps1`，产出 `aemu-host-common.lib`、`aemu-base.lib`、`logging-base.lib` 等。
+3. **gfxstream**：使用 clang-cl、Ninja 和 CMake 构建 `host/gfxstream`，设置 `BUILD_STANDALONE=ON`、`CMAKE_BUILD_TYPE=Release`；arm64 需设置 `CMAKE_SYSTEM_PROCESSOR=ARM64` 进行交叉编译。产出 `gfxstream_backend.dll` 及静态库。
+4. **QEMU**：将 `host/qemu/` 复制到构建目录，检查并修改 `host/scripts/build/build_msvc.ps1` 中的依赖路径和 import libs 路径，然后运行 `build_msvc.ps1`（ARM64 使用 `-Arch arm64`）。**每次重建 exe 后必须运行 `host/scripts/mainline/setdpi.ps1`** 注入 PerMonitorV2 DPI 清单，否则窗口尺寸和缩放会出现异常。
+5. **p0mgr**：在 `host/p0mgr/` 运行 `build.ps1`，默认同时构建 x64 与 arm64，产物在 `bin/`。
+6. **AmHelper**：在 `host/amhelper/` 运行 `build-amhelper.ps1`，产出 `p0am.dex`。
+7. **HostIME**：在 `host/hostime/` 运行 `build-hostime.ps1`，产出 `hostime.apk`。
+8. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
+9. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
 
 ## 四、未包含的内容
 
-以下内容不属于源码，本包未包含，需要按各自渠道获取或构建：
+以下内容不属于源码，需要按各自渠道获取或构建：
 
 - **编译产物**：`qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`、`libgfxstream_backend.dll`、`p0mgr.exe`、`p0am.dex`、`hostime.apk`、`KernelSU.apk`、`ksud`、guest 内核与各镜像（`system.img`、`vendor*.img`、`initrd*`、`userdata`、`metadata`、`ramdisk` 等）。
-- **Android Emulator 官方二进制**：`output/p0/emu/emulator/lib64/` 下的官方 DLL（如 `libandroid-emu-*.dll`、`libabseil_dll.dll`、`liblibprotobuf.dll`、ANGLE/SwiftShader 等）。原工程运行时也依赖它们，需自行下载官方 Android Emulator 并遵守其许可证/NOTICE。
+- **Android Emulator 官方二进制**：官方 emulator 的运行时 DLL（如 `libandroid-emu-*.dll`、`libabseil_dll.dll`、`liblibprotobuf.dll`、ANGLE/SwiftShader 等），需自行下载官方 Android Emulator 并遵守其许可证与 NOTICE。
 - **系统镜像下载**：x64 主线使用 AOSP API 36 `default/x86_64` 镜像；arm64 分支使用 `google_apis;arm64-v8a` API 36 r07 镜像（含 Google 专有组件，**不可再分发**，须用户自行从 Android SDK 获取）。
-- **Linux 内核源码**：由构建脚本从 `android.googlesource.com/kernel/common` 下载指定 commit；本包只包含配置、补丁逻辑与构建脚本。
+- **Linux 内核源码**：由构建脚本从 `android.googlesource.com/kernel/common` 下载指定 commit；本仓库只包含配置、补丁逻辑与构建脚本。
 - **工具链与 SDK**：Visual Studio / MSVC、Windows SDK、LLVM、Python、JDK、Android SDK/build-tools、WSL 工具链等。
 
----
-
-
-
-### 5.1 组件许可证一览
+## 五、许可证与合规
 
 | 组件 | 许可证 | 主要义务 |
 | --- | --- | --- |
