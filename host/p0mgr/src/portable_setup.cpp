@@ -513,7 +513,10 @@ std::wstring WriteDefaults(const std::wstring& root, const Probe& p) {
     addNum("idleTimeoutSec", 300);
     addNum("dataMaxGb", 64);
     addStr("zramAlg", "lz4");
+    if (j["zramPct"].isNull()) j.set("zramPct", Json::Num(100.0));
     addStr("memPolicy", "smart");
+    addBool("workingSetTrim", true);
+    addNum("smartIdleSec", 90);
     addBool("vulkanEnabled", p.defaultVulkan);
     addBool("freezeMask", true);
     return p0::WriteFileAll(path, j.dump()) ? L"" : (L"写入 settings.json 失败: " + path);

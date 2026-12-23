@@ -294,6 +294,19 @@ public:
         snprintf(args, sizeof(args), "{\"value\":%lld}", bytes);
         return Cmd("balloon", args);
     }
+    bool StopVm() { return Cmd("stop", ""); }
+    bool ContVm() { return Cmd("cont", ""); }
+    bool QueryStatus(std::string& status) {
+        status.clear();
+        std::string resp;
+        if (!CmdRaw("query-status", "", resp, true)) return false;
+        Json j;
+        if (!Json::parse(resp, j)) return false;
+        const Json& r = j["return"];
+        if (!r.isObj()) return false;
+        status = r["status"].asStr("");
+        return !status.empty();
+    }
     bool QueryBalloonMb(double& availMb) {
         availMb = -1.0;
         std::string resp;
@@ -404,7 +417,10 @@ static VmConfig LoadVmConfig() {
         c.idleTimeoutSec = j["idleTimeoutSec"].asInt(c.idleTimeoutSec);
         c.dataMaxGb = j["dataMaxGb"].asInt(c.dataMaxGb);
         c.zramAlg = NormalizeZramAlg(j["zramAlg"].asStr(c.zramAlg));
+        c.zramPct = j["zramPct"].asNum(c.zramPct);
         c.memPolicy = NormalizeMemPolicy(j["memPolicy"].asStr(MemPolicyName(c.memPolicy)));
+        c.workingSetTrim = j["workingSetTrim"].asBool(c.workingSetTrim);
+        c.smartIdleSec = j["smartIdleSec"].asInt(c.smartIdleSec);
         c.vulkanEnabled = j["vulkanEnabled"].asBool(c.vulkanEnabled);
         c.densityK = j["densityK"].asNum(c.densityK);
         c.fontScaleK = j["fontScaleK"].asNum(c.fontScaleK);
@@ -423,6 +439,8 @@ static VmConfig LoadVmConfig() {
         c.runMode = (LowerAscii(e) == "always") ? RunMode::Always : RunMode::OnDemand;
     if (!(e = EnvStr("P0MGR_ZRAM_ALG", "")).empty()) c.zramAlg = NormalizeZramAlg(e);
     if (!(e = EnvStr("P0MGR_MEM_POLICY", "")).empty()) c.memPolicy = NormalizeMemPolicy(e);
+    if (!(e = EnvStr("P0MGR_WORKINGSET_TRIM", "")).empty()) c.workingSetTrim = e != "0";
+    if (!(e = EnvStr("P0MGR_SMART_IDLE_SEC", "")).empty()) c.smartIdleSec = atoi(e.c_str());
     if (!(e = EnvStr("P0MGR_VULKAN", "")).empty()) {
         std::string v = LowerAscii(e);
         c.vulkanEnabled = !(v == "0" || v == "false" || v == "off" || v == "no");
@@ -436,7 +454,10 @@ static VmConfig LoadVmConfig() {
     c.cpuCores = ClampInt(c.cpuCores, 1, pMax);
     c.eCores = ClampInt(c.eCores, 0, eMax);
     c.idleTimeoutSec = ClampInt(c.idleTimeoutSec, 0, 86400);
+    c.smartIdleSec = ClampInt(c.smartIdleSec, 0, 86400);
     c.dataMaxGb = ClampInt(c.dataMaxGb, 8, 512);
+    if (c.zramPct < 1.0) c.zramPct = 1.0;
+    if (c.zramPct > 150.0) c.zramPct = 150.0;
     if (c.densityK < 0.5) c.densityK = 0.5;
     if (c.densityK > 2.0) c.densityK = 2.0;
     if (c.fontScaleK < 0.5) c.fontScaleK = 0.5;
@@ -452,7 +473,10 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("dataMaxGb", Json::Num(c.dataMaxGb));
     StoreSettingField("runMode", Json::Str(c.runMode == RunMode::Always ? "always" : "ondemand"));
     StoreSettingField("zramAlg", Json::Str(c.zramAlg));
+    StoreSettingField("zramPct", Json::Num(c.zramPct));
     StoreSettingField("memPolicy", Json::Str(MemPolicyName(c.memPolicy)));
+    StoreSettingField("workingSetTrim", Json::Bool(c.workingSetTrim));
+    StoreSettingField("smartIdleSec", Json::Num(c.smartIdleSec));
     StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
     StoreSettingField("densityK", Json::Num(c.densityK));
     StoreSettingField("fontScaleK", Json::Num(c.fontScaleK));
@@ -477,10 +501,10 @@ bool Engine::Start(HWND ui) {
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
     Logf("BALLOON env=%s", EnvStr("P0_BALLOON", "(unset)").c_str());
     Logf("SETTINGS freezeMask=%d (env=%s)", freezeMask_ ? 1 : 0, EnvStr("P0MGR_FREEZE_MASK", "").c_str());
-    Logf("SETTINGS vm maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
+    Logf("SETTINGS vm maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f",
          vmConfig_.memMb, vmConfig_.cpuCores, vmConfig_.eCores, vmConfig_.runMode == RunMode::Always ? "always" : "ondemand",
-         vmConfig_.idleTimeoutSec, vmConfig_.dataMaxGb, vmConfig_.zramAlg.c_str(), MemPolicyName(vmConfig_.memPolicy),
-         vmConfig_.vulkanEnabled ? 1 : 0, vmConfig_.densityK, vmConfig_.fontScaleK);
+         vmConfig_.idleTimeoutSec, vmConfig_.smartIdleSec, vmConfig_.dataMaxGb, vmConfig_.zramAlg.c_str(), vmConfig_.zramPct, MemPolicyName(vmConfig_.memPolicy),
+         vmConfig_.workingSetTrim ? 1 : 0, vmConfig_.vulkanEnabled ? 1 : 0, vmConfig_.densityK, vmConfig_.fontScaleK);
     Logf("ENV launch=native-cpp serialPort=%d qmpPort=%d selfPipe=%s",
          EnvInt("P0MGR_SERIAL_PORT", 7002), EnvInt("P0MGR_QMP_PORT", 14466),
          EnvStr("P0MGR_SELF_PIPE", "(default)").c_str());
@@ -623,19 +647,22 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
     n.cpuCores = ClampInt(n.cpuCores, 1, pMax);
     n.eCores = ClampInt(n.eCores, 0, eMax);
     n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
+    n.smartIdleSec = ClampInt(n.smartIdleSec, 0, 86400);
     n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
     n.zramAlg = NormalizeZramAlg(n.zramAlg);
+    if (n.zramPct < 1.0) n.zramPct = 1.0;
+    if (n.zramPct > 150.0) n.zramPct = 150.0;
     n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
     if (n.densityK < 0.5) n.densityK = 0.5;
     if (n.densityK > 2.0) n.densityK = 2.0;
     if (n.fontScaleK < 0.5) n.fontScaleK = 0.5;
     if (n.fontScaleK > 2.0) n.fontScaleK = 2.0;
-    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores
+    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores,workingSetTrim,smartIdleSec,zramPct
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d", n.memMb, n.cpuCores,
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d,%d,%d,%.3f", n.memMb, n.cpuCores,
              n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb,
              n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0,
-             n.densityK, n.fontScaleK, n.eCores);
+             n.densityK, n.fontScaleK, n.eCores, n.workingSetTrim ? 1 : 0, n.smartIdleSec, n.zramPct);
     Enqueue(TaskKind::SetVmConfig, buf);
 }
 
@@ -801,6 +828,7 @@ void Engine::OnInstanceLost(const char* reason) {
     bootReclaimPending_ = false;
     noWindowSinceMs_ = 0;
     idleReclaimDone_ = false;
+    vmPaused_ = false;
     ClearAppStates();
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
@@ -887,9 +915,13 @@ void Engine::SetState(const std::string& pkg, RunState st, int disp) {
 void Engine::WorkerLoop() {
     LogLine("WORKER start");
     while (!stop_) {
-        MaybeRunScheduledDropCache();
-        MaybeMemoryPolicyTriggers();
-        MaybeResizeData();
+        if (!vmPaused_) {
+            MaybeRunScheduledDropCache();
+            MaybeMemoryPolicyTriggers();
+            /* MaybeMemoryPolicyTriggers 可能在无窗口回收完成后刚把 VM 暂停，
+             * 不能让本轮紧接着的 data resize 再对 paused guest 发串口命令。 */
+            if (!vmPaused_) MaybeResizeData();
+        }
         Task t{TaskKind::Reconcile, ""};
         bool got = false;
         {
@@ -910,7 +942,7 @@ void Engine::WorkerLoop() {
                 Logf("WORKER exception: %s", e.what());
             }
         } else {
-            if (ready_ && startupDone_ && rotWatchUntilMs_) PollRotationWatch();
+            if (ready_ && startupDone_ && rotWatchUntilMs_ && !vmPaused_) PollRotationWatch();
             if (startupDone_ && instState_ == InstanceState::Stopped && qemuPid_ == 0 &&
                 NowMs() - lastAttachTryMs_ >= 5000) {
                 // 外部拉起的实例（手动跑启动脚本）出现时收养：发现 pid → Running → attach
@@ -933,9 +965,9 @@ void Engine::WorkerLoop() {
                 LogLine("INSTANCE retry attach (running but not ready)");
                 if (AttachAll()) instState_ = InstanceState::Ready;
             } else if (ready_ && startupDone_ && NowMs() - lastReconMs_ >= 2000) {
-                // 定时对账（2s，且不在用户命令期间）
+                // 定时对账（2s，且不在用户命令期间）；QMP 暂停期间跳过 guest 对账，但仍保留空闲自动关实例计时。
                 lastReconMs_ = NowMs();
-                if (Reconcile()) lastReconMs_ = NowMs();
+                if (!vmPaused_ && Reconcile()) lastReconMs_ = NowMs();
                 // 按需模式空闲自动关实例：所有受管屏都没有 Live/Snapshot 应用视为“无窗口”。
                 // Always 模式与 idleTimeoutSec=0 均禁用。冷启/启动命令在飞行中不计时。
                 VmConfig vc = GetVmConfig();
@@ -983,6 +1015,10 @@ void Engine::Handle(const Task& t) {
                 Logf("LAUNCH dropped pkg=%s (exit in progress)", t.arg.c_str());
                 break;
             }
+            if (vmPaused_ && !ResumeVm("launch")) {
+                Logf("LAUNCH dropped pkg=%s (vm resume failed)", t.arg.c_str());
+                break;
+            }
             /* 新的启动请求到来时，取消尚未执行的关窗 drop_caches/回收计时，
              * 避免“关 A 后马上开 B”时迟到的 close-minimize 回收拖住 B。 */
             CancelDropCache("launch");
@@ -998,6 +1034,10 @@ void Engine::Handle(const Task& t) {
             launching_.erase(t.arg);
             break;
         case TaskKind::Close:
+            if (vmPaused_ && !ResumeVm("close")) {
+                Logf("CLOSE dropped pkg=%s (vm resume failed)", t.arg.c_str());
+                break;
+            }
             DoClose(t.arg, "user");
             break;
         case TaskKind::StartInstance:
@@ -1006,7 +1046,17 @@ void Engine::Handle(const Task& t) {
                 break;
             }
             if (ready_) {
-                LogLine("INSTANCE start requested but already ready");
+                if (vmPaused_) {
+                    if (ResumeVm("start")) {
+                        LogLine("INSTANCE start requested: resumed paused vm");
+                    } else {
+                        LogLine("INSTANCE start failed: resume paused vm failed");
+                        if (ui_) PostMessageW(ui_, WM_P0_ERROR, 0, 0);
+                        break;
+                    }
+                } else {
+                    LogLine("INSTANCE start requested but already ready");
+                }
             } else if (!EnsureInstance()) {
                 LogLine("INSTANCE start failed");
                 if (ui_) PostMessageW(ui_, WM_P0_ERROR, 0, 0);
@@ -1035,11 +1085,12 @@ void Engine::Handle(const Task& t) {
         case TaskKind::SetVmConfig: {
             VmConfig n = GetVmConfig();
             int mode = 0, vk = n.vulkanEnabled ? 1 : 0, ec = n.eCores;
-            double dk = n.densityK, fk = n.fontScaleK;
+            int wt = n.workingSetTrim ? 1 : 0, si = n.smartIdleSec;
+            double dk = n.densityK, fk = n.fontScaleK, zp = n.zramPct;
             char alg[16] = {0}, pol[16] = {0};
-            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d",
+            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d,%d,%d,%lf",
                                &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec, &n.dataMaxGb,
-                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec);
+                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec, &wt, &si, &zp);
             if (got >= 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
                 if (got >= 6) n.zramAlg = NormalizeZramAlg(alg);
@@ -1048,6 +1099,9 @@ void Engine::Handle(const Task& t) {
                 if (got >= 9) n.densityK = dk;
                 if (got >= 10) n.fontScaleK = fk;
                 if (got >= 11) n.eCores = ec;
+                if (got >= 12) n.workingSetTrim = wt != 0;
+                if (got >= 13) n.smartIdleSec = si;
+                if (got >= 14) n.zramPct = zp;
             } else {
                 n = GetVmConfig();
             }
@@ -1058,8 +1112,11 @@ void Engine::Handle(const Task& t) {
             n.cpuCores = ClampInt(n.cpuCores, 1, pMax);
             n.eCores = ClampInt(n.eCores, 0, eMax);
             n.idleTimeoutSec = ClampInt(n.idleTimeoutSec, 0, 86400);
+            n.smartIdleSec = ClampInt(n.smartIdleSec, 0, 86400);
             n.dataMaxGb = ClampInt(n.dataMaxGb, 8, 512);
             n.zramAlg = NormalizeZramAlg(n.zramAlg);
+            if (n.zramPct < 1.0) n.zramPct = 1.0;
+            if (n.zramPct > 150.0) n.zramPct = 150.0;
             n.memPolicy = NormalizeMemPolicy(MemPolicyName(n.memPolicy));
             if (n.densityK < 0.5) n.densityK = 0.5;
             if (n.densityK > 2.0) n.densityK = 2.0;
@@ -1072,14 +1129,15 @@ void Engine::Handle(const Task& t) {
             StoreVmConfig(n);
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
+            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f",
                  n.memMb, n.cpuCores, n.eCores, n.runMode == RunMode::Always ? "always" : "ondemand",
-                 n.idleTimeoutSec, n.dataMaxGb, n.zramAlg.c_str(), MemPolicyName(n.memPolicy),
-                 n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK);
+                 n.idleTimeoutSec, n.smartIdleSec, n.dataMaxGb, n.zramAlg.c_str(), n.zramPct, MemPolicyName(n.memPolicy),
+                 n.workingSetTrim ? 1 : 0, n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK);
             /* 显示缩放倍率立即生效：清空缓存，已就绪则马上重算 density + font_scale。 */
             densityState_.clear();
             fontScaleState_ = FontScaleState{};
-            if (ready_ && serial_.alive()) ApplyAllDisplayDensities("settings");
+            if (ready_ && serial_.alive() && !vmPaused_) ApplyAllDisplayDensities("settings");
+            else if (ready_ && vmPaused_) LogLine("SETTINGS density apply deferred (vm paused)");
             /* 切到“始终运行”且实例未起：立即拉起；切到“按需”且当前空闲：重置计时即可。 */
             if (n.runMode == RunMode::Always && !ready_ && instState_ == InstanceState::Stopped) {
                 LogLine("SETTINGS runMode=always: auto-starting instance");
@@ -1092,15 +1150,28 @@ void Engine::Handle(const Task& t) {
             if (ready_ && !stopping_ && !restarting_) StopQemu("idle-timeout-explicit", 15000);
             break;
         case TaskKind::ApplyDensity:
+            if (vmPaused_) {
+                LogLine("APPLY_DENSITY deferred (vm paused)");
+                break;
+            }
             ApplyAllDisplayDensities("host-dpi");
             break;
         case TaskKind::InstallApk:
+            if (vmPaused_ && !ResumeVm("install-apk")) {
+                LogLine("INSTALL dropped (vm resume failed)");
+                break;
+            }
             InstallApk(t.arg);
             break;
         case TaskKind::Refresh: {
             if (!ready_) {
                 // 实例没起时没有可刷的目录源；用缓存即可，不必等 agent accept 超时
                 LogLine("REFRESH skipped: instance not ready (using cache)");
+                if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
+                break;
+            }
+            if (vmPaused_ && !ResumeVm("refresh")) {
+                LogLine("REFRESH failed: vm resume failed");
                 if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
                 break;
             }
@@ -1128,12 +1199,13 @@ void Engine::Handle(const Task& t) {
             break;
         }
         case TaskKind::Reconcile:
-            Reconcile();
+            if (!vmPaused_) Reconcile();
             break;
         case TaskKind::WindowVis: {
             /* arg = "disp|on|pkg"; on=1 restore, 0 minimize. */
             int disp = -1, on = 0;
             char pkg[256] = {0};
+            if (vmPaused_) break;
             if (!ready_ || sscanf_s(t.arg.c_str(), "%d|%d|%255[^\r\n]", &disp, &on, pkg,
                                     (unsigned)sizeof(pkg)) < 2)
                 break;
@@ -1156,6 +1228,7 @@ void Engine::Handle(const Task& t) {
             /* arg = "disp|w|h|pkg"; P0 H3 guest wm size + host logical override. */
             int disp = -1, w = 0, h = 0;
             char pkg[256] = {0};
+            if (vmPaused_ && !ResumeVm("app-resize")) break;
             if (!ready_ || !serial_.alive() ||
                 sscanf_s(t.arg.c_str(), "%d|%d|%d|%255[^\r\n]", &disp, &w, &h, pkg,
                          (unsigned)sizeof(pkg)) < 3)
@@ -1756,22 +1829,53 @@ static bool QmpQuit(int port) {
 void Engine::StopQemu(const char* reason, int graceMs) {
     CancelDropCache("instance-stop");
     dataResizePending_ = false;
-    Logf("INSTANCE stop requested reason=%s pid=%lu grace=%dms", reason, (unsigned long)qemuPid_, graceMs);
+    const bool wasPaused = vmPaused_;
+    vmPaused_ = false;
+    Logf("INSTANCE stop requested reason=%s pid=%lu grace=%dms paused=%d", reason, (unsigned long)qemuPid_, graceMs,
+         wasPaused ? 1 : 0);
     auto pids = FindQemuPids();
     if (qemuPid_ == 0 && !pids.empty()) NoteQemuPid(pids[0]);
     DWORD pid = qemuPid_;
+    bool vmResumedForStop = false;
     if (pid != 0 && IsPidAlive(pid)) {
         /* task 3: graceful first -- ask Android to power off cleanly via the
          * serial console (init stops services, syncs, unmounts, then QEMU
          * exits on guest poweroff). Only if that does not stop QEMU within
-         * graceMs fall back to QMP quit, then to TerminateProcess. */
+         * graceMs fall back to QMP quit, then to TerminateProcess.
+         * If the VM was paused by idle suspension, resume it first: a QMP
+         * stopped vCPU cannot consume the serial console poweroff command. */
         bool cmdSent = false;
-        if (serial_.alive()) {
+        if (wasPaused) {
+            int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+            QmpBalloonClient qmp;
+            std::string st;
+            if (qmp.Connect(qmpPort)) {
+                uint64_t rt0 = NowMs();
+                if (qmp.QueryStatus(st) && st == "running") {
+                    vmResumedForStop = true;
+                } else if (qmp.ContVm()) {
+                    do {
+                        if (qmp.QueryStatus(st) && st == "running") {
+                            vmResumedForStop = true;
+                            break;
+                        }
+                        Sleep(30);
+                    } while (NowMs() - rt0 < 1500);
+                }
+            }
+            if (vmResumedForStop) {
+                vmPaused_ = false;
+                Logf("INSTANCE paused; resumed vm for graceful guest poweroff status=%s", st.c_str());
+            } else {
+                LogLine("INSTANCE paused; resume before poweroff failed, skip guest poweroff cmd");
+            }
+        }
+        if ((!wasPaused || vmResumedForStop) && serial_.alive()) {
             serial_.PowerOff();
             cmdSent = true;
             Logf("INSTANCE guest poweroff cmd sent (%s reboot -p) pid=%lu", SuPrefix().c_str(), (unsigned long)pid);
-        } else {
-            LogLine("INSTANCE serial not connected; skip guest poweroff cmd");
+        } else if (!cmdSent) {
+            LogLine("INSTANCE serial not connected or vm still paused; skip guest poweroff cmd");
         }
         uint64_t t0 = NowMs();
         while (IsPidAlive(pid) && NowMs() - t0 < (uint64_t)(cmdSent ? graceMs : 0)) Sleep(200);
@@ -1796,6 +1900,7 @@ void Engine::StopQemu(const char* reason, int graceMs) {
     if (qemuPid_ != 0 && IsPidAlive(qemuPid_)) {
         // 仍没死（权限等）：留在 Running，下次可再停；不谎报已停
         Logf("INSTANCE stop FAILED pid=%lu still alive", (unsigned long)qemuPid_);
+        vmPaused_ = wasPaused && !vmResumedForStop;
         stopping_ = false;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -1817,6 +1922,7 @@ void Engine::StopQemu(const char* reason, int graceMs) {
     bootReclaimPending_ = false;
     noWindowSinceMs_ = 0;
     idleReclaimDone_ = false;
+    vmPaused_ = false;
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
 
@@ -1974,6 +2080,18 @@ bool Engine::AttachAll() {
         lastError_ = L"检测到 m1-console.py 正在占用串口 " + std::to_wstring(serialPort) +
                      L"。\n管理器运行期必须是串口唯一客户端，请先停止该脚本再重试（管理器不会强杀它）。";
         return false;
+    }
+    /* 新管理器接管一个此前停在 idle QMP stop 的实例时，先把 vCPU 恢复，
+     * 否则后续串口探测会一直等不到 guest 响应。 */
+    {
+        int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+        QmpBalloonClient qmp;
+        std::string st;
+        if (qmp.Connect(qmpPort) && qmp.QueryStatus(st) && st == "paused") {
+            bool resumed = qmp.ContVm();
+            Logf("ATTACH qemu paused -> cont ok=%d", resumed ? 1 : 0);
+            if (resumed) Sleep(150);
+        }
     }
     std::wstring pipe = Utf8ToWide(EnvStr("P0MGR_CTL_PIPE", "\\\\.\\pipe\\p0ctl"));
     bool ctlOk = ctl_.alive();  /* ColdBoot may have connected early for loading windows */
@@ -2450,9 +2568,15 @@ bool Engine::InterruptibleSleep(int ms, bool abortOnUserActivity) {
 void Engine::ConfigureGuestZram() {
     VmConfig c = GetVmConfig();
     std::string alg = NormalizeZramAlg(c.zramAlg);
-    int sizeMb = EnvInt("P0MGR_ZRAM_SIZE_MB", 1024);
+    double pct = c.zramPct;
+    if (pct < 1.0) pct = 1.0;
+    if (pct > 150.0) pct = 150.0;
+    int sizeMb = (int)((double)c.memMb * pct / 100.0 + 0.5);
+    const int maxZramMb = (int)((long long)c.memMb * 150 / 100);
+    std::string envSize = EnvStr("P0MGR_ZRAM_SIZE_MB", "");
+    if (!envSize.empty()) sizeMb = atoi(envSize.c_str());
     if (sizeMb < 128) sizeMb = 128;
-    if (sizeMb > c.memMb / 2) sizeMb = c.memMb / 2;
+    if (sizeMb > maxZramMb) sizeMb = maxZramMb;
     if (sizeMb < 128) sizeMb = 128;
     uint64_t t0 = NowMs();
     std::string cmd = SuPrefix() + " sh -c \""
@@ -2467,8 +2591,8 @@ void Engine::ConfigureGuestZram() {
         "else echo __P0_ZRAM_MISSING__; fi\"";
     std::string out = serial_.Run(cmd, 25000, false, 0);
     bool ok = out.find("__P0_ZRAM_OK__") != std::string::npos;
-    Logf("ZRAM configure alg=%s size_mb=%d ok=%d elapsed_ms=%llu out=[%s]",
-         alg.c_str(), sizeMb, ok ? 1 : 0,
+    Logf("ZRAM configure alg=%s size_mb=%d pct=%.2f max_mb=%d ok=%d elapsed_ms=%llu out=[%s]",
+         alg.c_str(), sizeMb, pct, maxZramMb, ok ? 1 : 0,
          (unsigned long long)(NowMs() - t0), out.c_str());
 }
 
@@ -2478,7 +2602,8 @@ void Engine::ConfigureGuestZram() {
  *    则步长减半并计数，连续 2 次弱释放 / 触及 MemAvailable 下限 / 收回量不足
  *    即停；有释放则恢复 ProbeStepMb 并更新 lastGoodInflate；
  * 3) 无论何种停止原因都 deflate 回满内存；期间若用户有新操作则提前中止并 deflate。 */
-bool Engine::RunMemoryReclaim(const char* reason) {
+bool Engine::RunMemoryReclaim(const char* reason, bool* cooldownSkipped) {
+    if (cooldownSkipped) *cooldownSkipped = false;
     if (EnvStr("P0MGR_RECLAIM", "1") == "0") {
         Logf("RECLAIM skip reason=%s disabled", reason);
         return false;
@@ -2490,6 +2615,7 @@ bool Engine::RunMemoryReclaim(const char* reason) {
     }
     int cooldownMs = EnvInt("P0MGR_RECLAIM_COOLDOWN_SEC", 15) * 1000;
     if (lastReclaimEndMs_ && NowMs() - lastReclaimEndMs_ < (uint64_t)cooldownMs) {
+        if (cooldownSkipped) *cooldownSkipped = true;
         Logf("RECLAIM skip reason=%s cooldown_left_ms=%llu", reason,
              (unsigned long long)((uint64_t)cooldownMs - (NowMs() - lastReclaimEndMs_)));
         return false;
@@ -2690,7 +2816,7 @@ bool Engine::RunMemoryReclaim(const char* reason) {
 }
 
 bool Engine::RunWorkingSetTrim(const char* reason, const char* after) {
-    if (EnvStr("P0MGR_WORKINGSET_TRIM", "1") == "0") {
+    if (!vmConfig_.workingSetTrim) {
         Logf("WMTRIM skip reason=%s after=%s disabled", reason, after);
         return false;
     }
@@ -2711,6 +2837,113 @@ bool Engine::RunWorkingSetTrim(const char* reason, const char* after) {
          wsBefore, wsAfter, (wsBefore >= 0 && wsAfter >= 0) ? (wsBefore - wsAfter) : 0.0,
          (unsigned long long)(NowMs() - t0));
     return ok;
+}
+
+bool Engine::PauseVm(const char* reason) {
+    if (EnvStr("P0MGR_PAUSE_NO_WINDOW", "1") == "0") {
+        Logf("VM_PAUSE skip reason=%s disabled", reason);
+        return false;
+    }
+    if (!ready_ || stopping_ || restarting_ || qemuPid_ == 0 || !IsPidAlive(qemuPid_)) {
+        Logf("VM_PAUSE skip reason=%s qemu_unavailable ready=%d pid=%lu", reason,
+             ready_ ? 1 : 0, (unsigned long)qemuPid_);
+        return false;
+    }
+    if (vmPaused_) {
+        Logf("VM_PAUSE skip reason=%s already_paused=1", reason);
+        return true;
+    }
+    if (AnyAppWindow() || HasPendingWork() || !launching_.empty()) {
+        Logf("VM_PAUSE skip reason=%s visible_or_pending=1", reason);
+        return false;
+    }
+    int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+    QmpBalloonClient qmp;
+    if (!qmp.Connect(qmpPort)) {
+        Logf("VM_PAUSE fail reason=%s qmp_connect=0 port=%d", reason, qmpPort);
+        return false;
+    }
+    std::string st;
+    if (!qmp.QueryStatus(st)) {
+        Logf("VM_PAUSE fail reason=%s query_status=0", reason);
+        return false;
+    }
+    if (st != "running") {
+        Logf("VM_PAUSE skip reason=%s status=%s", reason, st.c_str());
+        return false;
+    }
+    uint64_t t0 = NowMs();
+    if (!qmp.StopVm()) {
+        Logf("VM_PAUSE fail reason=%s qmp_stop=0", reason);
+        return false;
+    }
+    bool confirmed = false;
+    do {
+        if (qmp.QueryStatus(st) && st == "paused") {
+            confirmed = true;
+            break;
+        }
+        Sleep(50);
+    } while (NowMs() - t0 < 1200);
+    vmPaused_ = true;
+    Logf("VM_PAUSE stop reason=%s pid=%lu status=%s confirmed=%d elapsed_ms=%llu",
+         reason, (unsigned long)qemuPid_, st.c_str(), confirmed ? 1 : 0,
+         (unsigned long long)(NowMs() - t0));
+    return true;
+}
+
+bool Engine::PauseVmForIdle(const char* reason, bool fullReclaimDone) {
+    if (!PauseVm(reason)) {
+        if (fullReclaimDone) RunWorkingSetTrim(reason, "reclaim");
+        return false;
+    }
+    if (fullReclaimDone) RunWorkingSetTrim(reason, "stop");
+    else Logf("WMTRIM skip reason=%s after=stop full_reclaim=0", reason);
+    return true;
+}
+
+bool Engine::ResumeVm(const char* reason) {
+    if (!vmPaused_) return true;
+    if (qemuPid_ == 0 || !IsPidAlive(qemuPid_)) {
+        vmPaused_ = false;
+        Logf("VM_RESUME skip reason=%s qemu_unavailable", reason);
+        return false;
+    }
+    int qmpPort = EnvInt("P0MGR_QMP_PORT", 14466);
+    QmpBalloonClient qmp;
+    if (!qmp.Connect(qmpPort)) {
+        Logf("VM_RESUME fail reason=%s qmp_connect=0 port=%d", reason, qmpPort);
+        return false;
+    }
+    uint64_t t0 = NowMs();
+    std::string st;
+    bool ok = false;
+    if (qmp.QueryStatus(st) && st == "running") {
+        ok = true;
+    } else if (qmp.ContVm()) {
+        ok = true;
+        do {
+            if (qmp.QueryStatus(st) && st == "running") break;
+            Sleep(30);
+        } while (NowMs() - t0 < 1500);
+    }
+    if (!ok) {
+        Logf("VM_RESUME fail reason=%s qmp_cont=0 status=%s", reason, st.c_str());
+        return false;
+    }
+    vmPaused_ = false;
+    lastReconMs_ = 0;
+    densityState_.clear();
+    fontScaleState_ = FontScaleState{};
+    /* 恢复后如果仍然没有应用窗口（例如只是刷新目录/手动启动实例），
+     * 重新武装空闲计时，让无窗口超时后还能再次执行回收并暂停。 */
+    if (!AnyAppWindow()) {
+        noWindowSinceMs_ = 0;
+        idleReclaimDone_ = false;
+    }
+    Logf("VM_RESUME cont reason=%s status=%s elapsed_ms=%llu", reason, st.c_str(),
+         (unsigned long long)(NowMs() - t0));
+    return true;
 }
 
 /* 独立 FPR 动作（free-page-reporting）：与 DROPCACHE / RECLAIM 分开记日志。
@@ -2802,7 +3035,7 @@ void Engine::PollHostMemoryPressure() {
 }
 
 void Engine::MaybeMemoryPolicyTriggers() {
-    if (!ready_ || !startupDone_ || stopping_ || restarting_ || !serial_.alive()) return;
+    if (!ready_ || !startupDone_ || stopping_ || restarting_ || !serial_.alive() || vmPaused_) return;
     PollHostMemoryPressure();
     VmConfig vc = GetVmConfig();
     bool reclaimEnabled = EnvStr("P0MGR_RECLAIM", "1") != "0";
@@ -2817,13 +3050,16 @@ void Engine::MaybeMemoryPolicyTriggers() {
             if (vc.memPolicy == MemPolicy::Minimize) {
                 Logf("RECLAIM trigger reason=boot-no-window policy=minimize action=dropcache+reclaim");
                 RunDropCache();
-                if (reclaimEnabled) RunMemoryReclaim("boot-no-window");
+                bool actionOk = false;
+                if (reclaimEnabled) actionOk = RunMemoryReclaim("boot-no-window");
                 else Logf("RECLAIM skip reason=boot-no-window disabled");
+                PauseVmForIdle("boot-no-window", actionOk);
             } else {
                 Logf("MEM_POLICY trigger reason=boot-no-window policy=smart action=dropcache+fpr");
                 RunDropCache();
                 Logf("FPR trigger reason=boot-no-window policy=smart (independent)");
                 RunFpr("boot-no-window");
+                PauseVmForIdle("boot-no-window", false);
             }
         }
         return;
@@ -2838,7 +3074,7 @@ void Engine::MaybeMemoryPolicyTriggers() {
         }
         idleReclaimDone_ = false;
     } else {
-        int idleSec = EnvInt("P0MGR_SMART_IDLE_SEC", 180);
+        int idleSec = vc.smartIdleSec;
         if (idleSec > 0) {
             if (noWindowSinceMs_ == 0) {
                 noWindowSinceMs_ = NowMs();
@@ -2851,17 +3087,31 @@ void Engine::MaybeMemoryPolicyTriggers() {
                          idleSec);
                     RunDropCache();
                     bool actionOk = false;
-                    if (reclaimEnabled) actionOk = RunMemoryReclaim("idle-no-window");
-                    else Logf("RECLAIM skip reason=idle-no-window disabled");
-                    /* 显式工作集裁剪只挂在这个“无任何可见窗口持续 idleSec”的时机，
-                     * 且要求完整回收完成后才执行。 */
-                    if (actionOk) RunWorkingSetTrim("idle-no-window", "reclaim");
+                    if (reclaimEnabled) {
+                        bool cooldownSkipped = false;
+                        actionOk = RunMemoryReclaim("idle-no-window", &cooldownSkipped);
+                        /* close-minimize 的完整回收可能在本轮无窗口周期内刚完成；
+                         * 此时 idle-no-window 因冷却被跳过，不应把它当成“未做完整回收”
+                         * 而跳过随后的宿主工作集清空。 */
+                        if (!actionOk && cooldownSkipped && lastReclaimEndMs_ &&
+                            noWindowSinceMs_ && lastReclaimEndMs_ >= noWindowSinceMs_) {
+                            actionOk = true;
+                            Logf("RECLAIM reuse reason=idle-no-window last_reclaim_age_ms=%llu (completed in this no-window cycle)",
+                                 (unsigned long long)(NowMs() - lastReclaimEndMs_));
+                        }
+                    } else {
+                        Logf("RECLAIM skip reason=idle-no-window disabled");
+                    }
+                    /* 无窗口超时回收完成后暂停 vCPU；工作集裁剪只在本次确实完成完整回收时执行，
+                     * 放到 QMP stop 之后进一步压掉宿主侧 QEMU 进程的驻留工作集。 */
+                    PauseVmForIdle("idle-no-window", actionOk);
                 } else {
                     Logf("MEM_POLICY trigger reason=idle-no-window idle_sec=%d policy=smart action=dropcache+fpr",
                          idleSec);
                     RunDropCache();
                     Logf("FPR trigger reason=idle-no-window policy=smart (independent)");
                     RunFpr("idle-no-window");
+                    PauseVmForIdle("idle-no-window", false);
                 }
             }
         }

@@ -30,7 +30,7 @@ enum class RunState { NotRunning, Live, Snapshot };
 enum class RunMode { OnDemand, Always };
 
 // 内存管理偏好（UI 可选项，立即生效；持久化到 data\settings.json 的 memPolicy）
-//   Smart   ：智能管理（默认）。关窗 / 无窗口启动完成 / 连续 3 分钟无窗口时只做
+//   Smart   ：智能管理（默认）。关窗 / 无窗口启动完成 / 连续 90 秒无窗口时只做
 //             drop_caches + FPR；完整压缩回收只在宿主可用内存低于低水位时执行。
 //   Minimize：最小化内存占用。每次用户关闭应用后都执行 drop_caches + 完整压缩回收
 //             （FPR 随该次回收一并完成，不单独再发）。
@@ -45,7 +45,10 @@ struct VmConfig {
     int idleTimeoutSec = 300;  // 按需模式无窗口多久自动关实例；0=禁用
     int dataMaxGb = 64;        // data 分区虚拟容量上限 GiB（稀疏 qcow2；下次启动生效，缩小需重置）
     std::string zramAlg = "lz4"; // guest zram 压缩算法："lz4" / "zstd"（下次启动生效）
+    double zramPct = 100.0;      // guest zram 容量占最大内存的百分比（1..150；默认 100%，8GB 时约 8192MB（最低 128MB，最高 150%））
     MemPolicy memPolicy = MemPolicy::Smart; // 内存管理偏好（立即生效）
+    bool workingSetTrim = true;             // 总开关：完整回收后无窗口暂停时清空 QEMU 宿主工作集（立即生效，默认开）
+    int smartIdleSec = 90;                  // 无窗口连续多久触发 idle-no-window 内存动作并暂停 VM（0=禁用）
     // 显示缩放（混合模式，立即生效）：
     //   densityK  : Android display density = 物理 density × Windows 缩放比例 × densityK
     //   fontScaleK: Android font_scale（在 density 缩放之外额外只缩放文字）
@@ -124,7 +127,7 @@ public:
     bool HasRunningInstance();                /* 供托盘“彻底退出”确认：受管实例或本机 QEMU 存在即 true */
     void PostSetFreezeMask(bool on);   /* task 1: freeze presentation switch (persist + push to QEMU) */
     bool FreezeMask() const { return freezeMask_; }
-    void PostSetVmConfig(const VmConfig& c);  /* 选项页：最大内存/CPU/运行模式/空闲超时/data 上限/ZRAM 算法/内存偏好（持久化，部分重启生效） */
+    void PostSetVmConfig(const VmConfig& c);  /* 选项页：最大内存/CPU/运行模式/空闲超时/data 上限/ZRAM 算法与容量/内存偏好（持久化，部分重启生效） */
     /* 宿主窗口 effective DPI（WM_DPICHANGED / GetDpiForWindow）；用于 Android display density 跟随 Windows 缩放。 */
     void SetHostDpi(int dpi);
     VmConfig GetVmConfig() const;             /* 加锁拷贝，供 UI 显示 */
@@ -213,8 +216,11 @@ private:
     void RunDropCache();
     void ConfigureGuestZram();
     void ApplyQemuMemoryPriority(const char* reason);
-    bool RunMemoryReclaim(const char* reason);
+    bool RunMemoryReclaim(const char* reason, bool* cooldownSkipped = nullptr);
     bool RunWorkingSetTrim(const char* reason, const char* after);
+    bool PauseVmForIdle(const char* reason, bool fullReclaimDone);
+    bool PauseVm(const char* reason);
+    bool ResumeVm(const char* reason);
     bool RunFpr(const char* reason);            /* 独立 FPR 动作：确认 balloon/FPR 可用并等待一次上报窗口 */
     void PollHostMemoryPressure();              /* 宿主低内存检测（通知 + 可用物理内存水位，带迟滞） */
     void MaybeMemoryPolicyTriggers();
@@ -279,8 +285,9 @@ private:
     uint64_t hostReclaimNextMs_ = 0;       /* worker-only: 下次允许因宿主低内存触发回收的时刻（重试节流） */
     HANDLE lowMemNotify_ = nullptr;        /* CreateMemoryResourceNotification(LowMemoryResourceNotification) */
     bool bootReclaimPending_ = false;      /* worker-only: 本次实例启动后尚未做“无窗口启动完成”回收 */
-    uint64_t noWindowSinceMs_ = 0;         /* worker-only: 本次连续无应用窗口起点（用于智能管理 3 分钟空闲触发） */
+    uint64_t noWindowSinceMs_ = 0;         /* worker-only: 本次连续无应用窗口起点（用于智能管理空闲触发） */
     bool idleReclaimDone_ = false;         /* worker-only: 本次连续无窗口期间已触发过空闲回收 */
+    bool vmPaused_ = false;                /* worker-only: 无窗口回收后由 QMP stop 暂停 vCPU */
     bool dataResizePending_ = false;       /* worker-only: 本实例本次启动后尚未检查 /data 扩容 */
     int dataResizeAttempts_ = 0;           /* worker-only: 本次启动扩容尝试次数 */
     uint64_t dataResizeNextMs_ = 0;        /* worker-only: 下次检查/重试扩容的时刻 */

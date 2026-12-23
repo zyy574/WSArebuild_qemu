@@ -1437,9 +1437,11 @@ void RenderOptions() {
     struct OptionsDraft {
         bool loaded = false;
         bool freeze = true;
-        int mem = 3072, cpu = 4, ecpu = 4, idle = 300, mode = 0, dataMax = 64;
+        int mem = 3072, cpu = 4, ecpu = 4, idle = 300, smartIdle = 90, mode = 0, dataMax = 64;
         std::string zram = "lz4";
+        float zramPct = 100.0f;  // ZRAM 容量占 guest 最大内存百分比（1..150）
         int policy = 1;  // 0=最小化内存占用, 1=智能管理
+        bool workSet = true;  // 清空 QEMU 宿主工作集总开关
         bool vulkan = true;
         float densityK = 0.65f;
         float fontScaleK = 1.05f;
@@ -1453,10 +1455,13 @@ void RenderOptions() {
         d.cpu = c.cpuCores;
         d.ecpu = c.eCores;
         d.idle = c.idleTimeoutSec;
+        d.smartIdle = c.smartIdleSec;
         d.dataMax = c.dataMaxGb;
         d.mode = (c.runMode == RunMode::Always) ? 1 : 0;
         d.zram = c.zramAlg;
+        d.zramPct = (float)c.zramPct;
         d.policy = (c.memPolicy == MemPolicy::Minimize) ? 0 : 1;
+        d.workSet = c.workingSetTrim;
         d.vulkan = c.vulkanEnabled;
         d.densityK = (float)c.densityK;
         d.fontScaleK = (float)c.fontScaleK;
@@ -1471,44 +1476,109 @@ void RenderOptions() {
         MemPolicy draftPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
         dirty = (d.freeze != g_eng->FreezeMask() || d.mem != c.memMb || d.cpu != c.cpuCores ||
                  d.ecpu != c.eCores ||
-                 d.idle != c.idleTimeoutSec || d.dataMax != c.dataMaxGb ||
-                 d.mode != (int)c.runMode || d.zram != c.zramAlg || draftPolicy != c.memPolicy ||
+                 d.idle != c.idleTimeoutSec || d.smartIdle != c.smartIdleSec || d.dataMax != c.dataMaxGb ||
+                 d.mode != (int)c.runMode || d.zram != c.zramAlg ||
+                 fabsf(d.zramPct - (float)c.zramPct) > 0.05f || draftPolicy != c.memPolicy ||
+                 d.workSet != c.workingSetTrim ||
                  d.vulkan != c.vulkanEnabled || fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
                  fabsf(d.fontScaleK - (float)c.fontScaleK) > 0.0005f);
     }
 
-    // 冻结画面
-    SectionHeader("冻结画面");
-    {
-        if (g_eng) {
-            ImGui::Checkbox("冻结画面用固定遮罩（不抓帧）", &d.freeze);
-            DimWrapped("勾选后，应用被换出时不再抓取真实画面，而是显示纯色遮罩 + 应用图标；"
-                       "可避免抓帧带来的瞬时卡顿与闪烁，并降低运行时开销。取消勾选则保留真实冻帧。");
-        } else {
-            DimWrapped("管理器引擎未就绪。");
-        }
-    }
-    ImGui::Spacing();
-    ImGui::Separator();
-
-    // 虚拟机配置（最大内存 / CPU 核心数 / ZRAM 算法 / 内存管理偏好 / data 上限 / 运行模式 / 空闲超时）
-    SectionHeader("虚拟机配置");
+    // 运行模式与实例自动关闭超时
+    SectionHeader("运行模式与实例自动关闭");
     {
         if (!g_eng) {
             DimWrapped("管理器引擎未就绪。");
         } else {
             ImGui::TextUnformatted("运行模式");
-            ImGui::SameLine(0, 12 * s);
-            ImGui::RadioButton("按需（无窗口超时后自动关闭）", &d.mode, 0);
-            ImGui::SameLine(0, 12 * s);
-            ImGui::RadioButton("始终运行（自启，无窗口不关闭）", &d.mode, 1);
+            ImGui::RadioButton("按需（管理器启动不自启；无窗口超时后自动关闭实例）", &d.mode, 0);
+            ImGui::RadioButton("始终运行（管理器启动即自启；无窗口不自动关闭）", &d.mode, 1);
 
-            // 每个数值项独占一行并加宽，避免同排挤压导致输入框难以编辑。
+            ImGui::TextUnformatted("按需模式：无窗口自动关闭实例超时 (秒)");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputInt("##vmIdle", &d.idle, 30, 0);
+            DimWrapped("仅“按需”模式生效：连续没有任何应用窗口达到该秒数后，停止并退出 QEMU 实例（不是冻结或内存回收）。"
+                       "0 = 禁用自动关闭；“始终运行”模式忽略此项。立即生效。");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // 内存与回收（最大内存 / 策略 / 无窗口回收暂停延迟 / 工作集总开关 / ZRAM）
+    SectionHeader("内存与回收");
+    {
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
             ImGui::TextUnformatted("最大内存 (MB)");
             ImGui::SetNextItemWidth(180 * s);
             ImGui::InputInt("##vmMem", &d.mem, 256, 0);
             DimWrapped("作为 guest 最大内存与 balloon 上限；下次启动实例时生效。");
 
+            ImGui::TextUnformatted("内存管理偏好");
+            ImGui::RadioButton("最小化内存占用（每次关闭应用后都执行 drop_caches + 完整压缩回收）", &d.policy, 0);
+            ImGui::RadioButton("智能管理（关窗后仅 drop_caches + FPR；宿主内存不足时才完整压缩回收）", &d.policy, 1);
+            DimWrapped("立即生效。两种模式都在用户关窗 5 秒去抖后执行 drop_caches（清空 guest 页缓存）。"
+                       "智能管理随后执行独立 FPR（自由页上报，随 drop_caches 之后的一个上报周期完成），"
+                       "仅在宿主可用物理内存低于低水位（默认 1024 MB，回满到高水位后解除）时执行完整压缩回收；"
+                       "没有窗口时启动完成/空闲达到下方延迟也只做 drop_caches + FPR。"
+                       "最小化内存占用在每次关窗后都执行完整压缩回收，FPR 随该次回收一起完成，不单独再发。"
+                       "完整回收按动态反馈逐步压 balloon，试探到不再释放即停并回满，保留 MemAvailable 安全下限。");
+
+            ImGui::TextUnformatted("无窗口空闲回收/暂停延迟 (秒)");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputInt("##vmSmartIdle", &d.smartIdle, 10, 0);
+            DimWrapped("默认 90 秒，两种内存管理策略都适用：连续没有任何应用窗口达到该秒数后，先执行内存策略动作，"
+                       "再暂停 VM（QMP stop）。最小化模式做 drop_caches + 完整回收 + 暂停；"
+                       "智能模式做 drop_caches + FPR + 暂停、不做完整回收。0 = 禁用。"
+                       "与“按需模式自动关闭实例超时”相互独立；立即生效。");
+
+            ImGui::Checkbox("清空 QEMU 宿主工作集（总开关）", &d.workSet);
+            DimWrapped("默认开启。仅在本次确实完成完整内存回收、且无窗口暂停 QEMU 后调用 EmptyWorkingSet；"
+                       "smart 等未做完整回收的场景不会触发。关闭后无论策略如何都不再清空工作集。立即生效。");
+
+            ImGui::TextUnformatted("ZRAM 压缩算法");
+            ImGui::SetNextItemWidth(260 * s);
+            {
+                const char* zramItems[] = { "LZ4（压缩/解压更快）", "ZSTD（压缩比更高）" };
+                const char* zramVals[] = { "lz4", "zstd" };
+                int zramIdx = (d.zram == "zstd") ? 1 : 0;
+                if (ImGui::BeginCombo("##vmZramAlg", zramItems[zramIdx])) {
+                    for (int i = 0; i < 2; ++i) {
+                        bool sel = (i == zramIdx);
+                        if (ImGui::Selectable(zramItems[i], sel)) d.zram = zramVals[i];
+                        if (sel) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            DimWrapped("guest 内压缩换出匿名页所用算法；需内核支持 zram，管理器在冷启完成后按此重配 zram，下次启动实例时生效。");
+
+            ImGui::TextUnformatted("ZRAM 容量（占 guest 最大内存百分比，最高 150%）");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputFloat("##vmZramPct", &d.zramPct, 5.0f, 10.0f, "%.1f");
+            {
+                float pct = d.zramPct < 1.0f ? 1.0f : (d.zramPct > 150.0f ? 150.0f : d.zramPct);
+                int estMb = (int)((double)(d.mem < 512 ? 512 : d.mem) * pct / 100.0 + 0.5);
+                if (estMb < 128) estMb = 128;
+                ImGui::TextColored(g_pal.dim, "当前最大内存下约为 %d MB（1–150%，默认 100%%；8GB 约 8192MB）", estMb);
+            }
+            DimWrapped("按 guest 最大内存比例设置 zram swap 容量，最高 150%（允许压缩后交换空间大于物理内存）。"
+                       "默认 100%（8GB 最大内存时约 8192MB）。与 ZRAM 算法一样在冷启完成后重配，下次启动实例时生效；"
+                       "P0MGR_ZRAM_SIZE_MB 环境变量仍可作为绝对 MB 测试覆盖（同样受 150% 上限约束）。");
+
+            DimWrapped("最大内存、ZRAM 算法/容量在下次启动实例时生效；内存管理偏好、无窗口回收/暂停延迟、工作集总开关立即生效。");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // 处理器配置
+    SectionHeader("处理器配置");
+    {
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
             ImGui::TextUnformatted("CPU 核心数");
             {
                 const p0::HostCpuTopology topo = p0::GetHostCpuTopology();
@@ -1554,64 +1624,36 @@ void RenderOptions() {
                 DimWrapped("P 核：1..本机 P 核总数（默认取 P 核总数且不超过 6）；"
                            "E 核：0..本机 E 核总数（默认取 min(4, 本机 E 核总数)，可用 0 关闭 E 核簇）；"
                            "LPE 核与超线程暂不支持分配。vCPU 总数为 P 核数 + E 核数，"
-                           "双簇开启时 guest 前台 cpuset 绑定 big 簇、后台 cpuset 绑定 little 簇。");
+                           "双簇开启时 guest 前台 cpuset 绑定 big 簇、后台 cpuset 绑定 little 簇。"
+                           "CPU 核心数在下次启动实例时生效。");
             }
-
-            ImGui::TextUnformatted("ZRAM 压缩算法");
-            ImGui::SetNextItemWidth(260 * s);
-            {
-                const char* zramItems[] = { "LZ4（压缩/解压更快）", "ZSTD（压缩比更高）" };
-                const char* zramVals[] = { "lz4", "zstd" };
-                int zramIdx = (d.zram == "zstd") ? 1 : 0;
-                if (ImGui::BeginCombo("##vmZramAlg", zramItems[zramIdx])) {
-                    for (int i = 0; i < 2; ++i) {
-                        bool sel = (i == zramIdx);
-                        if (ImGui::Selectable(zramItems[i], sel)) d.zram = zramVals[i];
-                        if (sel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-            }
-            DimWrapped("guest 内压缩换出匿名页所用算法；需内核支持 zram，管理器在冷启完成后按此重配 zram，下次启动实例时生效。");
-
-            ImGui::TextUnformatted("内存管理偏好");
-            ImGui::RadioButton("最小化内存占用（每次关闭应用后都执行 drop_caches + 完整压缩回收）", &d.policy, 0);
-            ImGui::RadioButton("智能管理（关窗后仅 drop_caches + FPR；宿主内存不足时才完整压缩回收）", &d.policy, 1);
-            DimWrapped("立即生效。两种模式都在用户关窗 5 秒去抖后执行 drop_caches（清空 guest 页缓存）。"
-                       "智能管理随后执行独立 FPR（自由页上报，随 drop_caches 之后的一个上报周期完成），"
-                       "仅在宿主可用物理内存低于低水位（默认 1024 MB，回满到高水位后解除）时执行完整压缩回收；"
-                       "没有窗口时启动完成/空闲 3 分钟也只做 drop_caches + FPR。"
-                       "最小化内存占用在每次关窗后都执行完整压缩回收，FPR 随该次回收一起完成，不单独再发。"
-                       "完整回收按动态反馈逐步压 balloon，试探到不再释放即停并回满，保留 MemAvailable 安全下限。");
-
-            ImGui::TextUnformatted("data 分区容量上限 (GiB)");
-            ImGui::SetNextItemWidth(180 * s);
-            ImGui::InputInt("##vmDataMax", &d.dataMax, 8, 0);
-            ImGui::SameLine(0, 8 * s);
-            DimWrapped("8–512；稀疏 qcow2，按实际写入占用宿主空间");
-
-            ImGui::TextUnformatted("空闲超时 (秒)");
-            ImGui::SetNextItemWidth(180 * s);
-            ImGui::InputInt("##vmIdle", &d.idle, 30, 0);
-            ImGui::SameLine(0, 8 * s);
-            DimWrapped("0 = 禁用自动关闭");
-
-            ImGui::Spacing();
-            ImGui::Checkbox("启用 Vulkan 加速", &d.vulkan);
-            DimWrapped("全局开关：关闭后启动 QEMU 时传入 P0_GFX_VULKAN=0，guest 不使用 gfxstream Vulkan；"
-                       "下次启动实例时生效。用于对比排查应用是否依赖 Vulkan 或兼容性异常。");
-
-            DimWrapped("最大内存、CPU 核心数、ZRAM 算法、data 容量上限与 Vulkan 开关在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
-            DimWrapped("运行模式、空闲超时与内存管理偏好立即生效。");
-            DimWrapped("始终运行：管理器启动即拉起 QEMU，无窗口也不自动关闭。");
-            DimWrapped("按需：管理器启动不自启；所有应用窗口关闭并持续超过空闲超时后自动关闭实例。");
         }
     }
     ImGui::Spacing();
     ImGui::Separator();
 
-    // 显示缩放（混合模式：density + font_scale）
-    SectionHeader("显示缩放（混合模式）");
+    // 虚拟磁盘与图形加速
+    SectionHeader("虚拟磁盘与图形加速");
+    {
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
+            ImGui::TextUnformatted("data 分区容量上限 (GiB)");
+            ImGui::SetNextItemWidth(180 * s);
+            ImGui::InputInt("##vmDataMax", &d.dataMax, 8, 0);
+            DimWrapped("8–512；稀疏 qcow2，按实际写入占用宿主空间；下次启动实例时生效。");
+
+            ImGui::Checkbox("启用 Vulkan 加速", &d.vulkan);
+            DimWrapped("全局开关：关闭后启动 QEMU 时传入 P0_GFX_VULKAN=0，guest 不使用 gfxstream Vulkan；"
+                       "下次启动实例时生效。用于对比排查应用是否依赖 Vulkan 或兼容性异常。");
+            DimWrapped("data 容量上限与 Vulkan 开关在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // 显示缩放与冻结画面
+    SectionHeader("显示缩放与冻结画面");
     {
         if (!g_eng) {
             DimWrapped("管理器引擎未就绪。");
@@ -1630,6 +1672,11 @@ void RenderOptions() {
 
             DimWrapped("默认 density 0.65（ARM 200% 缩放时约 277）、font_scale 1.05 为混合模式："
                        "整体按 Windows 缩放纯比例向下调，字体在整体缩放基础上再放大 5%；两项均立即生效。");
+
+            ImGui::Spacing();
+            ImGui::Checkbox("冻结画面用固定遮罩（不抓帧）", &d.freeze);
+            DimWrapped("勾选后，应用被换出时不再抓取真实画面，而是显示纯色遮罩 + 应用图标；"
+                       "可避免抓帧带来的瞬时卡顿与闪烁，并降低运行时开销。取消勾选则保留真实冻帧。");
         }
     }
     ImGui::Spacing();
@@ -1681,24 +1728,32 @@ void RenderOptions() {
             int cpu = d.cpu < 1 ? 1 : (d.cpu > pMax ? pMax : d.cpu);
             int ecpu = d.ecpu < 0 ? 0 : (d.ecpu > eMax ? eMax : d.ecpu);
             int idle = d.idle < 0 ? 0 : (d.idle > 86400 ? 86400 : d.idle);
+            int smartIdle = d.smartIdle < 0 ? 0 : (d.smartIdle > 86400 ? 86400 : d.smartIdle);
             int dataMax = d.dataMax < 8 ? 8 : (d.dataMax > 512 ? 512 : d.dataMax);
+            float zramPct = d.zramPct;
+            if (zramPct < 1.0f) zramPct = 1.0f;
+            if (zramPct > 150.0f) zramPct = 150.0f;
             float densityK = d.densityK;
             if (densityK < 0.50f) densityK = 0.50f;
             if (densityK > 2.00f) densityK = 2.00f;
             float fontScaleK = d.fontScaleK;
             if (fontScaleK < 0.50f) fontScaleK = 0.50f;
             if (fontScaleK > 2.00f) fontScaleK = 2.00f;
-            d.mem = mem; d.cpu = cpu; d.ecpu = ecpu; d.idle = idle; d.dataMax = dataMax;
+            d.mem = mem; d.cpu = cpu; d.ecpu = ecpu; d.idle = idle; d.smartIdle = smartIdle; d.dataMax = dataMax;
+            d.zramPct = zramPct;
             d.densityK = densityK; d.fontScaleK = fontScaleK;
             VmConfig c;
             c.memMb = mem;
             c.cpuCores = cpu;
             c.eCores = ecpu;
             c.idleTimeoutSec = idle;
+            c.smartIdleSec = smartIdle;
             c.dataMaxGb = dataMax;
             c.runMode = d.mode == 1 ? RunMode::Always : RunMode::OnDemand;
             c.zramAlg = (d.zram == "zstd") ? "zstd" : "lz4";
+            c.zramPct = (double)zramPct;
             c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
+            c.workingSetTrim = d.workSet;
             c.vulkanEnabled = d.vulkan;
             c.densityK = densityK;
             c.fontScaleK = fontScaleK;
@@ -1713,12 +1768,13 @@ void RenderOptions() {
             if (c.cpuCores != old.cpuCores) addRestartField("CPU 核心数");
             if (c.eCores != old.eCores) addRestartField("E 核数");
             if (c.zramAlg != old.zramAlg) addRestartField("ZRAM 算法");
+            if (fabs(c.zramPct - old.zramPct) > 0.05) addRestartField("ZRAM 容量比例");
             if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
             if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
-            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d dataMaxGb=%d zramAlg=%s memPolicy=%s vulkan=%d densityK=%.2f fontScaleK=%.2f",
-                 d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.dataMaxGb,
-                 c.zramAlg.c_str(), c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                 c.vulkanEnabled ? 1 : 0, c.densityK, c.fontScaleK);
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f",
+                 d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.smartIdleSec, c.dataMaxGb,
+                 c.zramAlg.c_str(), c.zramPct, c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
+                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.densityK, c.fontScaleK);
             g_eng->PostSetFreezeMask(d.freeze);
             g_eng->PostSetVmConfig(c);
             const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
