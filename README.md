@@ -34,7 +34,19 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 
 ## 快速开始
 
-从 Releases 下载对应的 `x64` 或 `arm64` 发行包，解压后运行 `p0mgr.exe` 即可启动管理器，由其负责实例启动、窗口管理、外设桥接、内存策略和设置调整。
+1. 从 Releases 下载对应架构的发行包（`WSArebuild-V1.0.0beta-x64.zip` 或 `WSArebuild-V1.0.0beta-arm64.zip`）。
+2. 将压缩包完整解压到**可写**目录（例如 `D:\WSArebuild`，不要放在只读目录）。
+3. 运行根目录的 `WSArebuildSetup.exe`（或 `install.cmd`）。安装程序会：
+   - 检测 Windows 虚拟机平台 / WHPX、WGL（OpenGL）与 Vulkan；
+   - 按本机配置写入默认设置（内存：≤16GB 取一半，>16GB 取 8GB；CPU：P 核数量，上限 6）；
+   - 首次展开 `run\ud-userdata.qcow2`（64GB 稀疏 qcow2，不覆盖已有数据），显示安装进度并在完成后提示；
+   - 在解压目录根目录创建管理器快捷方式 `WSArebuild管理器.lnk`；
+   - 可选择注册当前用户登录自启动与卸载项。
+   - WoA 设备若缺少 WGL，请先安装“OpenCL 和 OpenGL 兼容包（OpenGL Compatibility Pack）”。
+4. 双击根目录的 `WSArebuild管理器.lnk` 启动管理器（等价于运行 `p0mgr\bin\<arch>\p0mgr.exe`），再从管理器中启动应用。
+5. 卸载：运行根目录的 `uninstall.cmd`（或 `WSArebuildSetup.exe --uninstall`），会移除自启动 / 卸载注册表项，并询问是否删除生成的数据。
+
+运行时不需要 PowerShell 或 Python。
 
 > 本仓库主要包含源码与构建脚本，不包含编译产物、系统镜像、Android Emulator 官方二进制和工具链，详见“未包含的内容”。
 

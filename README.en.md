@@ -1,21 +1,61 @@
-# WSArebuild — Android on Windows Runtime Environment (Mainline Source Package)
+# WSArebuild — Android on Windows
 
-This directory contains the complete source code for the current WSArebuild mainline, prepared for open-source publication. The mainline runs Android (API 36) on Windows:
+WSArebuild is an open-source Android-on-Windows runtime environment built on QEMU. It supports **x64 (WHPX)** and **Windows on ARM (WoA ARM64)**, offers a desktop-like experience for windows, input, graphics acceleration, and memory reclamation, and includes KernelSU.
 
-- **Host virtual machine**: QEMU 11.1.90 (native MSVC / clang-cl build; x64 uses WHPX acceleration; includes a WoA ARM64 port)
-- **Graphics backend**: gfxstream (Apache-2.0; custom-built `libgfxstream_backend.dll`, with multi-display and host Direct3D11/OpenGL presentation)
-- **Host manager**: `p0mgr` (Win32 + Direct3D11 + Dear ImGui; launches instances and bridges windows, input, and peripherals)
-- **Guest side**: AOSP API 36 GSI / images + KernelSU-integrated kernel (custom GSI for x64; stock emulator image with custom kernel for ARM64)
-- **Guest agents**: `AmHelper` (`p0am.dex`, persistent shell-identity process) and `hostime.apk` (input method + catalog service)
+The project is currently in **usable beta stage**: the core startup, graphics, windowing, input, and idle-pause paths are working, with ongoing work focused on compatibility, performance, and release experience.
 
-> This package contains **source code and build scripts only**. It does not include compiled binaries, system images, official emulator binaries, or toolchains. See "Not Included".
+## Key Advantages
+
+- **Better hybrid CPU scheduling**: Windows P-cores and E-cores are mapped correctly to Android, so foreground apps prefer big cores and background work stays on little cores. The manager lets you adjust the number of P-cores and E-cores; the default is 4 big + 4 little cores (or fewer little cores if the host has fewer), avoiding foreground apps being scheduled onto little cores by mistake.
+- **Near-zero resource use when idle, fast to return**: when no window is visible for a while (90 seconds by default), the instance automatically reclaims memory and pauses. Measured Task Manager working sets: the manager itself uses about **56 MB (x64) / 68 MB (ARM at 200% scaling)**, and the QEMU instance itself drops to about **2 MB (1.6–1.8 MB)** after being paused and trimmed, with CPU essentially at 0. Reopening an app restores the display in about 1–5 seconds. zram defaults to 100% of the guest's maximum memory and can be adjusted in the manager up to 150%.
+- **High-refresh display with direct GPU access**: supports 120 Hz presentation, with app frames going through gfxstream directly to the host GPU (zero-copy); WGL → GLES and Vulkan acceleration are both in place. NVIDIA and AMD GPUs have both been tested and work correctly; Intel integrated graphics acceleration has not yet been tested.
+- **Desktop-style app windows**: up to 3 independent app windows can be open at once, with drag, resize, minimize, and close support. You can type Chinese directly into Android apps using the Windows input method, without installing an Android IME in the guest.
+- **No dependency on system apps**: freeform windows, direct IME input, and similar features do not depend on specific system apps or vendor ROMs; in theory, any GSI can gain these capabilities through adaptation.
+- **Windows on ARM support**: native ARM64 builds run on WoA devices such as Snapdragon 8cx Gen 3; startup, 120 Hz presentation, input, and memory reclamation have been verified. Vulkan acceleration on WoA has not yet been tested.
+- **Built-in KernelSU**: both x64 and ARM64 kernels integrate KernelSU, so root access is available without flashing anything extra.
+
+## Feature Status Matrix
+
+Legend: ✅ Implemented and tested　◐ Implemented, partial path verified　Not tested　Planned　— Not applicable
+
+| Platform / GPU | Hybrid CPU mapping | Idle reclaim & pause | 120 Hz presentation | WGL → GLES | Vulkan acceleration | Zero-copy GPU | Freeform windows (≤3) | Direct IME input | KernelSU | WoA support | Fast adaptation for any GSI (planned) | Open in Windows browser (planned) | File system sharing (planned) | GLES/Vulkan improvements (planned) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
+| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
+| x64 + Intel | ✅ | ✅ | ✅ | Not tested | Not tested | Not tested | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
+| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | Not tested | ✅ (GL path) | ✅ | ✅ | ✅ | ✅ (Vulkan not tested) | Planned | Planned | Planned | Planned |
+
+Notes:
+
+- x64 NVIDIA and AMD have both been tested; AMD results are basically consistent with NVIDIA.
+- Intel integrated graphics have not yet been separately tested for WGL → GLES, Vulkan, or the zero-copy GPU path; other x64 capabilities are provided by the same x64 mainline.
+- ARM64 8cx Gen 3 supports the GL zero-copy path and 120 Hz presentation; Vulkan acceleration has not yet been tested.
+- Planned features have not been implemented yet: fast adaptation for any GSI, opening links in the Windows browser, file system sharing, and further GLES optimization plus broader Vulkan coverage.
+
+## Quick Start
+
+1. Download the release package for your architecture from Releases (`WSArebuild-V1.0.0beta-x64.zip` or `WSArebuild-V1.0.0beta-arm64.zip`).
+2. Extract the whole archive to a **writable** directory (for example `D:\WSArebuild`; do not use a read-only location).
+3. Run `WSArebuildSetup.exe` (or `install.cmd`) from the extracted root. The setup program will:
+   - check Windows Hypervisor Platform / WHPX, WGL (OpenGL), and Vulkan;
+   - write default settings for this machine (memory: half of RAM when ≤16 GB, 8 GB when >16 GB; CPU: number of P-cores, capped at 6);
+   - expand `run\ud-userdata.qcow2` on first run (64 GB sparse qcow2; existing data is not overwritten), with an install progress bar and completion prompt;
+   - create the manager shortcut `WSArebuild管理器.lnk` in the extracted root;
+   - optionally register per-user logon auto-start and an uninstall entry.
+   - On WoA devices without WGL, install the “OpenCL and OpenGL Compatibility Pack” first.
+4. Double-click `WSArebuild管理器.lnk` in the root to start the manager (equivalent to running `p0mgr\bin\<arch>\p0mgr.exe`), then launch apps from the manager.
+5. Uninstall: run `uninstall.cmd` (or `WSArebuildSetup.exe --uninstall`) from the root. This removes the auto-start / uninstall registry entries and asks whether to delete generated data.
+
+PowerShell and Python are not required at runtime.
+
+> This repository primarily contains source code and build scripts. It does not include compiled binaries, system images, official Android Emulator binaries, or toolchains. See “Not Included” for details.
 
 ---
 
 ## 1. Directory Layout
 
-```
-open-source/
+```text
+WSArebuild/
 ├── README.md                        Chinese README
 ├── README.en.md                     This file
 ├── LICENSES/                        Third-party license texts and index
@@ -33,23 +73,21 @@ open-source/
 │   └── scripts/
 │       ├── mainline/                x64 mainline launch/debug scripts (launch/run/fhci/wifi-prep/net-boot/setdpi)
 │       ├── build/                   QEMU build script (build_msvc.ps1), msvc-shim, patches, DPI manifest, T3-lite scripts
-│       ├── deps/                    T2 third-party dependency build scripts, CMake ports, cross-compilation files, reports
-│       └── arm64/                   ARM64 mainline launch scripts and R158 distribution notes
+│       ├── deps/                    Third-party dependency build scripts, CMake ports, cross-compilation files, reports
+│       └── arm64/                   ARM64 mainline launch scripts and release packaging notes
 ├── guest/
 │   ├── gsi-x64/                     x64 GSI branch build scripts (patch vendor / initrd / userdata)
 │   ├── kernel-x64/                  x64 KernelSU kernel build scripts, config, build records, KernelSU v3.3.2 source
-│   └── arm64/                       ARM64 guest image/kernel build scripts, config, R158 verification tools
+│   └── arm64/                       ARM64 guest image/kernel build scripts, config, verification tools
 └── third_party/
     ├── aemu/                        aemu (Android emulator host-common, emu-36-1-release)
     ├── abseil/                      abseil-cpp source required for headers/libraries
     └── deps/                        glib / pixman / libffi and other dependency source archives plus SOURCES.md
 ```
 
----
-
 ## 2. Components and Upstream Baselines
 
-| Component | Path | Upstream baseline | Notes |
+| Component | Repository path | Upstream baseline | Notes |
 | --- | --- | --- | --- |
 | QEMU | `host/qemu/` | QEMU 11.1.90, commit `df41f099cdd016a026b85308fd9cb50a06aba7d4` (gitlab.com/qemu-project/qemu) | MSVC/clang-cl port; adds `hw/misc/p0_*`, `hw/net/virtio-wifi.c`, `goldfish_*` devices, `include/msvc-posix.h`, WHPX ARM64/multi-display/input/freeze-mask changes, and modifications across `hw/display`, `hw/input`, `ui/`, `target/*/whpx`, etc. |
 | gfxstream | `host/gfxstream/` | `0eb17af5d0216fce174aa63abe6098367931a20f` (github.com/google/gfxstream) | Windows WGL backend, multi-display paint jobs, captured bitmaps, presentation signature export, etc.; roughly 39 modified files |
@@ -65,56 +103,56 @@ open-source/
 
 `patches/` contains diffs relative to upstream (excluding files that upstream represents as symlinks, to avoid Windows newline/symlink diff failures) along with complete lists of modified and added files for code review.
 
----
-
 ## 3. Build Environment
 
-| Tool | Version / path on the development machine | Purpose |
+| Tool | Version / reference environment | Purpose |
 | --- | --- | --- |
 | Visual Studio | VS 2022/2026 Community, MSVC v14.51, Windows SDK 10.0.26100.0 | MSVC runtime, `rc.exe`, `mt.exe` |
 | LLVM/clang-cl | LLVM 23.1.6 (`llvm-msvc/`; the x86_64 version is used for both x64 and arm64 cross-compilation) | Builds gfxstream / aemu / QEMU |
-| CMake + Ninja | Bundled with VS (CMake 4.2.x / Ninja 1.13.x) | gfxstream, aemu, T2 dependencies |
+| CMake + Ninja | Bundled with VS (CMake 4.2.x / Ninja 1.13.x) | gfxstream, aemu, third-party dependencies |
 | Python | 3.13 + meson 1.12.1 + pkgconf 3.0.11 | QEMU configure / meson, dependency builds |
 | Git for Windows | Its `usr/bin` is required (bash, sed, etc.) | QEMU configure |
 | WSL2 Ubuntu | Ubuntu clang 21 / LLD 21 / gcc 15 | Builds the Android kernel |
-| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | Development machine `output/p0/rro-tools/` | Builds `hostime.apk` and `p0am.dex` |
-| Official Android Emulator 36.1/37.4.2 packages | Development machine `output/p0/emu/emulator/` | Provide runtime DLLs and import libraries generated from them (`work/SPIKE-A/import-libs`) |
+| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | Build tools directory | Builds `hostime.apk` and `p0am.dex` |
+| Official Android Emulator 36.1/37.4.2 packages | Official emulator directory | Provide runtime DLLs and import libraries |
 
-**Path notes**: Some scripts retain absolute paths from the development machine (`F:\WorkBuddy\WSArebuild\...`, `D:\aemu36`, `D:\abseil36`, etc.). To reproduce the build, either restore the source tree under the same directory layout or update the path variables in the scripts, including `$Root`, `$Src`, `$LlvmBase`, `$GS`, `$GSB`, `$T3`, `$ImpLibs`, and `$T2Sysroot`.
+The build paths below use a reference directory layout; adjust path parameters in the scripts for your local environment.
 
 ### Build Order
 
-1. **Third-party dependency sysroot (formerly `work/T2`)**
-   - Extract `third_party/deps/*.tar.*` into `T2/src/`.
-   - Run `host/scripts/deps/build_deps.ps1` (x64) or `build_deps_arm64.ps1` (arm64) to produce `T2/sysroot` (glib, pixman, libffi, pcre2, zlib, libpng, lz4, libxml2).
-2. **aemu static libraries (formerly `work/T3-lite`)**
-   - Run `host/scripts/build/build_t3lite.ps1`, changing the source location to `third_party/aemu` or retaining `D:\aemu36`, to produce `aemu-host-common.lib`, `aemu-base.lib`, `logging-base.lib`, etc.
-3. **gfxstream (formerly `gfxstream-build-clangcl` / `gfxstream-build-clangcl-arm64`)**
-   - Build `host/gfxstream` with clang-cl + Ninja + CMake using `BUILD_STANDALONE=ON` and `CMAKE_BUILD_TYPE=Release`. For arm64, add `CMAKE_SYSTEM_PROCESSOR=ARM64` for x64 clang-cl cross-compilation.
-   - Outputs `gfxstream_backend.dll`, `gfxstream_backend_static.lib`, `gfxstream_host_common.lib`, and other static libraries.
-   - Note: the gfxstream backend source includes modules that require code generation; follow the upstream CMake workflow.
-4. **QEMU (formerly `work/T1`)**
-   - Place `host/qemu/` at `work/T1/qemu-src-msvc`.
-   - Review and adjust the paths in `host/scripts/build/build_msvc.ps1` (`$GSB`, `$T3`, `$ImpLibs`, `$T2Sysroot`, `$LlvmBase`, etc.). Import libraries in `$ImpLibs` are generated from exports of the official Android Emulator DLLs.
-   - Run `build_msvc.ps1` (optionally with `-Arch arm64`).
-   - **Every rebuild of the executable must be followed by running `host/scripts/mainline/setdpi.ps1`** to inject the PerMonitorV2 DPI manifest. Otherwise window sizing and scaling will be incorrect.
-5. **p0mgr**: run `build.ps1` in `host/p0mgr/` (builds both x64 and arm64 by default; outputs go to `bin\`).
-6. **AmHelper**: run `build-amhelper.ps1` in `host/amhelper/` to produce `p0am.dex` (depends on the `output/p0/rro-tools` directory layout).
-7. **HostIME**: run `build-hostime.ps1` in `host/hostime/` to produce `hostime.apk` (depends on `output/p0/rro-tools`).
-8. **Guest images**
-   - x64 GSI: `guest/gsi-x64/make-gsi-branch.ps1` and its `scripts/` (patch vendor / initrd / userdata).
-   - x64 kernel: in WSL, run `guest/kernel-x64/build-ksu-kernel.ps1` (which calls `scripts/build-ksu-kernel.sh`, downloads kernel/common, and integrates KernelSU), then `scripts/make-ksu-branch-images.sh` to generate initrd/vendor.
-   - arm64: `guest/arm64/build-ksu-kernel-arm64.sh`, `make-vendor-raw36.sh`, `make-gsi-userdata36.sh`, etc.
-9. **Run**: arrange the QEMU executable, `libgfxstream_backend.dll`, `slirp-0.dll`, official emulator `lib64` dependencies, `share/qemu` BIOS, images, and `initrd`/`vendor` according to the original `output/p0/api36/` layout, then run `host/scripts/mainline/launch-36-s3f.ps1` or `p0mgr.exe`. Paths such as `$img/$bios/$run/$log` in the scripts must also be adjusted for the local environment.
-
----
+1. **Third-party dependency sysroot**: extract `third_party/deps/*.tar.*` into the dependency source directory and run `host/scripts/deps/build_deps.ps1` (x64) or `build_deps_arm64.ps1` (arm64) to produce the sysroot for glib, pixman, libffi, pcre2, zlib, libpng, lz4, and libxml2.
+2. **aemu static libraries**: run `host/scripts/build/build_t3lite.ps1` to produce `aemu-host-common.lib`, `aemu-base.lib`, `logging-base.lib`, etc.
+3. **gfxstream**: build `host/gfxstream` with clang-cl, Ninja, and CMake using `BUILD_STANDALONE=ON` and `CMAKE_BUILD_TYPE=Release`; for arm64, set `CMAKE_SYSTEM_PROCESSOR=ARM64` for cross-compilation. Outputs include `gfxstream_backend.dll` and static libraries.
+4. **QEMU**: copy `host/qemu/` into the build directory, review and adjust the dependency paths and import library paths in `host/scripts/build/build_msvc.ps1`, then run `build_msvc.ps1` (use `-Arch arm64` for ARM64). **Every rebuild of the executable must be followed by running `host/scripts/mainline/setdpi.ps1`** to inject the PerMonitorV2 DPI manifest; otherwise window sizing and scaling will be incorrect.
+5. **p0mgr**: run `build.ps1` in `host/p0mgr/` (builds both x64 and arm64 by default; outputs go to `bin/`).
+6. **AmHelper**: run `build-amhelper.ps1` in `host/amhelper/` to produce `p0am.dex`.
+7. **HostIME**: run `build-hostime.ps1` in `host/hostime/` to produce `hostime.apk`.
+8. **Guest images**: for x64, use the scripts in `guest/gsi-x64/` and `guest/kernel-x64/` to generate the GSI, kernel, and initrd/vendor; for arm64, use `guest/arm64/build-ksu-kernel-arm64.sh`, `make-vendor-raw36.sh`, `make-gsi-userdata36.sh`, etc.
+9. **Run**: place the QEMU executable, `libgfxstream_backend.dll`, official emulator dependencies, BIOS, images, and initrd/vendor according to your actual layout, then run `p0mgr.exe` or use `host/scripts/mainline/launch-36-s3f.ps1`.
 
 ## 4. Not Included
 
-The following items are not source code and are not included in this package. They must be obtained or built separately through their respective channels:
+The following items are not source code and must be obtained or built separately through their respective channels:
 
 - **Build outputs**: `qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`, `libgfxstream_backend.dll`, `p0mgr.exe`, `p0am.dex`, `hostime.apk`, `KernelSU.apk`, `ksud`, guest kernels, and images (`system.img`, `vendor*.img`, `initrd*`, `userdata`, `metadata`, `ramdisk`, etc.).
-- **Official Android Emulator binaries**: official DLLs under `output/p0/emu/emulator/lib64/` (such as `libandroid-emu-*.dll`, `libabseil_dll.dll`, `liblibprotobuf.dll`, ANGLE/SwiftShader, etc.). The runtime also depends on them; download the official Android Emulator separately and comply with its license and NOTICE terms.
+- **Official Android Emulator binaries**: official emulator runtime DLLs (such as `libandroid-emu-*.dll`, `libabseil_dll.dll`, `liblibprotobuf.dll`, ANGLE/SwiftShader, etc.). Download the official Android Emulator separately and comply with its license and NOTICE terms.
 - **System image downloads**: the x64 mainline uses the AOSP API 36 `default/x86_64` image; the arm64 branch uses the `google_apis;arm64-v8a` API 36 r07 image, which contains proprietary Google components and **may not be redistributed**. It must be obtained from the Android SDK by the user.
-- **Linux kernel source**: downloaded by build scripts from `android.googlesource.com/kernel/common` at the specified commits. This package contains only configuration, patch logic, and build scripts.
+- **Linux kernel source**: downloaded by build scripts from `android.googlesource.com/kernel/common` at the specified commits; this repository contains only configuration, patch logic, and build scripts.
 - **Toolchains and SDKs**: Visual Studio / MSVC, Windows SDK, LLVM, Python, JDK, Android SDK/build-tools, WSL toolchain, etc.
+
+## 5. Licenses and Compliance
+
+| Component | License | Main obligations |
+| --- | --- | --- |
+| QEMU 11 (overall) | **GPL-2.0** (overall); some files are BSD/MIT/LGPL or GPL-2.0-or-later, see `LICENSES/QEMU-LICENSE-NOTICE.txt` | When distributing binaries, provide the complete corresponding source and build scripts; derivative works must be released under a GPLv2-compatible license; no additional restrictions may be imposed |
+| libslirp (QEMU `subprojects/slirp`) | BSD-3-Clause | Retain copyright notices, conditions, and disclaimers |
+| gfxstream | **Apache-2.0** | Retain LICENSE/NOTICE; mark modified files; distribute derivative works under Apache-2.0 |
+| aemu, abseil, FlatBuffers (portions bundled with QEMU headers) | Apache-2.0 | Same as above; retain notices |
+| Dear ImGui (bundled in p0mgr) | MIT | Retain copyright and license notices |
+| KernelSU | `kernel/` and `uapi/` are **GPL-2.0-only**; other directories are **GPL-3.0-or-later** | Provide corresponding source when distributing binaries and comply with each license |
+| Linux kernel (AOSP common) | GPL-2.0-only | When distributing kernel binaries, provide corresponding source, `.config`, patches, and build scripts |
+| AOSP GSI / system components | Mostly Apache-2.0, with various other open-source licenses | Retain AOSP NOTICE and license texts; do not use proprietary Google apps |
+| glib 2.88 | LGPL-2.1-or-later | Retain notices; when statically linked into the QEMU executable, ensure users can relink (provide object files/static libraries plus source, or switch to a shared library) |
+| pixman / libffi / libxml2 / libpng / lz4 / pcre2 / zlib | MIT / BSD / BSD-like / zlib and other permissive licenses | Retain their respective copyright and license notices |
+| Official Android Emulator DLLs (if distributed with packages) | Apache-2.0 + third-party NOTICE | Include `LICENSES/Android-Emulator-LICENSE.txt`, `Android-Emulator-NOTICE.txt` / `.csv` with the package |
+| MSVC runtime, JDK, LLVM, Android SDK, and other tools | Microsoft / GPLv2+CE / Apache-2.0-with-LLVM-exception, etc. | External tools or runtimes; use and distribute under their respective licenses; not part of this project's source code |
