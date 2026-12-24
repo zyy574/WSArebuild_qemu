@@ -422,10 +422,22 @@ static VmConfig LoadVmConfig() {
         c.workingSetTrim = j["workingSetTrim"].asBool(c.workingSetTrim);
         c.smartIdleSec = j["smartIdleSec"].asInt(c.smartIdleSec);
         c.vulkanEnabled = j["vulkanEnabled"].asBool(c.vulkanEnabled);
+        c.logEnabled = j["logEnabled"].asBool(c.logEnabled);
         c.densityK = j["densityK"].asNum(c.densityK);
         c.fontScaleK = j["fontScaleK"].asNum(c.fontScaleK);
         std::string rm = j["runMode"].asStr("");
-        c.runMode = (rm == "always") ? RunMode::Always : RunMode::OnDemand;
+        if (!rm.empty()) {
+            c.runMode = (LowerAscii(rm) == "always") ? RunMode::Always : RunMode::OnDemand;
+        }
+        /* 默认运行模式由 ondemand 改为 always：旧版安装/安装器写出的
+         * settings.json 没有 runModeDefaultV2 标记，这里一次性迁移为新默认；
+         * 之后用户在设置页显式选择 ondemand 会写入标记并被保留。 */
+        if (!j["runModeDefaultV2"].asBool(false)) {
+            c.runMode = RunMode::Always;
+            j.set("runMode", Json::Str("always"));
+            j.set("runModeDefaultV2", Json::Bool(true));
+            WriteFileAll(SettingsPath(), j.dump());
+        }
     }
     // env 覆盖（优先级高于 settings.json），供测试/部署：
     std::string e;
@@ -446,6 +458,10 @@ static VmConfig LoadVmConfig() {
         c.vulkanEnabled = !(v == "0" || v == "false" || v == "off" || v == "no");
     }
     if (!(e = EnvStr("P0MGR_DENSITY_K", "")).empty()) c.densityK = atof(e.c_str());
+    if (!(e = EnvStr("P0MGR_LOG", "")).empty()) {
+        std::string v = LowerAscii(e);
+        c.logEnabled = !(v == "0" || v == "false" || v == "off" || v == "no");
+    }
     if (!(e = EnvStr("P0MGR_FONT_SCALE_K", "")).empty()) c.fontScaleK = atof(e.c_str());
     const HostCpuTopology topo = GetHostCpuTopology();
     const int pMax = topo.pCores > 0 ? topo.pCores : 1;
@@ -472,12 +488,14 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("idleTimeoutSec", Json::Num(c.idleTimeoutSec));
     StoreSettingField("dataMaxGb", Json::Num(c.dataMaxGb));
     StoreSettingField("runMode", Json::Str(c.runMode == RunMode::Always ? "always" : "ondemand"));
+    StoreSettingField("runModeDefaultV2", Json::Bool(true));
     StoreSettingField("zramAlg", Json::Str(c.zramAlg));
     StoreSettingField("zramPct", Json::Num(c.zramPct));
     StoreSettingField("memPolicy", Json::Str(MemPolicyName(c.memPolicy)));
     StoreSettingField("workingSetTrim", Json::Bool(c.workingSetTrim));
     StoreSettingField("smartIdleSec", Json::Num(c.smartIdleSec));
     StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
+    StoreSettingField("logEnabled", Json::Bool(c.logEnabled));
     StoreSettingField("densityK", Json::Num(c.densityK));
     StoreSettingField("fontScaleK", Json::Num(c.fontScaleK));
 }
@@ -495,9 +513,10 @@ bool Engine::Start(HWND ui) {
     EnsureDir(DataDir());
     EnsureDir(IconDir());
     EnsureDir(SnapDir());
-    EnsureDir(LogDir());
     freezeMask_ = LoadFreezeMaskSetting();
     vmConfig_ = LoadVmConfig();
+    SetLogEnabled(vmConfig_.logEnabled);
+    if (LogEnabled()) EnsureDir(LogDir());
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
     Logf("BALLOON env=%s", EnvStr("P0_BALLOON", "(unset)").c_str());
     Logf("SETTINGS freezeMask=%d (env=%s)", freezeMask_ ? 1 : 0, EnvStr("P0MGR_FREEZE_MASK", "").c_str());
@@ -525,6 +544,7 @@ bool Engine::Start(HWND ui) {
 
     stop_ = false;
     worker_ = std::thread([this] { WorkerLoop(); });
+    wakeWatch_ = std::thread([this] { HostWakeWatchLoop(); });
     Enqueue(TaskKind::Startup);
     return true;
 }
@@ -537,6 +557,7 @@ void Engine::Stop() {
     Enqueue(TaskKind::Shutdown);
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if (wakeWatch_.joinable()) wakeWatch_.join();
     serial_.Close();
     ctl_.Close();
 }
@@ -626,6 +647,7 @@ void Engine::PostStartInstance() { Enqueue(TaskKind::StartInstance); }
 void Engine::PostStopInstance() {
     stopping_ = true;
     Enqueue(TaskKind::StopInstance);
+    ArmStopWatchdog("user");
 }
 void Engine::PostRestartInstance() {
     /* 重启 = 直接复用“停止实例 + 启动实例”两步；重启标记跨越两步，
@@ -634,6 +656,7 @@ void Engine::PostRestartInstance() {
     LogLine("INSTANCE restart requested: queue stop then start");
     Enqueue(TaskKind::StopInstance, "restart");
     Enqueue(TaskKind::StartInstance);
+    ArmStopWatchdog("restart");
 }
 void Engine::PostSetFreezeMask(bool on) { Enqueue(TaskKind::SetFreezeMask, on ? "1" : "0"); }
 
@@ -657,12 +680,13 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
     if (n.densityK > 2.0) n.densityK = 2.0;
     if (n.fontScaleK < 0.5) n.fontScaleK = 0.5;
     if (n.fontScaleK > 2.0) n.fontScaleK = 2.0;
-    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores,workingSetTrim,smartIdleSec,zramPct
+    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores,workingSetTrim,smartIdleSec,zramPct,logEnabled
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d,%d,%d,%.3f", n.memMb, n.cpuCores,
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d,%d,%d,%.3f,%d", n.memMb, n.cpuCores,
              n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb,
              n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0,
-             n.densityK, n.fontScaleK, n.eCores, n.workingSetTrim ? 1 : 0, n.smartIdleSec, n.zramPct);
+             n.densityK, n.fontScaleK, n.eCores, n.workingSetTrim ? 1 : 0, n.smartIdleSec, n.zramPct,
+             n.logEnabled ? 1 : 0);
     Enqueue(TaskKind::SetVmConfig, buf);
 }
 
@@ -912,6 +936,85 @@ void Engine::SetState(const std::string& pkg, RunState st, int disp) {
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
 
+static int64_t EngineProcessCpuMs() {
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return -1;
+    uint64_t ticks = (((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+                     (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime);
+    return (int64_t)(ticks / 10000ULL);
+}
+
+static long long EngineHostWallEpochMs() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (long long)((ticks - 116444736000000000ULL) / 10000ULL);
+}
+
+void Engine::DetectHostWake() {
+    uint64_t wakeMs = hostWakeDetectedMs_.exchange(0);
+    if (!wakeMs || !ready_) return;
+    wallSyncPending_ = true;
+    wallSyncTries_ = 0;
+    wallSyncNextTryMs_ = wakeMs + 1500;
+}
+
+/* 独立唤醒看门狗：不依赖 worker 当前在等队列还是卡在串口任务里。
+ * 宿主睡眠时整个进程冻结，本线程的 500ms 采样间隔在恢复后会变成
+ * 一个很大的 gap；进程 CPU 时间几乎不涨即可确认是宿主睡眠。 */
+void Engine::HostWakeWatchLoop() {
+    uint64_t last = NowMs();
+    int64_t lastCpu = EngineProcessCpuMs();
+    while (!stop_) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        uint64_t now = NowMs();
+        int64_t cpu = EngineProcessCpuMs();
+        uint64_t gap = now - last;
+        int64_t cpuDelta = (cpu >= 0 && lastCpu >= 0) ? cpu - lastCpu : -1;
+        last = now;
+        lastCpu = cpu;
+        if (ready_ && gap >= 5000 && cpuDelta >= 0 && cpuDelta * 2 < (int64_t)gap) {
+            Logf("HOSTWAKE gap_ms=%llu cpu_delta_ms=%lld; guest wall-clock sync scheduled",
+                 (unsigned long long)gap, (long long)cpuDelta);
+            hostWakeDetectedMs_.store(now);
+        }
+    }
+}
+
+void Engine::MaybeSyncGuestWallTime() {
+    if (!wallSyncPending_ || !ready_ || !startupDone_ || vmPaused_ || stopping_ || restarting_) return;
+    uint64_t now = NowMs();
+    if (now < wallSyncNextTryMs_) return;
+    long long epochMs = EngineHostWallEpochMs();
+    bool ok = false;
+    std::string resp;
+    if (helperUsable_ && helper_.SetTime(epochMs, resp, 5000)) {
+        ok = true;
+    } else if (!helperUsable_) {
+        /* AmHelper 不在（例如旧实例/禁用）时退回串口 root date；只改墙钟。 */
+        std::string cmd = SuPrefix() + " /system/bin/date -s @" +
+                          std::to_string(epochMs / 1000LL);
+        std::string out = serial_.Run(cmd, 8000, false, 100);
+        ok = out.find("date") != std::string::npos || out.find("Mon") != std::string::npos ||
+             out.find("Tue") != std::string::npos || out.find("Wed") != std::string::npos ||
+             out.find("Thu") != std::string::npos || out.find("Fri") != std::string::npos ||
+             out.find("Sat") != std::string::npos || out.find("Sun") != std::string::npos;
+        Logf("WALLTIME serial fallback epoch=%lld ok=%d out=[%s]", epochMs, ok ? 1 : 0,
+             out.substr(0, 180).c_str());
+    }
+    if (ok) {
+        wallSyncPending_ = false;
+        wallSyncTries_ = 0;
+        Logf("WALLTIME guest wall clock synced epoch_ms=%lld", epochMs);
+    } else if (++wallSyncTries_ >= 3) {
+        wallSyncPending_ = false;
+        Logf("WALLTIME guest wall clock sync failed after %d tries (wall_stale)", wallSyncTries_);
+    } else {
+        wallSyncNextTryMs_ = now + 3000;
+        Logf("WALLTIME sync retry %d/3 in 3s", wallSyncTries_ + 1);
+    }
+}
+
 void Engine::WorkerLoop() {
     LogLine("WORKER start");
     while (!stop_) {
@@ -922,6 +1025,7 @@ void Engine::WorkerLoop() {
              * 不能让本轮紧接着的 data resize 再对 paused guest 发串口命令。 */
             if (!vmPaused_) MaybeResizeData();
         }
+        DetectHostWake();
         Task t{TaskKind::Reconcile, ""};
         bool got = false;
         {
@@ -997,6 +1101,7 @@ void Engine::WorkerLoop() {
                 }
             }
         }
+        MaybeSyncGuestWallTime();
     }
     LogLine("WORKER exit");
 }
@@ -1085,12 +1190,12 @@ void Engine::Handle(const Task& t) {
         case TaskKind::SetVmConfig: {
             VmConfig n = GetVmConfig();
             int mode = 0, vk = n.vulkanEnabled ? 1 : 0, ec = n.eCores;
-            int wt = n.workingSetTrim ? 1 : 0, si = n.smartIdleSec;
+            int wt = n.workingSetTrim ? 1 : 0, si = n.smartIdleSec, lg = n.logEnabled ? 1 : 0;
             double dk = n.densityK, fk = n.fontScaleK, zp = n.zramPct;
             char alg[16] = {0}, pol[16] = {0};
-            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d,%d,%d,%lf",
+            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d,%d,%d,%lf,%d",
                                &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec, &n.dataMaxGb,
-                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec, &wt, &si, &zp);
+                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec, &wt, &si, &zp, &lg);
             if (got >= 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
                 if (got >= 6) n.zramAlg = NormalizeZramAlg(alg);
@@ -1102,6 +1207,7 @@ void Engine::Handle(const Task& t) {
                 if (got >= 12) n.workingSetTrim = wt != 0;
                 if (got >= 13) n.smartIdleSec = si;
                 if (got >= 14) n.zramPct = zp;
+                if (got >= 15) n.logEnabled = lg != 0;
             } else {
                 n = GetVmConfig();
             }
@@ -1127,12 +1233,17 @@ void Engine::Handle(const Task& t) {
                 vmConfig_ = n;
             }
             StoreVmConfig(n);
+            if (n.logEnabled) {
+                SetLogEnabled(true);
+                EnsureDir(LogDir());
+            }
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f",
+            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f logEnabled=%d",
                  n.memMb, n.cpuCores, n.eCores, n.runMode == RunMode::Always ? "always" : "ondemand",
                  n.idleTimeoutSec, n.smartIdleSec, n.dataMaxGb, n.zramAlg.c_str(), n.zramPct, MemPolicyName(n.memPolicy),
-                 n.workingSetTrim ? 1 : 0, n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK);
+                 n.workingSetTrim ? 1 : 0, n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK, n.logEnabled ? 1 : 0);
+            if (!n.logEnabled) SetLogEnabled(false);
             /* 显示缩放倍率立即生效：清空缓存，已就绪则马上重算 density + font_scale。 */
             densityState_.clear();
             fontScaleState_ = FontScaleState{};
@@ -1417,7 +1528,7 @@ bool Engine::ColdBoot() {
         Logf("COLD abort: qemu exited pid=%lu after %.1fs", (unsigned long)qemuPid_,
              (double)(NowMs() - t0) / 1000.0);
         std::lock_guard<std::mutex> g(mu_);
-        lastError_ = L"QEMU 进程已退出，冷启动失败（详见 log\\qemu-err.txt）。";
+        lastError_ = L"QEMU 进程已退出，冷启动失败（日志目录下 p0-s1-err.txt；需先在设置中启用日志）。";
         return false;
     }
     Logf("COLD boot timeout %.1fs", (double)(NowMs() - t0) / 1000.0);
@@ -1902,6 +2013,7 @@ void Engine::StopQemu(const char* reason, int graceMs) {
         Logf("INSTANCE stop FAILED pid=%lu still alive", (unsigned long)qemuPid_);
         vmPaused_ = wasPaused && !vmResumedForStop;
         stopping_ = false;
+        stopWatchdogSeq_.fetch_add(1);
         {
             std::lock_guard<std::mutex> g(mu_);
             lastError_ = L"停止实例失败：QEMU 进程仍在运行。";
@@ -1923,11 +2035,18 @@ void Engine::StopQemu(const char* reason, int graceMs) {
     noWindowSinceMs_ = 0;
     idleReclaimDone_ = false;
     vmPaused_ = false;
+    stopWatchdogSeq_.fetch_add(1); /* this stop finished; invalidate its watchdog */
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
 
 void Engine::KillQemuNow() {
     auto pids = FindQemuPids();
+    if (qemuPid_ != 0) {
+        if (std::find(pids.begin(), pids.end(), qemuPid_) == pids.end() &&
+            IsPidAlive(qemuPid_)) {
+            pids.push_back(qemuPid_);
+        }
+    }
     for (DWORD pid : pids) {
         HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (!h) continue;
@@ -1936,6 +2055,35 @@ void Engine::KillQemuNow() {
         CloseHandle(h);
         Logf("INSTANCE force terminated pid=%lu", (unsigned long)pid);
     }
+}
+
+void Engine::ArmStopWatchdog(const char* reason) {
+    constexpr int kStopForceTimeoutMs = 30000;
+    const uint64_t seq = stopWatchdogSeq_.fetch_add(1) + 1;
+    const std::string rsn = (reason && reason[0]) ? reason : "user";
+    Logf("INSTANCE stop watchdog armed reason=%s timeout=%dms seq=%llu", rsn.c_str(),
+         kStopForceTimeoutMs, (unsigned long long)seq);
+    std::thread([this, seq, rsn]() {
+        const uint64_t t0 = NowMs();
+        while (NowMs() - t0 < (uint64_t)kStopForceTimeoutMs) {
+            Sleep(200);
+            if (stopWatchdogSeq_.load() != seq) return;
+            if (!stopping_.load() && !restarting_.load()) return;
+        }
+        if (stopWatchdogSeq_.load() != seq) return;
+        if (!stopping_.load() && !restarting_.load()) return;
+        if (!HasRunningInstance()) {
+            Logf("INSTANCE stop watchdog fired reason=%s but instance already gone", rsn.c_str());
+            return;
+        }
+        /* The worker may be blocked inside a 30s serial command (guest
+         * binder/window service hung), so the queued StopInstance task cannot
+         * run.  Kill QEMU from this independent thread; its sockets close,
+         * releasing the worker, which then runs StopQemu and resets state. */
+        Logf("INSTANCE stop watchdog TIMEOUT after %dms reason=%s seq=%llu; force terminating qemu",
+             kStopForceTimeoutMs, rsn.c_str(), (unsigned long long)seq);
+        KillQemuNow();
+    }).detach();
 }
 
 bool Engine::HasRunningInstance() {
@@ -2337,6 +2485,15 @@ bool Engine::AttachAll() {
      * console. Best-effort: any failure keeps the serial paths below. */
     helperUsable_ = helper_.Deploy(serial_, freshColdBoot_);
     Logf("ATTACH amhelper usable=%d", helperUsable_ ? 1 : 0);
+    if (helperUsable_) {
+        /* 让 guest logcat 持续写到 QEMU 的 hvc1（宿主 log\guest-logcat.txt），
+         * 这样 system_server Watchdog / ANR 现场不用 adb 也能留下来。 */
+        std::string lcCmd = SuPrefix() +
+            " sh -c \"pkill -x logcat 2>/dev/null; "
+            "(logcat -b main -b system -b crash -b events -v threadtime >/dev/hvc1 2>&1 </dev/null &)\"";
+        std::string lcOut = serial_.Run(lcCmd, 4000, false, 100);
+        Logf("ATTACH logcat capture out=[%s]", lcOut.substr(0, 160).c_str());
+    }
     // HIDE 全池窗（隐藏启动基线）
     for (const auto& w : wins) ctl_.Hide(w.dispGuest);
     Logf("ATTACH hid %zu pool windows", wins.size());

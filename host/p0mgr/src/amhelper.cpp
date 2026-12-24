@@ -172,6 +172,20 @@ bool AmHelperClient::ForceStop(const std::string& pkg) {
     return StartsWith(resp, "OK FORCESTOP");
 }
 
+bool AmHelperClient::SetTime(long long epochMs, std::string& resp, int timeoutMs) {
+    resp.clear();
+    if (!Rpc("SETTIME " + std::to_string(epochMs), resp, timeoutMs)) {
+        Logf("AMHELPER SETTIME no response");
+        return false;
+    }
+    if (!StartsWith(resp, "OK SETTIME")) {
+        Logf("AMHELPER SETTIME err resp=[%s]", resp.substr(0, 160).c_str());
+        return false;
+    }
+    Logf("AMHELPER SETTIME ok resp=[%s]", resp.substr(0, 120).c_str());
+    return true;
+}
+
 std::string AmHelperClient::LoadDexBytes() {
     auto readFile = [](const std::wstring& path) -> std::string {
         std::ifstream f(path, std::ios::binary);

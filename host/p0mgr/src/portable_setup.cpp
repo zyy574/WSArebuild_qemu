@@ -2,6 +2,7 @@
 // 支持 GUI（默认）与静默参数：
 //   WSArebuildSetup.exe [--silent] [--autostart 0|1] [--uninstall] [--purge-data]
 #include <windows.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -509,7 +510,8 @@ std::wstring WriteDefaults(const std::wstring& root, const Probe& p) {
     addNum("memMb", p.defaultMemMb);
     addNum("cpuCores", p.defaultCpu);
     addNum("eCores", p0::HostDefaultECores());
-    addStr("runMode", "ondemand");
+    addStr("runMode", "always");
+    addBool("runModeDefaultV2", true);
     addNum("idleTimeoutSec", 300);
     addNum("dataMaxGb", 64);
     addStr("zramAlg", "lz4");
@@ -522,26 +524,155 @@ std::wstring WriteDefaults(const std::wstring& root, const Probe& p) {
     return p0::WriteFileAll(path, j.dump()) ? L"" : (L"写入 settings.json 失败: " + path);
 }
 
-std::wstring SetupAutostart(const std::wstring& root) {
-    HKEY h = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &h, nullptr) != ERROR_SUCCESS) {
-        return L"无法打开 HKCU Run 注册表键";
-    }
-    std::wstring cmd = Quote(P0MgrPath(root));
-    LONG r = RegSetValueExW(h, L"WSArebuild", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
-                            (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-    RegCloseKey(h);
-    return r == ERROR_SUCCESS ? L"" : L"写入自启动失败";
-}
-
-std::wstring RemoveAutostart() {
+void RemoveAutostartRunValue() {
     HKEY h = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &h) ==
         ERROR_SUCCESS) {
         RegDeleteValueW(h, L"WSArebuild");
         RegCloseKey(h);
     }
+}
+
+std::wstring XmlEsc(const std::wstring& s) {
+    std::wstring o;
+    o.reserve(s.size() + 16);
+    for (wchar_t c : s) {
+        switch (c) {
+            case L'&': o += L"&amp;"; break;
+            case L'<': o += L"&lt;"; break;
+            case L'>': o += L"&gt;"; break;
+            case L'"': o += L"&quot;"; break;
+            case L'\'': o += L"&apos;"; break;
+            default: o.push_back(c); break;
+        }
+    }
+    return o;
+}
+
+std::wstring CurrentUserAccount() {
+    // 优先用当前用户 SID：本地账号的 USERDOMAIN 可能是 WORKGROUP，
+    // 拼成 "WORKGROUP\\user" 会被 schtasks 拒绝（找不到账户映射）。
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok) {
+        DWORD need = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &need);
+        std::vector<BYTE> buf(need);
+        if (need && GetTokenInformation(tok, TokenUser, buf.data(), need, &need)) {
+            auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+            LPWSTR sidStr = nullptr;
+            if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                std::wstring out = sidStr;
+                LocalFree(sidStr);
+                CloseHandle(tok);
+                return out;
+            }
+        }
+        CloseHandle(tok);
+    }
+    wchar_t user[256] = {};
+    DWORD un = (DWORD)_countof(user);
+    if (!GetUserNameW(user, &un) || !user[0]) return L"";
+    wchar_t dom[256] = {};
+    DWORD dn = GetEnvironmentVariableW(L"USERDOMAIN", dom, (DWORD)_countof(dom));
+    if (dn > 0 && dn < _countof(dom)) return std::wstring(dom) + L"\\" + user;
+    return user;
+}
+
+// 自启动改为“当前用户登录时运行”的计划任务，而不是 HKCU Run：
+// - 允许电池供电时启动 / 继续运行（DisallowStartIfOnBatteries=false、StopIfGoingOnBatteries=false）；
+// - 不限制运行时长（ExecutionTimeLimit=PT0S，管理器需要常驻）；
+// - 仅交互登录会话运行（WGL 直通需要桌面会话）。
+std::wstring SetupAutostart(const std::wstring& root) {
+    // 清掉旧版 HKCU Run，避免同时启动两份。
+    RemoveAutostartRunValue();
+
+    std::wstring m = P0MgrPath(root);
+    if (!p0::FileExists(m)) return L"找不到管理器程序: " + m;
+    std::wstring user = CurrentUserAccount();
+    if (user.empty()) return L"无法获取当前用户账号名";
+
+    wchar_t tempDir[MAX_PATH] = {};
+    wchar_t xmlPath[MAX_PATH] = {};
+    if (!GetTempPathW(MAX_PATH, tempDir) || !GetTempFileNameW(tempDir, L"p0t", 0, xmlPath))
+        return L"无法创建自启动任务临时文件";
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo>\r\n"
+        L"    <Description>WSArebuild 管理器登录自启动</Description>\r\n"
+        L"  </RegistrationInfo>\r\n"
+        L"  <Triggers>\r\n"
+        L"    <LogonTrigger>\r\n"
+        L"      <Enabled>true</Enabled>\r\n"
+        L"      <UserId>" + XmlEsc(user) + L"</UserId>\r\n"
+        L"    </LogonTrigger>\r\n"
+        L"  </Triggers>\r\n"
+        L"  <Principals>\r\n"
+        L"    <Principal id=\"Author\">\r\n"
+        L"      <UserId>" + XmlEsc(user) + L"</UserId>\r\n"
+        L"      <LogonType>InteractiveToken</LogonType>\r\n"
+        L"      <RunLevel>LeastPrivilege</RunLevel>\r\n"
+        L"    </Principal>\r\n"
+        L"  </Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+        L"    <IdleSettings>\r\n"
+        L"      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n"
+        L"      <RestartOnIdle>false</RestartOnIdle>\r\n"
+        L"    </IdleSettings>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>false</Hidden>\r\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
+        L"    <WakeToRun>false</WakeToRun>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"    <Priority>7</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\">\r\n"
+        L"    <Exec>\r\n"
+        L"      <Command>" + XmlEsc(m) + L"</Command>\r\n"
+        L"      <WorkingDirectory>" + XmlEsc(Join(root, L"p0mgr\\bin\\" + ArchName())) + L"</WorkingDirectory>\r\n"
+        L"    </Exec>\r\n"
+        L"  </Actions>\r\n"
+        L"</Task>\r\n";
+    bool wrote = false;
+    {
+        HANDLE h = CreateFileW(xmlPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            const WORD bom = 0xFEFF;
+            DWORD wr = 0;
+            WriteFile(h, &bom, sizeof(bom), &wr, nullptr);
+            WriteFile(h, xml.data(), (DWORD)(xml.size() * sizeof(wchar_t)), &wr, nullptr);
+            CloseHandle(h);
+            wrote = true;
+        }
+    }
+    if (!wrote) return L"无法写入自启动任务临时文件";
+
+    wchar_t sysDir[MAX_PATH] = {};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring cmd = Quote(std::wstring(sysDir) + L"\\schtasks.exe") + L" /Create /TN \"WSArebuild\" /XML " +
+                       Quote(xmlPath) + L" /F";
+    DWORD ec = 1;
+    bool ran = RunAndWait(cmd, 30000, ec);
+    DeleteFileW(xmlPath);
+    if (!ran) return L"无法启动 schtasks.exe";
+    if (ec != 0) return L"注册登录自启动计划任务失败（schtasks 退出码 " + std::to_wstring(ec) + L"）";
+    return L"";
+}
+
+std::wstring RemoveAutostart() {
+    RemoveAutostartRunValue();
+    wchar_t sysDir[MAX_PATH] = {};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring cmd = Quote(std::wstring(sysDir) + L"\\schtasks.exe") + L" /Delete /TN \"WSArebuild\" /F";
+    DWORD ec = 0;
+    RunAndWait(cmd, 15000, ec);  // 任务不存在时返回非 0，属正常
     return L"";
 }
 
@@ -628,7 +759,7 @@ std::wstring BuildReport(const std::wstring& root, const std::wstring& version, 
                L"  · 根据本机配置写入 data\\settings.json\r\n"
                L"  · 首次展开 run\\ud-userdata.qcow2（64G 稀疏 qcow2，不覆盖已有数据）\r\n"
                L"  · 在解压根目录创建“WSArebuild管理器.lnk”快捷方式\r\n"
-               L"  · 可选注册当前用户登录自启动（HKCU Run）与卸载项\r\n\r\n"
+               L"  · 可选注册当前用户登录自启动（计划任务，允许电池供电）与卸载项\r\n\r\n"
                L"%s"
                L"点击“是”：应用并启用自启动\r\n"
                L"点击“否”：仅应用，不注册自启动\r\n"
@@ -732,7 +863,7 @@ int DoUninstall(const std::wstring& root, bool silent, bool purge) {
     bool purgeData = purge;
     if (!silent && !purge) {
         int r = MessageBoxW(nullptr,
-                            L"将移除 WSArebuild 的当前用户自启动与卸载注册表项。\r\n\r\n"
+                            L"将移除 WSArebuild 的当前用户自启动（登录计划任务）与卸载注册表项。\r\n\r\n"
                             L"“是”：同时删除本目录生成的用户数据（data\\logs\\run\\log）\r\n"
                             L"“否”：保留用户数据，仅移除注册表项\r\n"
                             L"“取消”：退出",

@@ -744,6 +744,31 @@ static void fdt_add_cpu_nodes(VirtMachineState *vms)
         qemu_fdt_setprop_cell(ms->fdt, nodename, "phandle", phandle);
         vms->cpu_phandles[cpu] = phandle;
 
+        /* P0: expose a dual-cluster (big/little) capacity topology to the
+         * guest when the launcher requests cluster split and the machine was
+         * configured with two symmetric clusters.  CPU0..cores-1 are cluster0
+         * (big), the next cores are cluster1 (little). */
+        if (!vmc->no_cpu_topology && ms->smp.clusters == 2) {
+            const char *split_env = getenv("P0_VCPU_CLUSTER_SPLIT");
+
+            if (split_env && split_env[0]) {
+                uint32_t capacity = cluster_id == 0 ? 1024 : 870;
+                uint32_t clock = cluster_id == 0 ? 2496000 : 2112000;
+                const char *little_cap = getenv("P0_GUEST_LITTLE_CAP");
+
+                if (cluster_id != 0 && little_cap && atoi(little_cap) > 0) {
+                    capacity = (uint32_t)atoi(little_cap);
+                }
+                qemu_fdt_setprop_cell(ms->fdt, nodename,
+                                      "capacity-dmips-mhz", capacity);
+                qemu_fdt_setprop_cell(ms->fdt, nodename,
+                                      "clock-frequency", clock);
+                fprintf(stderr, "[p0-topology] cpu=%d cluster=%d capacity=%u "
+                        "clock=%u split=%s\n",
+                        cpu, cluster_id, capacity, clock, split_env);
+            }
+        }
+
         if (!vmc->no_cpu_topology && num_cache) {
             for (uint8_t i = 0; i < num_cache; i++) {
                 /* Only level 1 in the CPU entry. */

@@ -30,6 +30,7 @@ public:
     bool MoveTask(const std::string& pkg, int disp);  /* §45: move existing task to display */
     bool Tops(std::map<int, std::string>& tops, std::map<int, int>* rotations = nullptr);
     bool ForceStop(const std::string& pkg);
+    bool SetTime(long long epochMs, std::string& resp, int timeoutMs = 5000);
     void Close() { conn_.Close(); }
 
 private:

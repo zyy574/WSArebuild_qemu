@@ -54,12 +54,34 @@ static struct stream_renderer_funcs s_render;
 static FILE *p0_log(void)
 {
     static FILE *f;
-    if (!f) {
-        const char *dir = getenv("WSAREBUILD_LOG_DIR");
-        char path[1024];
-        if (!dir || !*dir) dir = "log";
-        snprintf(path, sizeof(path), "%s/%s", dir, P0_GFX_LOG2);
-        f = fopen(path, "w");
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        /* 诊断默认关闭；仅在显式 P0_GFX_LOG=1 时开启。
+         * 优先写到 P0_GFX_HOST_LOG 同目录；独立运行时回退到
+         * WSAREBUILD_LOG_DIR（默认 log），避免任何硬编码盘符路径。 */
+        const char *on = getenv("P0_GFX_LOG");
+        const char *lp = getenv("P0_GFX_HOST_LOG");
+        if (on && *on && strcmp(on, "0") != 0) {
+            char path[1024];
+            if (lp && *lp && strcmp(lp, "NUL") != 0) {
+                snprintf(path, sizeof(path), "%s", lp);
+                char *s1 = strrchr(path, '\\');
+                char *s2 = strrchr(path, '/');
+                char *s = (s1 > s2) ? s1 : s2;
+                if (s) *s = '\0'; else path[0] = '\0';
+                if (path[0]) {
+                    size_t n = strlen(path);
+                    snprintf(path + n, sizeof(path) - n, "/" P0_GFX_LOG2);
+                    f = fopen(path, "w");
+                }
+            } else {
+                const char *ld = getenv("WSAREBUILD_LOG_DIR");
+                snprintf(path, sizeof(path), "%s/%s",
+                         (ld && *ld) ? ld : "log", P0_GFX_LOG2);
+                f = fopen(path, "w");
+            }
+        }
     }
     return f;
 }

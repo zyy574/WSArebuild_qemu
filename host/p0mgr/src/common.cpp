@@ -3,6 +3,8 @@
 #include <tlhelp32.h>
 #include <winternl.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -357,13 +359,45 @@ static CRITICAL_SECTION g_logCs;
 static bool g_logInit = false;
 static FILE* g_logFp = nullptr;
 static std::wstring g_logOverride;
+static std::atomic<bool> g_logEnabled{false};  // 默认关闭，由设置页 logEnabled / P0MGR_LOG 打开
+static bool g_logForced = false;               // LogInitFile（mock/测试）强制打开
 
-void LogInitFile(const std::wstring& path) { g_logOverride = path; }
+bool LogEnabled() { return g_logEnabled.load(); }
+void SetLogEnabled(bool on) {
+    if (!g_logForced) g_logEnabled.store(on);
+}
+
+void LogInitFile(const std::wstring& path) {
+    g_logOverride = path;
+    g_logForced = true;
+    g_logEnabled.store(true);
+}
+
+static bool ParseLogEnvFlag(const char* e) {
+    if (!e || !*e) return false;
+    std::string v(e);
+    for (auto& c : v) c = (char)tolower((unsigned char)c);
+    return !(v == "0" || v == "false" || v == "off" || v == "no");
+}
 
 void LogInit() {
     if (g_logInit) return;
     InitializeCriticalSection(&g_logCs);
     g_logInit = true;
+    if (!g_logForced) {
+        // 离线验收（P0MGR_TEST）依赖扫描 p0mgr 日志断言，测试期强制开启，不改变真实默认值。
+        const char* testEnv = getenv("P0MGR_TEST");
+        if (testEnv && *testEnv && strcmp(testEnv, "0") != 0) {
+            g_logForced = true;
+            g_logEnabled.store(true);
+        } else {
+            std::string e = EnvStr("P0MGR_LOG", "");
+            if (!e.empty()) g_logEnabled.store(ParseLogEnvFlag(e.c_str()));
+        }
+    }
+}
+
+static void LogOpenLocked() {
     EnsureDir(LogDir());
     // 单文件追加；超过 8MB 轮转一次
     std::wstring p = g_logOverride.empty() ? LogPath() : g_logOverride;
@@ -380,6 +414,7 @@ void LogInit() {
 }
 
 void LogLine(const std::string& s) {
+    if (!LogEnabled()) return;
     if (!g_logInit) LogInit();
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -393,6 +428,7 @@ void LogLine(const std::string& s) {
     if (n < 0) n = 0;
     if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
     EnterCriticalSection(&g_logCs);
+    if (!g_logFp) LogOpenLocked();
     if (g_logFp) {
         fwrite(line, 1, (size_t)n, g_logFp);
         fflush(g_logFp);

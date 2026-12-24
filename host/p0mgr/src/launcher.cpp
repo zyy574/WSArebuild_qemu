@@ -354,7 +354,7 @@ void EnsureFakeHci() {
 bool PrepareUserdata(const std::wstring& root, const std::wstring& runDir, const std::wstring& logDir,
                      bool portable, std::wstring& detail) {
     EnsureDir(runDir);
-    EnsureDir(logDir);
+    if (LogEnabled()) EnsureDir(logDir);
     std::wstring seed, qemuImg, userdata = JoinPath(runDir, L"ud-userdata.qcow2");
 #if defined(_M_ARM64)
     seed = JoinPath(root, L"images\\ud-seed.qcow2");
@@ -429,10 +429,12 @@ bool PrepareUserdata(const std::wstring& root, const std::wstring& runDir, const
         Logf("LAUNCH userdata virtual size %.1f GiB > P0_DATA_MAX_GB=%d; keeping current size",
              (double)cur / (1024.0 * 1024.0 * 1024.0), dataMaxGb);
     }
-    std::string cap = "DATA cap_gb=" + std::to_string(dataMaxGb) + " virtual_gb=" +
-                      std::to_string((double)cur / (1024.0 * 1024.0 * 1024.0)) +
-                      " path=" + WideToUtf8(userdata);
-    WriteFileAll(JoinPath(logDir, L"data-cap.txt"), cap);
+    if (LogEnabled()) {
+        std::string cap = "DATA cap_gb=" + std::to_string(dataMaxGb) + " virtual_gb=" +
+                          std::to_string((double)cur / (1024.0 * 1024.0 * 1024.0)) +
+                          " path=" + WideToUtf8(userdata);
+        WriteFileAll(JoinPath(logDir, L"data-cap.txt"), cap);
+    }
     return true;
 }
 
@@ -466,13 +468,13 @@ NativeLaunchResult LaunchNativeQemu() {
     NativeLaunchResult res;
     const std::wstring root = FindRoot();
     const bool portable = !p0::FindPortableRoot().empty();
-    std::wstring runDir, logDir, exe, romDir, kernel, initrd, vendorImg, systemImg, cmdlineLog;
+    const bool loggingOn = LogEnabled();
+    std::wstring runDir, logDir = LogDir(), exe, romDir, kernel, initrd, vendorImg, systemImg, cmdlineLog;
     std::vector<std::wstring> pathDirs;
 #if defined(_M_ARM64)
     const bool arm = true;
     if (portable) {
         runDir = JoinPath(root, L"run");
-        logDir = JoinPath(root, L"log");
         exe = JoinPath(root, L"bin\\qemu-system-aarch64.exe");
         romDir = JoinPath(root, L"share\\qemu");
         kernel = JoinPath(root, L"images\\kernel-ranchu-ksu-arm64");
@@ -484,7 +486,6 @@ NativeLaunchResult LaunchNativeQemu() {
         pathDirs.push_back(JoinPath(root, L"bin\\x64tools"));
     } else {
         runDir = JoinPath(root, L"run");
-        logDir = JoinPath(root, L"log");
         exe = JoinPath(root, L"bin\\qemu-system-aarch64.exe");
         romDir = JoinPath(root, L"share\\qemu");
         kernel = JoinPath(root, L"images\\kernel-ranchu-ksu-arm64");
@@ -499,7 +500,6 @@ NativeLaunchResult LaunchNativeQemu() {
     std::wstring x64img;
     if (portable) {
         runDir = JoinPath(root, L"run");
-        logDir = JoinPath(root, L"log");
         exe = JoinPath(root, L"bin\\qemu-system-x86_64.exe");
         romDir = JoinPath(root, L"share\\qemu");
         kernel = JoinPath(root, L"images\\kernel-ranchu");
@@ -511,7 +511,6 @@ NativeLaunchResult LaunchNativeQemu() {
         pathDirs.push_back(JoinPath(root, L"bin"));
     } else {
         runDir = JoinPath(root, L"api36\\run\\s1");
-        logDir = JoinPath(root, L"api36\\log");
         exe = Utf8ToWide(EnvStr("P0_QEMU_BIN", ""));
         if (exe.empty() || !FileExists(exe)) {
             std::wstring c = JoinPath(root, L"bin\\qemu-system-x86_64.exe");
@@ -555,7 +554,7 @@ NativeLaunchResult LaunchNativeQemu() {
         }
     }
     EnsureDir(runDir);
-    EnsureDir(logDir);
+    if (loggingOn) EnsureDir(logDir);
     std::wstring udDetail;
     if (!PrepareUserdata(root, runDir, logDir, portable, udDetail)) {
         res.detail = udDetail;
@@ -576,10 +575,16 @@ NativeLaunchResult LaunchNativeQemu() {
     env.SetUtf8("P0_MULTI_PAINT", EnvStr("P0_MULTI_PAINT", "1"));
     env.SetUtf8("P0_VCPU_BIGBIND", EnvStr("P0_VCPU_BIGBIND", "1"));
     env.SetUtf8("P0_ADB_VSOCK_PROXY", EnvStr("P0_ADB_VSOCK_PROXY", "1"));
-    if (EnvStr("P0_GFX_HOST_LOG", "").empty())
-        env.Set(L"P0_GFX_HOST_LOG", FwdPath(JoinPath(logDir, L"p0-gfx-host.txt")));
-    if (EnvStr("P0_MEDIA_LOG", "").empty())
-        env.Set(L"P0_MEDIA_LOG", FwdPath(JoinPath(logDir, L"p0-media-host.txt")));
+    if (!loggingOn) {
+        env.Set(L"P0_GFX_HOST_LOG", L"NUL");  // fopen("NUL") 成功但丢弃，不产生 gfx 日志文件
+        env.Clear(L"P0_MEDIA_LOG");
+        env.SetUtf8("P0_GFX_LOG", "0");
+    } else {
+        if (EnvStr("P0_GFX_HOST_LOG", "").empty())
+            env.Set(L"P0_GFX_HOST_LOG", FwdPath(JoinPath(logDir, L"p0-gfx-host.txt")));
+        if (EnvStr("P0_MEDIA_LOG", "").empty())
+            env.Set(L"P0_MEDIA_LOG", FwdPath(JoinPath(logDir, L"p0-media-host.txt")));
+    }
     std::string vk = EnvStr("P0_GFX_VULKAN", "0");
     if (vk.empty()) vk = "0";
     env.SetUtf8("P0_GFX_VULKAN", vk);
@@ -642,7 +647,7 @@ NativeLaunchResult LaunchNativeQemu() {
         extraAppend + " ";
     const std::wstring hvc0 = FwdPath(JoinPath(logDir, L"guest-hvc0.txt"));
     const std::wstring hvc1 = FwdPath(JoinPath(logDir, L"guest-logcat.txt"));
-    DeleteFileIfExists(JoinPath(logDir, L"guest-logcat.txt"));
+    if (loggingOn) DeleteFileIfExists(JoinPath(logDir, L"guest-logcat.txt"));
     std::string gpuDev = "virtio-gpu-gfxstream-pci,addr=01.0";
     if (!EnvStr("P0_MAX_OUTPUTS", "").empty())
         gpuDev += ",max_outputs=" + EnvStr("P0_MAX_OUTPUTS", "4");
@@ -667,10 +672,17 @@ NativeLaunchResult LaunchNativeQemu() {
     add(L"-device"); add(L"virtio-rng-pci,addr=02.0");
     add(L"-device"); add(L"virtio-wifi-pci,addr=03.0,disable-legacy=on");
     add(L"-device"); add(L"virtio-serial-pci,ioeventfd=off,addr=04.0,id=vser0");
-    add(L"-chardev"); add(L"file,id=hvc0,path=" + hvc0);
-    add(L"-device"); add(L"virtconsole,chardev=hvc0");
-    add(L"-chardev"); add(L"file,id=hvc1,path=" + hvc1);
-    add(L"-device"); add(L"virtconsole,chardev=hvc1");
+    if (loggingOn) {
+        add(L"-chardev"); add(L"file,id=hvc0,path=" + hvc0);
+        add(L"-device"); add(L"virtconsole,chardev=hvc0");
+        add(L"-chardev"); add(L"file,id=hvc1,path=" + hvc1);
+        add(L"-device"); add(L"virtconsole,chardev=hvc1");
+    } else {
+        add(L"-chardev"); add(L"null,id=hvc0");
+        add(L"-device"); add(L"virtconsole,chardev=hvc0");
+        add(L"-chardev"); add(L"null,id=hvc1");
+        add(L"-device"); add(L"virtconsole,chardev=hvc1");
+    }
     add(L"-chardev"); add(L"null,id=modem");
     add(L"-device"); add(L"virtserialport,chardev=modem,name=modem,bus=vser0.0");
     add(L"-kernel"); add(FwdPath(kernel));
@@ -711,18 +723,28 @@ NativeLaunchResult LaunchNativeQemu() {
 #else  // x64
     env.SetUtf8("P0_GFX_VULKAN", EnvStr("P0_GFX_VULKAN", "1").empty() ? "1" : EnvStr("P0_GFX_VULKAN", "1"));
     env.Set(L"ANDROID_AVD_HOME", JoinPath(root, L"avd"));
-    env.SetUtf8("P0_PRESENT_LOG", "1");
+    if (loggingOn) {
+        env.SetUtf8("P0_PRESENT_LOG", "1");
+        env.SetUtf8("P0_TOUCH_TIMING", "1");
+    } else {
+        env.Clear(L"P0_PRESENT_LOG");
+        env.Clear(L"P0_TOUCH_TIMING");
+        env.SetUtf8("P0_GFX_LOG", "0");
+    }
     env.SetUtf8("P0_HOSTFWD_BASE", "15555");
     env.SetUtf8("P0_GUEST_IP", "10.0.2.15");
-    env.SetUtf8("P0_TOUCH_TIMING", "1");
     env.SetUtf8("P0_MULTI_PAINT", "1");
     env.SetUtf8("P0_VCPU_BIGBIND", EnvStr("P0_VCPU_BIGBIND", "1"));
     const std::string extraAppend = EnvStr(
         "P0_EXTRA_APPEND",
         "androidboot.qemu.external.displays=0,1280,720,160,0,1,1280,720,160,0,2,1280,720,160,0");
     env.SetUtf8("P0_EXTRA_APPEND", extraAppend);
-    if (EnvStr("P0_GFX_HOST_LOG", "").empty())
+    if (!loggingOn) {
+        env.Set(L"P0_GFX_HOST_LOG", L"NUL");
+        env.Clear(L"P0_MEDIA_LOG");
+    } else if (EnvStr("P0_GFX_HOST_LOG", "").empty()) {
         env.Set(L"P0_GFX_HOST_LOG", FwdPath(JoinPath(logDir, L"p0-gfx-host.txt")));
+    }
     env.SetUtf8("__GL_THREADED_OPTIMIZATIONS", "0");
     env.Clear(L"ANDROID_EGL_ON_EGL");
 
@@ -797,7 +819,7 @@ NativeLaunchResult LaunchNativeQemu() {
         cpusetPart + std::string(kAdbPubKey) + "bootconfig ";
 
     const std::wstring logcatFile = JoinPath(logDir, L"guest-logcat.txt");
-    DeleteFileIfExists(logcatFile);
+    if (loggingOn) DeleteFileIfExists(logcatFile);
     const std::wstring hvc0 = FwdPath(JoinPath(logDir, L"guest-hvc0.txt"));
     const std::wstring hvc1 = FwdPath(logcatFile);
     const std::string hyperv = EnvStr("P0_WHPX_HYPERV", "");
@@ -853,12 +875,20 @@ NativeLaunchResult LaunchNativeQemu() {
     if (EnvStr("P0_SERIAL_SOCKET", "") != "") {
         add(L"-chardev"); add(L"socket,id=ser0,host=127.0.0.1,port=7002,server=on,wait=off");
         add(L"-device"); add(L"isa-serial,chardev=ser0");
-    } else {
+    } else if (loggingOn) {
         add(L"-chardev"); add(L"file,id=ser0,path=" + FwdPath(JoinPath(logDir, L"console-stream.txt")));
         add(L"-device"); add(L"isa-serial,chardev=ser0");
+    } else {
+        add(L"-chardev"); add(L"null,id=ser0");
+        add(L"-device"); add(L"isa-serial,chardev=ser0");
     }
-    add(L"-chardev"); add(L"file,id=forhvc0,path=" + hvc0);
-    add(L"-chardev"); add(L"file,id=forhvc1,path=" + hvc1);
+    if (loggingOn) {
+        add(L"-chardev"); add(L"file,id=forhvc0,path=" + hvc0);
+        add(L"-chardev"); add(L"file,id=forhvc1,path=" + hvc1);
+    } else {
+        add(L"-chardev"); add(L"null,id=forhvc0");
+        add(L"-chardev"); add(L"null,id=forhvc1");
+    }
     {
         std::string vs = "virtio-vsock-pci,guest-cid=77";
         if (EnvStr("P0_VSOCK_LEGACY", "") == "") vs += ",disable-legacy=on";
@@ -901,19 +931,21 @@ NativeLaunchResult LaunchNativeQemu() {
 #endif
 
     std::wstring cmdline = BuildCommandLine(FwdPath(exe), args);
-    WriteFileAll(cmdlineLog, WideToUtf8(cmdline));
+    if (loggingOn) WriteFileAll(cmdlineLog, WideToUtf8(cmdline));
     Logf("LAUNCH native root=%s exe=%s cmdline=%s", WideToUtf8(root).c_str(), WideToUtf8(exe).c_str(),
          WideToUtf8(cmdlineLog).c_str());
 
-    std::wstring outPath = JoinPath(logDir, arm ? L"qemu-out.txt" : L"p0-s1-console.txt");
-    std::wstring errPath = JoinPath(logDir, arm ? L"qemu-err.txt" : L"p0-s1-err.txt");
+    // 全局日志关闭时，QEMU stdout/stderr 重定向到 NUL，不产生 p0-s1-err/console 文件。
+    std::wstring outPath = loggingOn ? JoinPath(logDir, arm ? L"qemu-out.txt" : L"p0-s1-console.txt") : L"NUL";
+    std::wstring errPath = loggingOn ? JoinPath(logDir, arm ? L"qemu-err.txt" : L"p0-s1-err.txt") : L"NUL";
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
+    DWORD outDisp = loggingOn ? CREATE_ALWAYS : OPEN_EXISTING;
     HANDLE outH = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              outDisp, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE errH = CreateFileW(errPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              outDisp, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW | (outH != INVALID_HANDLE_VALUE ? STARTF_USESTDHANDLES : 0u);

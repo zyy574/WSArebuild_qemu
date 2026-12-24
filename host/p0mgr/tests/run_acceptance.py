@@ -198,6 +198,8 @@ def base_env(cold=False):
     e = dict(os.environ)
     e.update({
         'P0MGR_TEST': '1',
+        # 管理器默认运行模式已改为 always；离线验收的“冷启闲置不拉实例”场景显式用 ondemand。
+        'P0MGR_RUN_MODE': 'ondemand',
         'P0MGR_AGENT_HOST': '127.0.0.1',
         'P0MGR_AGENT_PORT': str(AGENT_PORT),
         'P0MGR_SERIAL_PORT': str(SERIAL_PORT),

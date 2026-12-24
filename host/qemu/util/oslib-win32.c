@@ -36,50 +36,194 @@
 #include "qemu/error-report.h"
 #include <malloc.h>
 
+#if defined(_M_X64)
 /*
- * P0 host-sleep-safe monotonic clock for QEMU timers.
- * QueryPerformanceCounter (the old get_clock implementation) includes time
- * spent in Windows modern standby / sleep.  QEMU virtual/realtime clocks are
- * derived from get_clock(), so a long standby made them jump by the whole
- * sleep duration right after wake-up, which stalled the Android guest.
+ * P0 host-sleep-safe monotonic clock for QEMU timers (x64 only).
  *
- * QueryUnbiasedInterruptTimePrecise is the same underlying timebase with
- * suspend time excluded (Linux CLOCK_MONOTONIC equivalent).  Resolve it
- * dynamically so the build does not need an extra onecore import library.
+ * Windows QueryPerformanceCounter includes time spent in modern standby /
+ * sleep.  QEMU virtual and realtime clocks are derived from get_clock(), so a
+ * long standby used to make them jump by the whole sleep duration right after
+ * wake-up and destabilize the Android guest.  QueryUnbiasedInterruptTimePrecise
+ * was tried first, but it also keeps running through modern standby (measured
+ * against QPC in the sleep probe).  We therefore maintain the host monotonic
+ * clock ourselves:
+ *
+ *   host_monotonic = raw_qpc - paused_ns
+ *
+ * A small heartbeat thread updates the raw-QPC anchor every 50ms.  After a
+ * host sleep the QEMU process resumes with almost zero CPU time consumed and a
+ * large wall-clock gap; the gap (minus one heartbeat slack) is added to
+ * paused_ns.  The first {@link get_clock} caller after wake-up runs the same
+ * check before returning, so no reader observes the sleep jump.  The result is
+ * clamped to the largest value already published so a wake-up can never move
+ * the clock backwards.
+ *
+ * This makes get_clock() behave like Linux CLOCK_MONOTONIC (suspend excluded).
+ * QEMU's own cpu_clock_offset still handles explicit VM stop/cont; the two
+ * deductions are independent and never overlap.
  */
-typedef BOOL (WINAPI *P0QueryUnbiasedInterruptTimePrecise)(PULONGLONG);
+#define P0_CLOCK_HEARTBEAT_MS       50
+#define P0_CLOCK_GAP_NS             (1000LL * 1000 * 1000)
+#define P0_CLOCK_SLACK_NS           (50LL * 1000 * 1000)
 
 static volatile LONG p0_win_clock_state; /* 0=uninit, 2=initializing, 1=ready */
-static P0QueryUnbiasedInterruptTimePrecise p0_win_unbiased_fn;
 static LONGLONG p0_win_qpc_freq;
-static int p0_win_unbiased_ok;
+static SRWLOCK p0_win_clock_lock = SRWLOCK_INIT;
+static volatile LONG64 p0_win_paused_ns;
+static volatile LONG64 p0_win_last_hb_raw_ns;
+static volatile LONG64 p0_win_last_cpu_ns;
+static volatile LONG64 p0_win_last_pub_vm_ns;
 
-static void p0_win_clock_init_once(void)
+static int64_t p0_win_raw_qpc_ns(void)
 {
-    HMODULE mods[2];
-    LARGE_INTEGER f;
-    int i;
+    LARGE_INTEGER ti;
 
-    /* On Windows 10/11 this API is exported by KernelBase.dll (not always
-     * re-exported by Kernel32.dll), so try both modules. */
-    mods[0] = GetModuleHandleW(L"kernel32.dll");
-    mods[1] = GetModuleHandleW(L"kernelbase.dll");
-    for (i = 0; i < 2 && !p0_win_unbiased_fn; i++) {
-        if (mods[i]) {
-            p0_win_unbiased_fn = (P0QueryUnbiasedInterruptTimePrecise)
-                GetProcAddress(mods[i], "QueryUnbiasedInterruptTimePrecise");
+    QueryPerformanceCounter(&ti);
+    return (int64_t)((ti.QuadPart / p0_win_qpc_freq) * 1000000000LL +
+                     ((ti.QuadPart % p0_win_qpc_freq) * 1000000000LL) /
+                         p0_win_qpc_freq);
+}
+
+static int64_t p0_win_process_cpu_ns(void)
+{
+    FILETIME creation, exit_time, kernel, user;
+    uint64_t ticks;
+
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time,
+                         &kernel, &user)) {
+        return -1;
+    }
+    ticks = (((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+            (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime);
+    return (int64_t)(ticks * 100ULL);
+}
+
+static int64_t p0_win_atomic_load64(volatile LONG64 *p)
+{
+    return (int64_t)InterlockedCompareExchange64(p, 0, 0);
+}
+
+static void p0_win_atomic_store64(volatile LONG64 *p, int64_t v)
+{
+    InterlockedExchange64(p, (LONG64)v);
+}
+
+static int64_t p0_win_clock_publish(int64_t vm_ns)
+{
+    int64_t old;
+
+    for (;;) {
+        old = p0_win_atomic_load64(&p0_win_last_pub_vm_ns);
+        if (vm_ns <= old) {
+            return old;
+        }
+        {
+            LONG64 prev = InterlockedCompareExchange64(&p0_win_last_pub_vm_ns,
+                                                       (LONG64)vm_ns, (LONG64)old);
+            if (prev == old) {
+                return vm_ns;
+            }
         }
     }
-    QueryPerformanceFrequency(&f);
-    p0_win_qpc_freq = f.QuadPart > 0 ? f.QuadPart : 1;
-    p0_win_unbiased_ok = p0_win_unbiased_fn != NULL;
-    if (!p0_win_unbiased_ok) {
-        fprintf(stderr, "[p0-clock] QueryUnbiasedInterruptTimePrecise unavailable; "
-                        "falling back to QPC (host sleep will still jump QEMU clock)\n");
-    } else {
-        fprintf(stderr, "[p0-clock] using QueryUnbiasedInterruptTimePrecise "
-                        "(suspend-excluding QEMU clock)\n");
+}
+
+/* Called with p0_win_clock_lock held. */
+static int64_t p0_win_clock_update_locked(int64_t raw)
+{
+    int64_t last_hb = p0_win_atomic_load64(&p0_win_last_hb_raw_ns);
+    int64_t paused = p0_win_atomic_load64(&p0_win_paused_ns);
+    int64_t cpu = p0_win_process_cpu_ns();
+    int64_t gap = raw - last_hb;
+    int64_t vm;
+
+    if (raw < last_hb) {
+        /* QPC went backwards (resume after a reset/hibernate): preserve the
+         * published virtual time instead of ever moving guest time backwards. */
+        int64_t pub = p0_win_atomic_load64(&p0_win_last_pub_vm_ns);
+        vm = raw - paused;
+        if (vm < pub) {
+            paused = raw - pub;
+            p0_win_atomic_store64(&p0_win_paused_ns, paused);
+            vm = pub;
+        }
+        p0_win_atomic_store64(&p0_win_last_hb_raw_ns, raw);
+        p0_win_atomic_store64(&p0_win_last_cpu_ns, cpu);
+        fprintf(stderr, "[p0-clock] raw clock moved backwards by %.3f ms; "
+                        "re-anchored without stepping guest clock\n",
+                (double)(last_hb - raw) / 1000000.0);
+        fflush(stderr);
+        return vm;
     }
+
+    if (gap >= P0_CLOCK_GAP_NS) {
+        int64_t last_cpu = p0_win_atomic_load64(&p0_win_last_cpu_ns);
+        int64_t cpu_delta = (cpu >= 0 && last_cpu >= 0) ? cpu - last_cpu : -1;
+
+        /* After host wake-up some QEMU threads may run for 100-300ms before
+         * the first clock check.  Treat that CPU time as real running time
+         * (never as sleep) and exclude the rest of the gap.  If the process
+         * consumed at least the whole wall gap in CPU time it was active, not
+         * suspended, so do not freeze guest time. */
+        if (cpu_delta >= 0 && cpu_delta < gap) {
+            int64_t slack = cpu_delta > P0_CLOCK_SLACK_NS
+                            ? cpu_delta : P0_CLOCK_SLACK_NS;
+            int64_t excluded = gap - slack;
+            int64_t pub;
+
+            if (excluded < 0) {
+                excluded = 0;
+            }
+            paused += excluded;
+            vm = raw - paused;
+            pub = p0_win_atomic_load64(&p0_win_last_pub_vm_ns);
+            if (vm < pub) {
+                paused = raw - pub;
+                vm = pub;
+            }
+            p0_win_atomic_store64(&p0_win_paused_ns, paused);
+            fprintf(stderr, "[p0-clock] suspend gap raw_gap_ms=%.3f "
+                            "excluded_ms=%.3f slack_ms=%.3f cpu_delta_ms=%.3f "
+                            "vm_ms=%.3f\n",
+                    (double)gap / 1000000.0,
+                    (double)excluded / 1000000.0,
+                    (double)slack / 1000000.0,
+                    (double)cpu_delta / 1000000.0,
+                    (double)vm / 1000000.0);
+            fflush(stderr);
+        } else {
+            /* Host/QEMU was doing real work during the gap: do not freeze
+             * guest time.  Re-anchor so a busy process is not rechecked on
+             * every get_clock() call. */
+            fprintf(stderr, "[p0-clock] large gap ignored (process active) "
+                            "raw_gap_ms=%.3f cpu_delta_ms=%.3f\n",
+                    (double)gap / 1000000.0,
+                    (double)cpu_delta / 1000000.0);
+            fflush(stderr);
+            vm = raw - paused;
+        }
+    } else {
+        vm = raw - paused;
+    }
+
+    p0_win_atomic_store64(&p0_win_last_hb_raw_ns, raw);
+    p0_win_atomic_store64(&p0_win_last_cpu_ns, cpu);
+    return vm;
+}
+
+static DWORD WINAPI p0_win_clock_heartbeat(LPVOID arg)
+{
+    (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    for (;;) {
+        int64_t raw;
+
+        Sleep(P0_CLOCK_HEARTBEAT_MS);
+        AcquireSRWLockExclusive(&p0_win_clock_lock);
+        raw = p0_win_raw_qpc_ns();
+        p0_win_clock_update_locked(raw);
+        ReleaseSRWLockExclusive(&p0_win_clock_lock);
+    }
+    return 0;
 }
 
 static void p0_win_clock_ensure_init(void)
@@ -88,8 +232,31 @@ static void p0_win_clock_ensure_init(void)
         return;
     }
     if (InterlockedCompareExchange(&p0_win_clock_state, 2, 0) == 0) {
-        p0_win_clock_init_once();
+        LARGE_INTEGER f;
+        int64_t raw;
+        HANDLE th;
+
+        QueryPerformanceFrequency(&f);
+        p0_win_qpc_freq = f.QuadPart > 0 ? f.QuadPart : 1;
+        raw = p0_win_raw_qpc_ns();
+        p0_win_atomic_store64(&p0_win_paused_ns, 0);
+        p0_win_atomic_store64(&p0_win_last_hb_raw_ns, raw);
+        p0_win_atomic_store64(&p0_win_last_cpu_ns, p0_win_process_cpu_ns());
+        p0_win_atomic_store64(&p0_win_last_pub_vm_ns, 0);
+        fprintf(stderr, "[p0-clock] using QPC with host-sleep gap exclusion "
+                        "(heartbeat=%dms threshold=%dms slack=%dms)\n",
+                P0_CLOCK_HEARTBEAT_MS, (int)(P0_CLOCK_GAP_NS / 1000000),
+                (int)(P0_CLOCK_SLACK_NS / 1000000));
+        fflush(stderr);
         InterlockedExchange(&p0_win_clock_state, 1);
+        th = CreateThread(NULL, 0, p0_win_clock_heartbeat, NULL, 0, NULL);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            fprintf(stderr, "[p0-clock] heartbeat thread creation failed; "
+                            "using read-path detection only\n");
+            fflush(stderr);
+        }
     } else {
         while (p0_win_clock_state != 1) {
             SwitchToThread();
@@ -97,28 +264,26 @@ static void p0_win_clock_ensure_init(void)
     }
 }
 
-bool qemu_p0_win_monotonic_excludes_suspend(void)
-{
-    p0_win_clock_ensure_init();
-    return p0_win_unbiased_ok != 0;
-}
-
 int64_t qemu_p0_win_monotonic_ns(void)
 {
+    int64_t raw, last_hb, vm;
+
     p0_win_clock_ensure_init();
-    if (p0_win_unbiased_ok) {
-        ULONGLONG u = 0;
-        p0_win_unbiased_fn(&u);
-        /* QueryUnbiasedInterruptTimePrecise returns 100ns units. */
-        return (int64_t)(u * 100ULL);
-    } else {
-        LARGE_INTEGER ti;
-        QueryPerformanceCounter(&ti);
-        return (int64_t)((ti.QuadPart / p0_win_qpc_freq) * 1000000000LL +
-                         ((ti.QuadPart % p0_win_qpc_freq) * 1000000000LL) /
-                             p0_win_qpc_freq);
+
+    raw = p0_win_raw_qpc_ns();
+    vm = raw - p0_win_atomic_load64(&p0_win_paused_ns);
+    last_hb = p0_win_atomic_load64(&p0_win_last_hb_raw_ns);
+    if (raw - last_hb >= P0_CLOCK_GAP_NS || raw < last_hb) {
+        /* First caller after host wake-up: fix the clock before returning. */
+        AcquireSRWLockExclusive(&p0_win_clock_lock);
+        raw = p0_win_raw_qpc_ns();
+        p0_win_clock_update_locked(raw);
+        ReleaseSRWLockExclusive(&p0_win_clock_lock);
+        vm = raw - p0_win_atomic_load64(&p0_win_paused_ns);
     }
+    return p0_win_clock_publish(vm);
 }
+#endif /* _M_X64 */
 
 static int get_allocation_granularity(void)
 {

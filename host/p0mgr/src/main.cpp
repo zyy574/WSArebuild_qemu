@@ -116,6 +116,7 @@ int RunGuiMode(HINSTANCE inst, const std::wstring& pipeName) {
 }  // namespace
 
 static LONG WINAPI P0CrashFilter(EXCEPTION_POINTERS* ep) {
+    if (!p0::LogEnabled()) return EXCEPTION_EXECUTE_HANDLER;
     char buf[512];
     char* p = buf;
     p += sprintf_s(p, (size_t)(buf + sizeof(buf) - p), "p0mgr CRASH code=%08lx addr=%p tid=%lu\n",
@@ -135,6 +136,7 @@ static LONG WINAPI P0CrashFilter(EXCEPTION_POINTERS* ep) {
 }
 
 static void WriteCrashNote(const char* msg) {
+    if (!p0::LogEnabled()) return;
     HANDLE h = CreateFileW((p0::LogDir() + L"\\p0mgr-crash.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {

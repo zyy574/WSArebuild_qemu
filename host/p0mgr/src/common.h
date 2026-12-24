@@ -71,6 +71,8 @@ int HostDefaultECores();    // E 核默认数：min(4, 本机 E 核总数)；非
 std::wstring ResolveLaunchScript();
 
 // ---- 日志 ----
+bool LogEnabled();
+void SetLogEnabled(bool on);                 // 管理器全局日志开关（默认关；LogInitFile 强制开）
 void LogInit();
 void LogInitFile(const std::wstring& path);  // 指定日志文件（mock 用，须在首次 Logf 前）
 void Logf(const char* fmt, ...);

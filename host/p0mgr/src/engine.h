@@ -41,7 +41,7 @@ struct VmConfig {
     int memMb = 3072;          // 最大内存（guest 最大内存 / balloon 上限 MB，QEMU -m）
     int cpuCores = 4;          // P 核 vCPU 数（QEMU -smp cores 的一部分；双簇 big 簇）
     int eCores = 4;            // E 核 vCPU 数（双簇 little 簇）；0=仅 P 核/单簇
-    RunMode runMode = RunMode::OnDemand;
+    RunMode runMode = RunMode::Always;
     int idleTimeoutSec = 300;  // 按需模式无窗口多久自动关实例；0=禁用
     int dataMaxGb = 64;        // data 分区虚拟容量上限 GiB（稀疏 qcow2；下次启动生效，缩小需重置）
     std::string zramAlg = "lz4"; // guest zram 压缩算法："lz4" / "zstd"（下次启动生效）
@@ -61,6 +61,9 @@ struct VmConfig {
 #else
     bool vulkanEnabled = true;
 #endif
+    // 全局日志开关（默认关闭）：关闭时不写 p0mgr.log、p0mgr-crash.txt、QEMU/guest/gfx 日志；
+    // 管理器自身日志立即生效，QEMU/guest 日志在下次启动实例时生效。
+    bool logEnabled = false;
 };
 
 // QEMU 实例状态（管理器本体冷启不拉实例；仅起 APP（快捷方式/GUI 打开）或按“启动实例”时拉起）
@@ -156,6 +159,7 @@ private:
 
     // worker
     void WorkerLoop();
+    void HostWakeWatchLoop();
     void Handle(const Task& t);
     void Enqueue(TaskKind k, const std::string& arg = "");
 
@@ -163,6 +167,7 @@ private:
     bool EnsureInstance(const std::string& loadingPkg = "");   // 未就绪则冷启/attach，直到 Ready；loadingPkg 非空时冷启期间宿主提前显示加载窗口
     void StopQemu(const char* reason, int graceMs = 15000);   /* task 3: guest poweroff -> QMP quit -> TerminateProcess */
     void KillQemuNow();
+    void ArmStopWatchdog(const char* reason); /* manual stop/restart: force-kill if worker cannot finish in 30s */
     void OnInstanceLost(const char* reason);
     void CloseLinks();
     void ClearAppStates();
@@ -228,6 +233,8 @@ private:
     bool HasPendingWork();
     bool InterruptibleSleep(int ms, bool abortOnUserActivity = false);
     void MaybeResizeData();
+    void DetectHostWake();
+    void MaybeSyncGuestWallTime();
     int PickFreeScreen();
     int PickFreeScreenExcept(int exceptDisp);
     std::string PickLruVictim(const std::string& exclude);
@@ -245,6 +252,9 @@ private:
     // 状态
     HWND ui_ = nullptr;
     std::thread worker_;
+    std::thread wakeWatch_;
+    /* 独立唤醒看门狗线程写、worker 读：醒来时刻（NowMs），0 表示无待处理唤醒。 */
+    std::atomic<uint64_t> hostWakeDetectedMs_{0};
     std::mutex qmu_;
     std::condition_variable qcv_;
     std::deque<Task> q_;
@@ -273,6 +283,7 @@ private:
     FontScaleState fontScaleState_;                 /* worker-only: 上次成功下发/校验的 Android font_scale */
     std::atomic<bool> stopping_{false};    /* UI: user stop in flight -> show "正在停止" + spinner */
     std::atomic<bool> restarting_{false};  /* UI: restart = stop then start in flight -> "正在重启" + spinner */
+    std::atomic<uint64_t> stopWatchdogSeq_{0}; /* invalidates old stop watchdog threads */
     bool freshColdBoot_ = false;           /* worker-only: current AttachAll follows a cold boot */
     std::atomic<bool> freezeMask_{true};  /* 默认勾选：true = 固定遮罩（不抓帧），false = 实时帧 */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
@@ -293,6 +304,12 @@ private:
     uint64_t dataResizeNextMs_ = 0;        /* worker-only: 下次检查/重试扩容的时刻 */
     bool startupDone_ = false;
     uint64_t lastReconMs_ = 0;
+    /* 宿主 Modern Standby 唤醒后同步 guest 墙钟（只改 CLOCK_REALTIME）。 */
+    uint64_t hostWakeLastMs_ = 0;
+    int64_t hostWakeLastCpuMs_ = -1;
+    bool wallSyncPending_ = false;
+    uint64_t wallSyncNextTryMs_ = 0;
+    int wallSyncTries_ = 0;
     /* worker-only: disp -> (候选新应用, 首次看到时刻)。用来滤掉跑分软件那种
      * 一秒钟连跳多个 Activity 的抖动，确认稳定后才给新应用开窗口。 */
     std::map<int, std::pair<std::string, uint64_t>> switchAt_;

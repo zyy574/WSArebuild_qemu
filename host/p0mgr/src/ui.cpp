@@ -1443,6 +1443,7 @@ void RenderOptions() {
         int policy = 1;  // 0=最小化内存占用, 1=智能管理
         bool workSet = true;  // 清空 QEMU 宿主工作集总开关
         bool vulkan = true;
+        bool logEnabled = false;  // 全局日志开关（默认关）
         float densityK = 0.65f;
         float fontScaleK = 1.05f;
     };
@@ -1463,6 +1464,7 @@ void RenderOptions() {
         d.policy = (c.memPolicy == MemPolicy::Minimize) ? 0 : 1;
         d.workSet = c.workingSetTrim;
         d.vulkan = c.vulkanEnabled;
+        d.logEnabled = c.logEnabled;
         d.densityK = (float)c.densityK;
         d.fontScaleK = (float)c.fontScaleK;
         d.loaded = true;
@@ -1480,7 +1482,8 @@ void RenderOptions() {
                  d.mode != (int)c.runMode || d.zram != c.zramAlg ||
                  fabsf(d.zramPct - (float)c.zramPct) > 0.05f || draftPolicy != c.memPolicy ||
                  d.workSet != c.workingSetTrim ||
-                 d.vulkan != c.vulkanEnabled || fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
+                 d.vulkan != c.vulkanEnabled || d.logEnabled != c.logEnabled ||
+                 fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
                  fabsf(d.fontScaleK - (float)c.fontScaleK) > 0.0005f);
     }
 
@@ -1682,6 +1685,18 @@ void RenderOptions() {
     ImGui::Spacing();
     ImGui::Separator();
 
+    // 日志（全局开关，默认关闭）
+    SectionHeader("日志");
+    {
+        ImGui::Checkbox("启用日志（全局开关）", &d.logEnabled);
+        DimWrapped("默认关闭：不写管理器日志、QEMU 控制台/错误日志、guest 串口/logcat 日志和 gfx 日志，"
+                   "所有日志统一写入同一日志目录，减少磁盘写入与内存占用。开启后管理器自身日志立即生效，"
+                   "QEMU/guest 日志在下次启动实例时生效。");
+        DimWrapped("日志目录：" + WideToUtf8(LogDir()));
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
     // 数据目录
     SectionHeader("数据目录");
     {
@@ -1755,6 +1770,7 @@ void RenderOptions() {
             c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
             c.workingSetTrim = d.workSet;
             c.vulkanEnabled = d.vulkan;
+            c.logEnabled = d.logEnabled;
             c.densityK = densityK;
             c.fontScaleK = fontScaleK;
             const VmConfig old = g_eng->GetVmConfig();
@@ -1771,10 +1787,11 @@ void RenderOptions() {
             if (fabs(c.zramPct - old.zramPct) > 0.05) addRestartField("ZRAM 容量比例");
             if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
             if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
-            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f",
+            if (c.logEnabled != old.logEnabled) addRestartField("日志开关");
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d logEnabled=%d densityK=%.2f fontScaleK=%.2f",
                  d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.smartIdleSec, c.dataMaxGb,
                  c.zramAlg.c_str(), c.zramPct, c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.densityK, c.fontScaleK);
+                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.logEnabled ? 1 : 0, c.densityK, c.fontScaleK);
             g_eng->PostSetFreezeMask(d.freeze);
             g_eng->PostSetVmConfig(c);
             const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
