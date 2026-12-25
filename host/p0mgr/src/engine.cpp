@@ -13,6 +13,7 @@
 #include "apk_error.h"
 #include "browser.h"
 #include "common.h"
+#include "files.h"
 #include "launcher.h"
 
 namespace p0 {
@@ -406,6 +407,7 @@ static void StoreFreezeMaskSetting(bool on) { StoreSettingField("freezeMask", Js
 
 static VmConfig LoadVmConfig() {
     VmConfig c;
+    c.fileShare = DefaultFileShareConfig();
     c.memMb = HostDefaultMemMb();
     c.cpuCores = HostDefaultCpuCores();
     c.eCores = HostDefaultECores();
@@ -426,6 +428,7 @@ static VmConfig LoadVmConfig() {
         c.logEnabled = j["logEnabled"].asBool(c.logEnabled);
         c.browserPassThrough = j["browserPassThrough"].asBool(c.browserPassThrough);
         c.browserDebugLog = j["browserDebugLog"].asBool(c.browserDebugLog);
+        c.fileShare = FileShareConfigFromJson(j["fileShare"]);
         c.densityK = j["densityK"].asNum(c.densityK);
         c.fontScaleK = j["fontScaleK"].asNum(c.fontScaleK);
         std::string rm = j["runMode"].asStr("");
@@ -501,6 +504,7 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("logEnabled", Json::Bool(c.logEnabled));
     StoreSettingField("browserPassThrough", Json::Bool(c.browserPassThrough));
     StoreSettingField("browserDebugLog", Json::Bool(c.browserDebugLog));
+    StoreSettingField("fileShare", FileShareConfigToJson(c.fileShare));
     StoreSettingField("densityK", Json::Num(c.densityK));
     StoreSettingField("fontScaleK", Json::Num(c.fontScaleK));
 }
@@ -522,6 +526,10 @@ bool Engine::Start(HWND ui) {
     vmConfig_ = LoadVmConfig();
     SetBrowserPassThrough(vmConfig_.browserPassThrough);
     SetBrowserDebugLog(vmConfig_.browserDebugLog);
+    SetFileShareConfig(vmConfig_.fileShare);
+    Logf("SETTINGS fileShare enabled=%d recycle=%d debug=%d roots=%zu",
+         vmConfig_.fileShare.enabled ? 1 : 0, vmConfig_.fileShare.recycleBin ? 1 : 0,
+         vmConfig_.fileShare.debugLog ? 1 : 0, BuildShareRoots(vmConfig_.fileShare).size());
     SetLogEnabled(vmConfig_.logEnabled);
     if (LogEnabled()) EnsureDir(LogDir());
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
@@ -557,11 +565,13 @@ bool Engine::Start(HWND ui) {
 }
 
 void Engine::Stop() {
-    if (stop_.exchange(true)) return;
+    if (stop_.load()) return;
     /* Break any in-flight 90s Agent LIST/accept before joining the worker:
      * GUI close must exit promptly while leaving QEMU untouched. */
     agent_.RequestStop();
+    /* 先入队 Shutdown 再置 stop_：保证 worker 一定能看到 Shutdown 任务并执行退出卸载。 */
     Enqueue(TaskKind::Shutdown);
+    stop_.store(true);
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();
     if (wakeWatch_.joinable()) wakeWatch_.join();
@@ -694,7 +704,10 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
              n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0,
              n.densityK, n.fontScaleK, n.eCores, n.workingSetTrim ? 1 : 0, n.smartIdleSec, n.zramPct,
              n.logEnabled ? 1 : 0, n.browserPassThrough ? 1 : 0, n.browserDebugLog ? 1 : 0);
-    Enqueue(TaskKind::SetVmConfig, buf);
+    std::string fspayload = buf;
+    fspayload += "|";
+    fspayload += FileShareConfigToJson(n.fileShare).dump();
+    Enqueue(TaskKind::SetVmConfig, fspayload);
 }
 
 void Engine::SetHostDpi(int dpi) {
@@ -1022,17 +1035,37 @@ void Engine::MaybeSyncGuestWallTime() {
     }
 }
 
+/* 文件共享 p0fsd：对 5 个预设挂载点逐项 `--unmount`（清残留 / 退出链路恢复本地目录）。
+ * 在 init mount namespace 里 umount2(MNT_DETACH)，失败忽略；超时短不阻塞退出。 */
+static void ShareFsdUnmountAll(SerialConsole& serial, const std::string& su, int timeoutMs) {
+    std::string paths;
+    for (size_t i = 0; i < SharePresetCount(); ++i) {
+        if (!paths.empty()) paths += " ";
+        paths += SharePresetAt(i).guestPath;
+    }
+    std::string script = "if [ -x /data/local/tmp/p0fsd ]; then for p in " + paths +
+                         "; do /data/local/tmp/p0fsd --unmount \\$p >/dev/null 2>&1; done; "
+                         "for pid in \\$(pidof p0fsd 2>/dev/null); do kill -9 \\$pid >/dev/null 2>&1; done; fi; true";
+    serial.Run(su + " sh -c \"" + script + "\"", timeoutMs, false, 0);
+}
+
 void Engine::WorkerLoop() {
     LogLine("WORKER start");
-    while (!stop_) {
-        if (!vmPaused_) {
-            MaybeRunScheduledDropCache();
-            MaybeMemoryPolicyTriggers();
-            /* MaybeMemoryPolicyTriggers 可能在无窗口回收完成后刚把 VM 暂停，
-             * 不能让本轮紧接着的 data resize 再对 paused guest 发串口命令。 */
-            if (!vmPaused_) MaybeResizeData();
+    /* 注意：不能写 while(!stop_)。Engine::Stop() 先置 stop_ 再 Enqueue(Shutdown)，
+     * 那样队列里的 Shutdown 任务永远得不到执行，p0fsd 挂载就不会在退出时撤掉。
+     * 现在 stop_ 只用来停止后台对账/定时工作；退出靠处理到 Shutdown 任务 break。 */
+    for (;;) {
+        const bool stoppingNow = stop_.load();
+        if (!stoppingNow) {
+            if (!vmPaused_) {
+                MaybeRunScheduledDropCache();
+                MaybeMemoryPolicyTriggers();
+                /* MaybeMemoryPolicyTriggers 可能在无窗口回收完成后刚把 VM 暂停，
+                 * 不能让本轮紧接着的 data resize 再对 paused guest 发串口命令。 */
+                if (!vmPaused_) MaybeResizeData();
+            }
+            DetectHostWake();
         }
-        DetectHostWake();
         Task t{TaskKind::Reconcile, ""};
         bool got = false;
         {
@@ -1046,13 +1079,21 @@ void Engine::WorkerLoop() {
             }
         }
         if (got) {
-            if (t.kind == TaskKind::Shutdown) break;
+            if (t.kind == TaskKind::Shutdown) {
+                /* 退出链路：撤掉 p0fsd 挂载，恢复 guest 本地目录（串口不可达就留给下次 attach 的 --unmount）。 */
+                if (ready_ && serial_.alive()) {
+                    LogLine("SHARE fsd unmount on exit");
+                    ShareFsdUnmountAll(serial_, SuPrefix(), 3000);
+                }
+                break;
+            }
             try {
                 Handle(t);
             } catch (const std::exception& e) {
                 Logf("WORKER exception: %s", e.what());
             }
         } else {
+            if (stoppingNow) break;
             if (ready_ && startupDone_ && rotWatchUntilMs_ && !vmPaused_) PollRotationWatch();
             if (startupDone_ && instState_ == InstanceState::Stopped && qemuPid_ == 0 &&
                 NowMs() - lastAttachTryMs_ >= 5000) {
@@ -1177,7 +1218,7 @@ void Engine::Handle(const Task& t) {
             if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
             break;
         case TaskKind::StopInstance:
-            StopQemu(t.arg.empty() ? "user" : t.arg.c_str(), 15000);
+            StopQemu(t.arg.empty() ? "user" : t.arg.c_str(), 10000);
             {
                 std::lock_guard<std::mutex> lk(exitMu_);
                 exitStopDone_ = true;
@@ -1218,6 +1259,13 @@ void Engine::Handle(const Task& t) {
                 if (got >= 15) n.logEnabled = lg != 0;
                 if (got >= 16) n.browserPassThrough = bp != 0;
                 if (got >= 17) n.browserDebugLog = bd != 0;
+                /* 第 18 段（'|' 之后）是 fileShare JSON；缺省保留当前值 */
+                size_t bar = t.arg.find('|');
+                if (bar != std::string::npos) {
+                    Json fsj;
+                    if (Json::parse(t.arg.substr(bar + 1), fsj) && fsj.isObj())
+                        n.fileShare = FileShareConfigFromJson(fsj);
+                }
             } else {
                 n = GetVmConfig();
             }
@@ -1245,6 +1293,9 @@ void Engine::Handle(const Task& t) {
             StoreVmConfig(n);
             SetBrowserPassThrough(n.browserPassThrough);
             SetBrowserDebugLog(n.browserDebugLog);
+            SetFileShareConfig(n.fileShare);
+            Logf("SETTINGS fileShare enabled=%d recycle=%d debug=%d roots=%zu", n.fileShare.enabled ? 1 : 0,
+                 n.fileShare.recycleBin ? 1 : 0, n.fileShare.debugLog ? 1 : 0, BuildShareRoots(n.fileShare).size());
             if (n.logEnabled) {
                 SetLogEnabled(true);
                 EnsureDir(LogDir());
@@ -1282,6 +1333,9 @@ void Engine::Handle(const Task& t) {
             break;
         case TaskKind::BrowserProvision:
             BrowserProvision(t.arg);
+            break;
+        case TaskKind::ShareProvision:
+            ShareProvision(t.arg);
             break;
         case TaskKind::InstallApk:
             if (vmPaused_ && !ResumeVm("install-apk")) {
@@ -1465,6 +1519,7 @@ bool Engine::SpawnLauncher() {
 }
 
 bool Engine::ColdBoot() {
+    localeAttempted_ = false;  /* 新实例：允许按 host 语言重新对齐一次 guest */
     if (!SpawnLauncher()) return false;
     int port = EnvInt("P0MGR_SERIAL_PORT", 7002);
     int bootTimeout = EnvInt("P0MGR_BOOT_TIMEOUT_SEC", 240);
@@ -1962,7 +2017,15 @@ static std::string RunGuestBlock(SerialConsole& serial, const std::string& su, c
                          " >/data/local/tmp/p0_browser.out 2>&1; rc=$?; echo '__P0_BROWSER_''BEGIN__'; "
                          "cat /data/local/tmp/p0_browser.out; echo ''; echo '__P0_BROWSER_''END__'; "
                          "echo '__P0_BROWSER_''RC__'${rc}'__'";
-    std::string raw = serial.Run(su + " sh -c \"" + script + "\"", timeoutMs, false, 0);
+    /* 外层串口 shell 会对双引号内的 $ / ` / \ / " 做一次展开：整段脚本转义后再交给 `su 0 sh -c "..."`，
+     * 否则 $d / ${rc} 等会在外层被提前展开成空串（曾导致 share.json 写入假成功）。 */
+    std::string esc;
+    esc.reserve(script.size() + 32);
+    for (char c : script) {
+        if (c == '"' || c == '\\' || c == '$' || c == '`') esc += '\\';
+        esc += c;
+    }
+    std::string raw = serial.Run(su + " sh -c \"" + esc + "\"", timeoutMs, false, 0);
     int rc = -1;
     std::string body;
     bool inBlock = false;
@@ -2095,6 +2158,468 @@ void Engine::BrowserProvision(const std::string& opIn) {
         browserComp_.lastOp = op;
         browserComp_.lastResult = result;
         browserComp_.atMs = NowMs();
+    }
+    if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
+}
+
+std::wstring Engine::ResolveHostFilesApk() const {
+    auto pick = [](const std::wstring& p) -> std::wstring {
+        return (!p.empty() && FileExists(p)) ? p : std::wstring();
+    };
+    const char* env = getenv("P0MGR_HOSTFILES_APK");
+    if (env && *env) {
+        std::wstring w = Utf8ToWide(env);
+        if (FileExists(w)) return w;
+    }
+    std::wstring exe = ExeDir();
+    std::wstring p = pick(exe + L"\\hostfiles.apk");
+    if (!p.empty()) return p;
+    p = pick(exe + L"\\..\\tools\\hostfiles.apk");
+    if (!p.empty()) return p;
+    /* F 实验区布局：output\p0\p0mgr\bin\x64 -> output\p0\hostfiles\hostfiles.apk */
+    p = pick(exe + L"\\..\\..\\..\\hostfiles\\hostfiles.apk");
+    if (!p.empty()) return p;
+    std::wstring root = FindPortableRoot();
+    if (!root.empty()) {
+        p = pick(root + L"\\tools\\hostfiles.apk");
+        if (!p.empty()) return p;
+    }
+    return L"";
+}
+
+std::wstring Engine::ResolveP0Fsd(const std::string& arch) const {
+    auto pick = [](const std::wstring& p) -> std::wstring {
+        return (!p.empty() && FileExists(p)) ? p : std::wstring();
+    };
+    const std::wstring name = (arch == "arm64") ? L"p0fsd-arm64" : L"p0fsd-x64";
+    const char* env = (arch == "arm64") ? getenv("P0MGR_P0FSD_ARM64") : getenv("P0MGR_P0FSD_X64");
+    if (env && *env) {
+        std::wstring w = Utf8ToWide(env);
+        if (FileExists(w)) return w;
+    }
+    const char* envAny = getenv("P0MGR_P0FSD");
+    if (envAny && *envAny) {
+        std::wstring w = Utf8ToWide(envAny);
+        if (FileExists(w)) return w;
+    }
+    std::wstring exe = ExeDir();
+    std::wstring p = pick(exe + L"\\" + name);
+    if (!p.empty()) return p;
+    p = pick(exe + L"\\..\\tools\\" + name);
+    if (!p.empty()) return p;
+    /* F 实验区布局：output\p0\p0mgr\bin\x64 -> output\p0\p0fsd\p0fsd-x64 */
+    p = pick(exe + L"\\..\\..\\..\\p0fsd\\" + name);
+    if (!p.empty()) return p;
+    std::wstring root = FindPortableRoot();
+    if (!root.empty()) {
+        p = pick(root + L"\\tools\\" + name);
+        if (!p.empty()) return p;
+    }
+    return L"";
+}
+
+/* 精简 MD5：校验 guest 侧 p0fsd 与本地一致，避免"大小相同但内容坏"误判为已推送。 */
+static std::string Md5HexBytes(const unsigned char* msg, size_t len) {
+    static const uint32_t k[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+    static const uint32_t r[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                                   5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                                   4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                                   6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    uint32_t h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476;
+    size_t newLen = ((len + 8) / 64 + 1) * 64;
+    std::vector<unsigned char> buf(newLen, 0);
+    if (len) memcpy(buf.data(), msg, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; ++i) buf[newLen - 8 + i] = (unsigned char)(bits >> (8 * i));
+    for (size_t off = 0; off < newLen; off += 64) {
+        uint32_t w[16];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t)buf[off + 4 * i] | ((uint32_t)buf[off + 4 * i + 1] << 8) |
+                   ((uint32_t)buf[off + 4 * i + 2] << 16) | ((uint32_t)buf[off + 4 * i + 3] << 24);
+        uint32_t a = h0, b = h1, c = h2, d = h3;
+        for (int i = 0; i < 64; ++i) {
+            uint32_t f, g;
+            if (i < 16) {
+                f = (b & c) | (~b & d);
+                g = i;
+            } else if (i < 32) {
+                f = (d & b) | (~d & c);
+                g = (5 * i + 1) & 15;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                g = (3 * i + 5) & 15;
+            } else {
+                f = c ^ (b | ~d);
+                g = (7 * i) & 15;
+            }
+            uint32_t tmp = d;
+            d = c;
+            c = b;
+            uint32_t x = a + f + k[i] + w[g];
+            b = b + ((x << r[i]) | (x >> (32 - r[i])));
+            a = tmp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+    }
+    unsigned char out[16];
+    uint32_t hs[4] = {h0, h1, h2, h3};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) out[4 * i + j] = (unsigned char)(hs[i] >> (8 * j));
+    static const char* hex = "0123456789abcdef";
+    std::string s;
+    s.reserve(32);
+    for (int i = 0; i < 16; ++i) {
+        s.push_back(hex[out[i] >> 4]);
+        s.push_back(hex[out[i] & 15]);
+    }
+    return s;
+}
+
+static bool Md5HexFile(const std::wstring& path, std::string& outHex) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+    std::vector<unsigned char> data;
+    unsigned char tmp[65536];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) data.insert(data.end(), tmp, tmp + n);
+    fclose(f);
+    outHex = Md5HexBytes(data.empty() ? (const unsigned char*)"" : data.data(), data.size());
+    return true;
+}
+
+/* 经 18091/nc 把宿主文件推给 guest（一次整文件；用于 p0fsd 二进制）。返回推送且大小校验通过。 */
+static bool PushFileByNc(SerialConsole& serial, const std::wstring& localW, const std::string& guestPath, int port,
+                         int timeoutMs) {
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, localW.c_str(), L"rb") != 0 || !fp) return false;
+    _fseeki64(fp, 0, SEEK_END);
+    long long fsize = _ftelli64(fp);
+    _fseeki64(fp, 0, SEEK_SET);
+    if (fsize <= 0) {
+        fclose(fp);
+        return false;
+    }
+    NetInit();
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == INVALID_SOCKET) {
+        fclose(fp);
+        return false;
+    }
+    BOOL reuse = TRUE;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((u_short)port);
+    if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(srv, 1) != 0) {
+        closesocket(srv);
+        fclose(fp);
+        return false;
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<long long> sent{0};
+    std::thread xfer([&] {
+        uint64_t deadline = NowMs() + (uint64_t)timeoutMs;
+        SOCKET c = INVALID_SOCKET;
+        while (!stop.load() && NowMs() < deadline) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(srv, &rd);
+            timeval tv{0, 200000};
+            int n = select(0, &rd, nullptr, nullptr, &tv);
+            if (n > 0 && FD_ISSET(srv, &rd)) {
+                c = accept(srv, nullptr, nullptr);
+                break;
+            }
+        }
+        if (c == INVALID_SOCKET) return;
+        std::vector<char> buf(64 * 1024);
+        long long total = 0;
+        for (;;) {
+            size_t got = fread(buf.data(), 1, buf.size(), fp);
+            if (got == 0) break;
+            if (!SendAll(c, buf.data(), got)) break;
+            total += (long long)got;
+        }
+        shutdown(c, SD_SEND);
+        char drain[1024];
+        DWORD tvMs = 1500;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tvMs, sizeof(tvMs));
+        while (recv(c, drain, sizeof(drain), 0) > 0) {
+        }
+        closesocket(c);
+        sent.store(total);
+    });
+    std::string ncCmd = "rm -f " + guestPath + "; nc 10.0.2.2 " + std::to_string(port) + " > " + guestPath;
+    serial.Run(ncCmd, timeoutMs, false, 0);
+    stop.store(true);
+    if (xfer.joinable()) xfer.join();
+    closesocket(srv);
+    fclose(fp);
+    if (sent.load() != fsize) {
+        Logf("SHARE push sent=%lld/%lld path=%s", sent.load(), fsize, guestPath.c_str());
+        return false;
+    }
+    long long guestSize = -1;
+    std::string szOut = serial.Run(BuildMarkedSizeCmd("wc -c < " + guestPath), 15000, true, 0);
+    if (!ParseMarkedSize(szOut, guestSize) || guestSize != fsize) {
+        Logf("SHARE push verify fail host=%lld guest=%lld path=%s", fsize, guestSize, guestPath.c_str());
+        return false;
+    }
+    Logf("SHARE push ok path=%s bytes=%lld", guestPath.c_str(), fsize);
+    return true;
+}
+
+void Engine::PostShareProvision(const std::string& op) { Enqueue(TaskKind::ShareProvision, op.empty() ? "query" : op); }
+
+FileCompanionSnapshot Engine::GetFileCompanion() {
+    std::lock_guard<std::mutex> g(mu_);
+    return fileComp_;
+}
+
+/* 文件共享配套组件（com.p0.hostfiles）：确保 APK 已装 + 把 {v,host,port,token} 写进
+ * guest 的 app 私有文件 share.json（chown app uid, chmod 600）。复用 RunGuestBlock。 */
+void Engine::ShareProvision(const std::string& opIn) {
+    std::string op = opIn.empty() ? "query" : opIn;
+    if (!ready_ || !serial_.alive()) {
+        Logf("SHARE provision op=%s skipped (not ready)", op.c_str());
+        return;
+    }
+    const std::string su = SuPrefix();
+    auto installedNow = [&]() {
+        std::string pmOut = RunGuestBlock(serial_, su, "pm path com.p0.hostfiles", 10000, nullptr);
+        return pmOut.find("package:") != std::string::npos;
+    };
+    bool installed = installedNow();
+    std::string result;
+    if (!installed && (op == "auto" || op == "install")) {
+        std::wstring apk = ResolveHostFilesApk();
+        if (!apk.empty()) {
+            Logf("SHARE provision install apk=%ls", apk.c_str());
+            InstallApk(WideToUtf8(apk));
+            installed = installedNow();
+            if (!installed) result = "install_failed";
+        } else {
+            result = "apk_missing";
+        }
+    }
+    bool cfgWritten = false;
+    if (installed) {
+        Json j = Json::Obj();
+        j.set("v", Json::Num(1));
+        j.set("host", Json::Str("10.0.2.2"));
+        j.set("port", Json::Num(EnvInt("P0MGR_FILES_PORT", 17007)));
+        j.set("token", Json::Str(ShareToken()));
+        std::string content = j.dump();  // 仅数字/字母/{}":,，可直接放进单引号
+        std::string inner =
+            "d=/data/data/com.p0.hostfiles/files; mkdir -p $d && printf '%s' '" + content +
+            "' > $d/share.json && u=$(stat -c %u /data/data/com.p0.hostfiles) && chown $u $d $d/share.json && "
+            "chmod 600 $d/share.json";
+        int rc = -1;
+        RunGuestBlock(serial_, su, inner, 15000, &rc);
+        cfgWritten = (rc == 0);
+        if (result.empty()) result = cfgWritten ? "ok" : "cfg_fail";
+    } else if (result.empty()) {
+        result = "apk_missing";
+    }
+    if (installed) {
+        /* F8：MANAGE_EXTERNAL_STORAGE 授权（APK 清单已声明该权限；授权后 Files"所有文件"视图可见本 provider 根） */
+        std::string aout = Trim(RunGuestBlock(
+            serial_, su,
+            "appops set com.p0.hostfiles MANAGE_EXTERNAL_STORAGE allow; "
+            "appops get com.p0.hostfiles MANAGE_EXTERNAL_STORAGE",
+            10000, nullptr));
+        Logf("SHARE appops out=[%s]", aout.c_str());
+    }
+    /* ---- Phase 3：p0fsd（guest root 用户态 FUSE）—— 推二进制 + 按启用预设挂/卸 + 探针验证 ----
+     * 仅当已启用且配置写入成功时执行；无 root 环境降级为 fsdResult=no_root（SAF 仍可用）。 */
+    bool fsdPushed = false;
+    std::string fsdArch, fsdResult;
+    std::vector<std::string> fsdMounted, fsdFailed;
+    if (installed && cfgWritten) {
+        std::string archOut = Trim(RunGuestBlock(serial_, su, "uname -m", 8000, nullptr));
+        if (archOut.find("aarch64") != std::string::npos) fsdArch = "arm64";
+        else if (archOut.find("x86_64") != std::string::npos) fsdArch = "x64";
+        if (fsdArch.empty()) {
+            fsdResult = "arch_unknown";
+            Logf("SHARE fsd arch unknown out=[%s]", archOut.c_str());
+        } else {
+            int rootRc = -1;
+            std::string uidOut = Trim(RunGuestBlock(serial_, su, "id -u", 8000, &rootRc));
+            if (rootRc != 0 || uidOut != "0") {
+                fsdResult = "no_root";
+                Logf("SHARE fsd no root rc=%d uid=[%s]", rootRc, uidOut.c_str());
+            } else {
+                std::wstring bin = ResolveP0Fsd(fsdArch);
+                if (bin.empty()) {
+                    fsdResult = "binary_missing";
+                } else {
+                    const std::string remote = "/data/local/tmp/p0fsd";
+                    long long localSize = 0;
+                    {
+                        FILE* f = nullptr;
+                        if (_wfopen_s(&f, bin.c_str(), L"rb") == 0 && f) {
+                            _fseeki64(f, 0, SEEK_END);
+                            localSize = _ftelli64(f);
+                            fclose(f);
+                        }
+                    }
+                    long long guestSize = -1;
+                    std::string szOut = serial_.Run(BuildMarkedSizeCmd("wc -c < " + remote), 15000, true, 0);
+                    bool same = ParseMarkedSize(szOut, guestSize) && localSize > 0 && guestSize == localSize;
+                    if (same) {
+                        /* 大小相同还不够：比对 md5，防止早先传输损坏的文件被永久跳过 */
+                        std::string localMd5;
+                        std::string gmd5 = Trim(RunGuestBlock(serial_, su, "md5sum " + remote, 15000, nullptr));
+                        if (!Md5HexFile(bin, localMd5) || localMd5.empty() || gmd5.size() < 32 ||
+                            _stricmp(gmd5.substr(0, 32).c_str(), localMd5.c_str()) != 0) {
+                            Logf("SHARE fsd md5 mismatch local=%s guest=[%s] -> repush", localMd5.c_str(),
+                                 gmd5.substr(0, 40).c_str());
+                            same = false;
+                        }
+                    }
+                    bool pushedOk = same;
+                    if (!same) {
+                        pushedOk = PushFileByNc(serial_, bin, remote, 18091, 60000);
+                        fsdPushed = pushedOk;
+                        if (pushedOk) {
+                            RunGuestBlock(serial_, su, "chmod 755 " + remote, 8000, nullptr);
+                            std::string localMd5;
+                            std::string gmd5 = Trim(RunGuestBlock(serial_, su, "md5sum " + remote, 15000, nullptr));
+                            if (!Md5HexFile(bin, localMd5) || gmd5.size() < 32 ||
+                                _stricmp(gmd5.substr(0, 32).c_str(), localMd5.c_str()) != 0) {
+                                Logf("SHARE fsd post-push md5 mismatch guest=[%s]", gmd5.substr(0, 40).c_str());
+                                pushedOk = false;
+                            }
+                        }
+                    }
+                    if (!pushedOk) {
+                        fsdResult = "push_failed";
+                    } else {
+                        /* 清所有预设残留（幂等），再按当前启用项挂载 */
+                        ShareFsdUnmountAll(serial_, su, 12000);
+                        const FileShareConfig cfgNow = GetFileShareConfig();
+                        const std::vector<ShareRoot> roots = BuildShareRoots(cfgNow);
+                        const int fport = EnvInt("P0MGR_FILES_PORT", 17007);
+                        const std::string token = ShareToken();
+                        for (size_t i = 0; i < SharePresetCount(); ++i) {
+                            const SharePresetInfo& pi = SharePresetAt(i);
+                            const ShareRoot* rPtr = nullptr;
+                            for (const auto& cand : roots)
+                                if (cand.id == pi.id) {
+                                    rPtr = &cand;
+                                    break;
+                                }
+                            if (!rPtr) continue;  // 未启用 → 不碰该 guestPath（本地目录原样）
+                            std::string start = std::string("mkdir -p ") + pi.guestPath + "; setsid " + remote +
+                                                " --host 10.0.2.2 --port " + std::to_string(fport) + " --token " + token +
+                                                " --root " + pi.id + " --mount " + pi.guestPath +
+                                                " > /data/local/tmp/p0fsd-" + pi.id + ".log 2>&1 < /dev/null &";
+                            RunGuestBlock(serial_, su, start, 8000, nullptr);
+                            /* 健康检查：宿主写探针文件 → guest 经 /storage 读回比对 → 删除探针 */
+                            bool ok = false;
+                            std::wstring probeHost = rPtr->hostPath + L"\\.__p0fs_probe__";
+                            std::string expect = std::string("p0fs-ok:") + pi.id;
+                            HANDLE hf = CreateFileW(probeHost.c_str(), GENERIC_WRITE,
+                                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            if (hf != INVALID_HANDLE_VALUE) {
+                                DWORD wr = 0;
+                                WriteFile(hf, expect.data(), (DWORD)expect.size(), &wr, nullptr);
+                                CloseHandle(hf);
+                                std::string gpath = pi.guestPath;
+                                const std::string kBase = "/data/media/0/";
+                                size_t pos = gpath.find(kBase);
+                                std::string view = "/storage/emulated/0/" + (pos == 0 ? gpath.substr(kBase.size()) : gpath);
+                                for (int attempt = 0; attempt < 6 && !ok; ++attempt) {
+                                    Sleep(250);
+                                    std::string got = Trim(RunGuestBlock(
+                                        serial_, su, "cat " + view + "/.__p0fs_probe__ 2>/dev/null", 8000, nullptr));
+                                    if (got == expect) ok = true;
+                                }
+                                DeleteFileW(probeHost.c_str());
+                            }
+                            if (ok) {
+                                fsdMounted.push_back(pi.id);
+                                Logf("SHARE fsd mount ok=1 root=%s path=%s", pi.id, pi.guestPath);
+                            } else {
+                                fsdFailed.push_back(pi.id);
+                                Logf("SHARE fsd mount ok=0 verify root=%s path=%s", pi.id, pi.guestPath);
+                            }
+                        }
+                        if (fsdFailed.empty()) {
+                            fsdResult = "ok";
+                        } else {
+                            fsdResult = fsdMounted.empty() ? "mount_failed" : "partial";
+                        }
+                        /* MediaStore 索引：对已挂载目录顶层条目触发一次 scan_file（watch 未启用前的兜底；
+                         * Files/SAF 直列不依赖它）。每个已挂载根最多 60 条，异常忽略。
+                         * 注意：必须分小批发送。串口是内核 ttyS0（n_tty 行缓冲 4096B），单条命令
+                         * 超过几千字节就会被截断/丢字符，shell 停在未闭合引号里，后续所有串口
+                         * 命令全部超时（app 启动走串口 am start，表现为“什么 app 都打不开”）。
+                         * 这里每条命令控制在 ~1000B 以内。 */
+                        for (const auto& id : fsdMounted) {
+                            for (size_t i = 0; i < SharePresetCount(); ++i) {
+                                if (id != SharePresetAt(i).id) continue;
+                                std::string gpath = SharePresetAt(i).guestPath;
+                                std::string dir = "/storage/emulated/0/" + gpath.substr(strlen("/data/media/0/"));
+                                std::string ls = Trim(RunGuestBlock(
+                                    serial_, su, "ls -1 " + dir + " 2>/dev/null | head -12", 8000, nullptr));
+                                std::string chunk;
+                                int cnt = 0;
+                                auto flush = [&]() {
+                                    if (chunk.empty()) return;
+                                    RunGuestBlock(serial_, su, chunk, 6000, nullptr);
+                                    chunk.clear();
+                                };
+                                for (const auto& nm : SplitLines(ls)) {
+                                    std::string name = Trim(nm);
+                                    if (name.empty() || name == ".__p0fs_probe__") continue;
+                                    std::string p = dir + "/" + name;
+                                    std::string item =
+                                        "content call --uri content://media --method scan_file --arg '" + p + "'";
+                                    if (!chunk.empty() && chunk.size() + item.size() + 2 > 800) flush();
+                                    if (!chunk.empty()) chunk += "; ";
+                                    chunk += item;
+                                    if (++cnt >= 12) break;
+                                }
+                                flush();
+                                if (cnt > 0) Logf("SHARE fsd scan root=%s files=%d", id.c_str(), cnt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Logf("SHARE provision op=%s apk=%d cfg=%d result=%s arch=%s fsd=%s pushed=%d mounted=%zu failed=%zu", op.c_str(),
+         installed ? 1 : 0, cfgWritten ? 1 : 0, result.c_str(), fsdArch.c_str(), fsdResult.c_str(), fsdPushed ? 1 : 0,
+         fsdMounted.size(), fsdFailed.size());
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        fileComp_.checked = true;
+        fileComp_.apkInstalled = installed;
+        fileComp_.cfgWritten = cfgWritten;
+        fileComp_.lastOp = op;
+        fileComp_.lastResult = result;
+        fileComp_.fsdPushed = fsdPushed;
+        fileComp_.fsdArch = fsdArch;
+        fileComp_.fsdResult = fsdResult;
+        fileComp_.fsdMounted = fsdMounted;
+        fileComp_.fsdFailed = fsdFailed;
+        fileComp_.atMs = NowMs();
     }
     if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
@@ -2330,14 +2855,15 @@ bool Engine::StopInstanceAndWait(int timeoutMs, const char* reason, bool forceOn
     return true;
 }
 
-void Engine::ShutdownForHostExit(int timeoutMs) {
+bool Engine::ShutdownForHostExit(int timeoutMs) {
     Logf("HOST_EXIT graceful stop begin timeout=%dms ready=%d state=%d", timeoutMs, ready_ ? 1 : 0,
          (int)instState_);
     if (!StopInstanceAndWait(timeoutMs, "host-exit", true)) {
         LogLine("HOST_EXIT stop failed");
-        return;
+        return false;
     }
     LogLine("HOST_EXIT graceful stop finished");
+    return true;
 }
 
 /* Free-window / fixed-orientation mode (see docs\待做\P0-自由窗口可调大小-工单.md):
@@ -2417,6 +2943,244 @@ bool Engine::EnsureCompatFill(const std::string& pkg) {
     Logf("COMPAT_FILL pkg=%s ok=%d out=[%s]", pkg.c_str(), err ? 0 : 1, out.c_str());
     if (!err) compatApplied_.insert(pkg);
     return !err;
+}
+
+/* ---------- guest 默认语言跟随 Windows 显示语言（2026-12-25） ----------
+ * 目标：默认让 guest 系统语言与 Windows 显示语言一致（中文 Windows → zh-CN）。
+ * 机制：API 36 的系统语言以 Settings.System.system_locales 为准、persist.sys.locale 做兼容，
+ *       两者仅在启动时读取；因此首次/宿主语言变化时经 root shell 写入两者并重启一次 zygote
+ *       （软重启 framework，不重启内核/QEMU），之后 userdata 持久化，后续启动零开销。
+ * 状态：/data/local/tmp/p0-locale 记录上次已对齐的宿主语言；用户在 guest 内手动改语言
+ *       或宿主语言未变化时不再强制覆盖（只有宿主语言变化/首次才会重新对齐）。
+ * 开关：P0MGR_GUEST_LOCALE=host（默认，跟随 Windows）；off/0 禁用；或指定如 zh-CN。 */
+static std::string HostGuestLocaleTag() {
+    std::string env = Trim(EnvStr("P0MGR_GUEST_LOCALE", "host"));
+    std::string low = LowerAscii(env);
+    if (low == "off" || low == "0" || low == "none" || low == "disable") return std::string();
+    if (low.empty() || low == "host" || low == "auto") {
+        wchar_t buf[LOCALE_NAME_MAX_LENGTH] = {};
+        LANGID lang = GetUserDefaultUILanguage();
+        LCID lcid = MAKELCID(lang, SORT_DEFAULT);
+        int n = LCIDToLocaleName(lcid, buf, LOCALE_NAME_MAX_LENGTH, 0);
+        if (n <= 0) n = GetUserDefaultLocaleName(buf, LOCALE_NAME_MAX_LENGTH);
+        if (n <= 0) return std::string();
+        env = WideToUtf8(buf);
+    }
+    std::string out;
+    for (char c : env) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')
+            out.push_back(c);
+        else if (c == '_')
+            out.push_back('-');
+        if (out.size() >= 32) break;
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out;
+}
+
+/* 归一化为 "语言[-地区]"：忽略大小写/下划线/脚本子标签/en-US,zh-CN 只取首选。 */
+static std::string NormalizeLocaleTag(const std::string& raw) {
+    std::string s = Trim(raw);
+    if (s.empty() || s == "null") return std::string();
+    size_t comma = s.find(',');
+    if (comma != std::string::npos) s = s.substr(0, comma);
+    s = LowerAscii(s);
+    for (char& c : s)
+        if (c == '_') c = '-';
+    std::string lang, region;
+    size_t p = 0;
+    while (p <= s.size()) {
+        size_t q = s.find('-', p);
+        std::string part = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (lang.empty())
+            lang = part;
+        else if (region.empty() && part.size() == 2)
+            region = part;
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    if (lang.empty()) return std::string();
+    return region.empty() ? lang : lang + "-" + region;
+}
+
+static std::string LocaleMarkerValue(const std::string& out, const char* key) {
+    const size_t klen = strlen(key);
+    for (const auto& l : SplitLines(out)) {
+        std::string t = Trim(l);
+        /* 只认行首标记：串口会回显整条命令行（里面也含 "echo P0LOC_..." 字面量），
+         * 若用子串匹配会把回显行误当结果；真实输出行以 marker 开头。 */
+        if (t.rfind(key, 0) != 0) continue;
+        std::string v = Trim(t.substr(klen));
+        /* 启动期 ttyS0 可能混入内核/init 日志（同一行尾部拼接），取首个 token 截断。 */
+        size_t sp = v.find_first_of(" \t\r");
+        if (sp != std::string::npos) v = v.substr(0, sp);
+        return v;
+    }
+    return std::string();
+}
+
+bool Engine::EnsureGuestLocale() {
+    if (!serial_.alive()) return false;
+    const std::string want = HostGuestLocaleTag();
+    if (want.empty()) {
+        Logf("LOCALE skip reason=disabled_by_env");
+        return true;
+    }
+    const std::string su = SuPrefix();
+    {
+        /* Attach 可能落在仍处于启动中的实例上（Startup 收养已有 QEMU）：framework 未起时
+         * settings/zygote 都不可用，先确认 boot_completed=1 再动，避免 boot 中途重启 zygote。 */
+        std::string bv = serial_.Run("getprop sys.boot_completed", 5000, false, 0);
+        bool booted = false;
+        for (const auto& l : SplitLines(bv))
+            if (Trim(l) == "1") {
+                booted = true;
+                break;
+            }
+        if (!booted) {
+            Logf("LOCALE skip reason=guest_booting");
+            return false;
+        }
+    }
+    const std::string probe = serial_.Run(
+        su + " sh -c \"exec 0</dev/null 2>/dev/null; echo 1 > /proc/sys/kernel/printk 2>/dev/null; "
+             "echo P0LOC_S=$(settings get system system_locales); "
+             "echo P0LOC_P=$(getprop persist.sys.locale); "
+             "echo P0LOC_R=$(getprop ro.product.locale); "
+             "echo P0LOC_M=$(cat /data/local/tmp/p0-locale 2>/dev/null)\"",
+        10000, true, 0);
+    std::string sVal = LocaleMarkerValue(probe, "P0LOC_S=");
+    std::string pVal = LocaleMarkerValue(probe, "P0LOC_P=");
+    std::string rVal = LocaleMarkerValue(probe, "P0LOC_R=");
+    std::string mVal = LocaleMarkerValue(probe, "P0LOC_M=");
+    if (sVal.empty() && pVal.empty() && rVal.empty() && mVal.empty()) {
+        Logf("LOCALE skip reason=probe_failed out=[%s]", probe.substr(0, 200).c_str());
+        return false;
+    }
+    auto valid = [](const std::string& v) { return !v.empty() && v != "null"; };
+    const std::string eff = valid(sVal) ? sVal : (valid(pVal) ? pVal : rVal);
+    const std::string nwant = NormalizeLocaleTag(want);
+    if (NormalizeLocaleTag(mVal) == nwant) {
+        Logf("LOCALE skip host=%s guest=%s marker=%s (already aligned earlier)", want.c_str(),
+             eff.c_str(), mVal.c_str());
+        return true;
+    }
+    if (NormalizeLocaleTag(eff) == nwant) {
+        serial_.Run(su + " sh -c \"mkdir -p /data/local/tmp; echo " + want +
+                        " > /data/local/tmp/p0-locale\"",
+                    5000, false, 0);
+        Logf("LOCALE skip host=%s guest=%s (already aligned, marker written)", want.c_str(), eff.c_str());
+        return true;
+    }
+    if (localeAttempted_) {
+        Logf("LOCALE skip host=%s guest=%s (apply already attempted for this instance)", want.c_str(),
+             eff.c_str());
+        return false;
+    }
+    localeAttempted_ = true;
+    const uint64_t t0 = NowMs();
+    Logf("LOCALE apply host=%s guest_before=[%s] settings=[%s] persist=[%s] ro=[%s]", want.c_str(),
+         eff.c_str(), sVal.c_str(), pVal.c_str(), rVal.c_str());
+    /* 1) 写入 Settings.System.system_locales（API 33+ 权威来源）与 persist.sys.locale（兼容/早期读取） */
+    std::string setOut = serial_.Run(
+        su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; "
+             "settings put system system_locales " + want + "; "
+             "setprop persist.sys.locale " + want + "; "
+             "echo P0LOCSET\"",
+        12000, false, 0);
+    std::string rb = serial_.Run(
+        su + " sh -c \"exec 0</dev/null 2>/dev/null; echo 1 > /proc/sys/kernel/printk 2>/dev/null; "
+             "echo P0LOC2_S=$(settings get system system_locales); "
+             "echo P0LOC2_P=$(getprop persist.sys.locale)\"",
+        8000, true, 0);
+    std::string s2 = LocaleMarkerValue(rb, "P0LOC2_S=");
+    std::string p2 = LocaleMarkerValue(rb, "P0LOC2_P=");
+    Logf("LOCALE set readback settings=[%s] persist=[%s] setOut=[%s]", s2.c_str(), p2.c_str(),
+         setOut.substr(0, 120).c_str());
+    if (NormalizeLocaleTag(p2) != nwant) {
+        /* setprop 被 SELinux/property_service 拒绝时的兜底：直接写持久属性文件，init 下次启动读取 */
+        serial_.Run(
+            su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; "
+                 "mkdir -p /data/property; printf '%s' " + want +
+                 " > /data/property/persist.sys.locale; "
+                 "chown system system /data/property/persist.sys.locale; "
+                 "chmod 600 /data/property/persist.sys.locale; "
+                 "restorecon /data/property/persist.sys.locale 2>/dev/null; true\"",
+            8000, false, 0);
+        Logf("LOCALE persist fallback file write done (prop=[%s])", p2.c_str());
+    }
+    if (NormalizeLocaleTag(s2) != nwant)
+        Logf("LOCALE warn settings readback=[%s] want=%s (continuing)", s2.c_str(), want.c_str());
+    /* 2) 记录旧 system_server pid，soft-restart zygote 让 framework 以新语言启动 */
+    std::string oldPidOut = serial_.Run("pidof system_server", 5000, true, 0);
+    std::string oldPid;
+    for (const auto& l : SplitLines(oldPidOut)) {
+        std::string t = Trim(l);
+        if (t.empty()) continue;
+        bool digits = true;
+        for (char c : t)
+            if (!isdigit((unsigned char)c)) digits = false;
+        if (digits) {
+            oldPid = t;
+            break;
+        }
+    }
+    std::string rs = serial_.Run(
+        su + " sh -c \"exec 0</dev/null >/dev/null 2>&1; setprop ctl.restart zygote; echo P0LOCRST\"",
+        8000, false, 0);
+    Logf("LOCALE restart request old_system_server=[%s] out=[%s]", oldPid.c_str(), rs.substr(0, 120).c_str());
+    /* 3) 等待新 system_server 起来且 settings/persist 已可读为目标语言 */
+    const uint64_t deadline = NowMs() + 90000;
+    bool ready = false;
+    std::string lastS, lastP, lastPid, lastLauncher;
+    while (NowMs() < deadline && !stop_) {
+        Sleep(1200);
+        std::string w = serial_.Run(
+            su + " sh -c \"exec 0</dev/null 2>/dev/null; echo 1 > /proc/sys/kernel/printk 2>/dev/null; "
+                 "echo P0LOCW_P=$(getprop persist.sys.locale); "
+                 "echo P0LOCW_S=$(settings get system system_locales); "
+                 "echo P0LOCW_PID=$(pidof system_server); "
+                 "echo P0LOCW_L=$(pidof com.android.launcher3)\"",
+            8000, false, 0);
+        lastP = LocaleMarkerValue(w, "P0LOCW_P=");
+        lastS = LocaleMarkerValue(w, "P0LOCW_S=");
+        lastPid = LocaleMarkerValue(w, "P0LOCW_PID=");
+        lastLauncher = LocaleMarkerValue(w, "P0LOCW_L=");
+        bool newServer = !lastPid.empty() && lastPid != oldPid && lastPid.find(' ') == std::string::npos;
+        std::string effNow = (lastS != "" && lastS != "null") ? lastS : lastP;
+        if (newServer && NormalizeLocaleTag(effNow) == nwant) {
+            ready = true;
+            break;
+        }
+    }
+    /* 框架已起：最多再等 25s 让 launcher 重新起来（不达标只记日志，不阻塞 attach） */
+    if (ready && lastLauncher.empty()) {
+        const uint64_t ldeadline = NowMs() + 25000;
+        while (NowMs() < ldeadline && !stop_) {
+            Sleep(1000);
+            std::string lp = serial_.Run("pidof com.android.launcher3", 5000, false, 0);
+            for (const auto& l : SplitLines(lp)) {
+                std::string t = Trim(l);
+                bool digits = !t.empty();
+                for (char c : t)
+                    if (!isdigit((unsigned char)c)) digits = false;
+                if (digits) {
+                    lastLauncher = t;
+                    break;
+                }
+            }
+            if (!lastLauncher.empty()) break;
+        }
+    }
+    if (ready) {
+        serial_.Run(su + " sh -c \"mkdir -p /data/local/tmp; echo " + want +
+                        " > /data/local/tmp/p0-locale\"",
+                    5000, false, 0);
+    }
+    Logf("LOCALE restart wait=%s elapsed_ms=%llu system_server=[%s] launcher=[%s] settings=[%s] persist=[%s] host=%s",
+         ready ? "OK" : "TIMEOUT", (unsigned long long)(NowMs() - t0), lastPid.c_str(), lastLauncher.c_str(),
+         lastS.c_str(), lastP.c_str(), want.c_str());
+    return ready;
 }
 
 bool Engine::AttachAll() {
@@ -2596,6 +3360,10 @@ bool Engine::AttachAll() {
             if (!ethControl) Sleep(200);
         }
     }
+    /* guest 语言默认跟随 Windows 显示语言：已对齐时只多一次轻量查询；首次/语言变化时
+     * 写 system_locales + persist.sys.locale 并重启一次 zygote（放在 agent/helper 之前，
+     * 避免 zygote 重启打断刚建立的 helper/agent 连接）。 */
+    EnsureGuestLocale();
     /* Open the agent listener and send LIST as early as possible: the guest
      * agent dials in on its own 5s schedule, so overlapping the wait with all
      * remaining serial/network attach work removes ~1-3s from GUI_READY. */
@@ -2780,6 +3548,7 @@ bool Engine::AttachAll() {
     ApplyAllDisplayDensities("attach");
     /* 浏览器直通配套：attach 完成后检查 APK 与默认浏览器角色（mock 测试不跑，避免污染串口断言） */
     if (!EnvFlag("P0MGR_TEST") && BrowserPassThrough()) Enqueue(TaskKind::BrowserProvision, "auto");
+        if (!EnvFlag("P0MGR_TEST") && GetFileShareConfig().enabled) Enqueue(TaskKind::ShareProvision, "auto");
     Logf("GUI_READY apps=%zu", Apps().size());
     if (ui_) PostMessageW(ui_, WM_P0_READY, 0, 0);
     return true;
@@ -3691,6 +4460,7 @@ static bool IsTransientTopPkg(const std::string& pkg) {
         /* P0 浏览器直通代理：透明无界面 Activity，点链接时短暂成为顶屏，
          * 用户关闭链接直通后也可能落到系统选择器；一律沿用当前窗口，不换窗/不判退。 */
         "com.p0.hostbrowser",
+            "com.p0.hostfiles",
         "com.android.printspooler",
         "com.android.providers.media.module",
         "com.google.android.providers.media.module",

@@ -18,23 +18,24 @@ The project is currently in **usable beta stage**: the core startup, graphics, w
 
 Legend: ✅ Implemented and tested　◐ Implemented, partial path verified　Not tested　Planned　— Not applicable
 
-| Platform / GPU | Hybrid CPU mapping | Idle reclaim & pause | 120 Hz presentation | WGL → GLES | Vulkan acceleration | Zero-copy GPU | Freeform windows (≤3) | Direct IME input | KernelSU | WoA support | Fast adaptation for any GSI (planned) | Open in Windows browser (planned) | File system sharing (planned) | GLES/Vulkan improvements (planned) |
+| Platform / GPU | Hybrid CPU mapping | Idle reclaim & pause | 120 Hz presentation | WGL → GLES | Vulkan acceleration | Zero-copy GPU | Freeform windows (≤3) | Direct IME input | KernelSU | WoA support | Fast adaptation for any GSI (planned) | Open in Windows browser (planned) | File system sharing | GLES/Vulkan improvements (planned) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
-| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
-| x64 + Intel | ✅ | ✅ | ✅ | Not tested | Not tested | Not tested | ✅ | ✅ | ✅ | — | Planned | Planned | Planned | Planned |
-| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | Not tested | ✅ (GL path) | ✅ | ✅ | ✅ | ✅ (Vulkan not tested) | Planned | Planned | Planned | Planned |
+| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | ✅ | ✅ (same-dir mount) | Planned |
+| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Planned | ✅ | ✅ (same-dir mount) | Planned |
+| x64 + Intel | ✅ | ✅ | ✅ | Not tested | Not tested | Not tested | ✅ | ✅ | ✅ | — | Planned | ✅ | Not tested | Planned |
+| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | Not tested | ✅ (GL path) | ✅ | ✅ | ✅ | ✅ (Vulkan not tested) | Planned | Not tested | Not tested | Planned |
 
 Notes:
 
 - x64 NVIDIA and AMD have both been tested; AMD results are basically consistent with NVIDIA.
 - Intel integrated graphics have not yet been separately tested for WGL → GLES, Vulkan, or the zero-copy GPU path; other x64 capabilities are provided by the same x64 mainline.
 - ARM64 8cx Gen 3 supports the GL zero-copy path and 120 Hz presentation; Vulkan acceleration has not yet been tested.
-- Planned features have not been implemented yet: fast adaptation for any GSI, opening links in the Windows browser, file system sharing, and further GLES optimization plus broader Vulkan coverage.
+- File system sharing: by default the host Downloads folder and the guest `/sdcard/Download` are the same directory (bidirectional, real-time, MediaStore-indexed), via the p0mgr host file service (127.0.0.1:17007), the SAF provider `com.p0.hostfiles` and the root FUSE daemon `p0fsd` (mounted at `/data/media/0/Download`). Other presets (Documents/Pictures/Music/Videos) and one custom folder can be enabled in the manager (off by default, SAF only). Root is required; verified on x64, not yet tested on ARM64.
+- Planned features have not been implemented yet: fast adaptation for any GSI, and further GLES optimization plus broader Vulkan coverage.
 
 ## Quick Start
 
-1. Download the release package for your architecture from Releases (`WSArebuild-V1.0.0beta-x64.zip` or `WSArebuild-V1.0.0beta-arm64.zip`).
+1. Download the release package for your architecture from Releases (`WSArebuild-V0.5.1-x64.zip` or `WSArebuild-V0.5.1-arm64.zip`).
 2. Extract the whole archive to a **writable** directory (for example `D:\WSArebuild`; do not use a read-only location).
 3. Run `WSArebuildSetup.exe` (or `install.cmd`) from the extracted root. The setup program will:
    - check Windows Hypervisor Platform / WHPX, WGL (OpenGL), and Vulkan;

@@ -11,6 +11,7 @@
 #include "catalog.h"
 #include "common.h"
 #include "engine.h"
+#include "files.h"
 #include "ipc.h"
 #include "json.h"
 #include "shortcut.h"
@@ -112,7 +113,11 @@ int RunGuiMode(HINSTANCE inst, const std::wstring& pipeName) {
     /* Browser pass-through listener (127.0.0.1:17006, guest dials 10.0.2.2).
      * Independent from the Engine worker; survives tray hide like the rest. */
     p0::StartBrowserBridge();
+    /* File sharing service (127.0.0.1:17007, guest dials 10.0.2.2). Roots/开关由
+     * Engine 加载 settings.json 后经 SetFileShareConfig 热更新。 */
+    p0::StartFileService();
     int rc = p0::RunGui(inst, &eng);
+    p0::StopFileService();
     p0::StopBrowserBridge();
     if (mtx) CloseHandle(mtx);
     return rc;

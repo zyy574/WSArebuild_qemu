@@ -261,6 +261,8 @@ def base_env(cold=False):
         # 浏览器直通桥：测试端口 + dryrun（不真的拉起 Windows 浏览器）
         'P0MGR_BROWSER_PORT': str(BROWSER_PORT),
         'P0MGR_BROWSER_DRYRUN': '1',
+        # 文件共享 FileService：测试端口，避免占用默认 17007
+        'P0MGR_FILES_PORT': '17108',
     })
     if cold:
         e['P0MGR_FORCE_COLD'] = '1'

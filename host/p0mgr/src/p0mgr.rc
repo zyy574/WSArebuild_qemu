@@ -2,6 +2,10 @@
 
 1 RT_MANIFEST "p0mgr.manifest"
 
+// 管理器占位图标（测试用蓝底白色 "A"，源 tools/gen_mock_icons.py 的 Alpha 图标）；
+// 嵌入 exe 资源，资源管理器/任务栏/托盘统一使用，避免回退到系统默认或被应用快捷方式图标影响。
+101 ICON "p0mgr.ico"
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 1,0,0,0
 PRODUCTVERSION 1,0,0,0

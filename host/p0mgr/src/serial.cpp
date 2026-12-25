@@ -126,6 +126,12 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
         std::string wrapped = "{ " + Trim(cmd) +
                               " ; } </dev/null >/data/local/tmp/m1.out 2>&1; cat /data/local/tmp/m1.out "
                               "2>/dev/null; echo " + SplitTailEcho() + "\r\n";
+        /* ttyS0 行缓冲只有 ~4096B：超长单行会被截断，shell 停在未闭合引号里，整条串口控制
+         * 通道卡死（后续所有命令超时）。宁可拒绝也不要发出去把控制台弄死。 */
+        if (wrapped.size() > 3000) {
+            Logf("SERIAL cmd too long len=%zu refused cmd_head=[%.80s]", wrapped.size(), cmd.c_str());
+            return "";
+        }
         SOCKET s = conn_.raw();
         if (!SendAll(s, wrapped.data(), wrapped.size())) {
             Logf("SERIAL send failed cmd=%s", cmd.c_str());
@@ -188,6 +194,11 @@ std::string SerialConsole::Run(const std::string& cmd, int timeoutMs, bool retry
             return out;
         }
         Logf("SERIAL timeout cmd=[%s] err=%s attempt=%d", cmd.c_str(), hit ? "0" : "timeout", attempt + 1);
+        /* 超时后发 Ctrl-C 打断可能仍在执行/续行的命令，让 shell 回到提示符，
+         * 避免一次超时把后续所有命令永久卡死。 */
+        const char* intr = "\x03\r\n";
+        SendAll(conn_.raw(), intr, 2);
+        Sleep(80);
     }
     return "";
 }

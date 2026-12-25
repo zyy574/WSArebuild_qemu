@@ -69,7 +69,7 @@ $commonFlags = @('/nologo', '/std:c++20', '/EHsc', '/MT', '/O2', '/W3', '/utf-8'
 $winLibs = 'kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib ' +
 'comdlg32.lib ws2_32.lib uuid.lib d3d11.lib dxgi.lib d3dcompiler.lib windowscodecs.lib psapi.lib'
 
-$uiSrc = @('common.cpp', 'json.cpp', 'ipc.cpp', 'serial.cpp', 'ctl.cpp', 'agent.cpp', 'amhelper.cpp', 'browser.cpp', 'catalog.cpp',
+$uiSrc = @('common.cpp', 'json.cpp', 'ipc.cpp', 'serial.cpp', 'ctl.cpp', 'agent.cpp', 'amhelper.cpp', 'browser.cpp', 'files.cpp', 'catalog.cpp',
     'shortcut.cpp', 'launcher.cpp', 'engine.cpp', 'ui.cpp', 'main.cpp') | ForEach-Object { Join-Path $src $_ }
 $imguiSrc = @((Join-Path $imguiDir 'imgui.cpp'), (Join-Path $imguiDir 'imgui_draw.cpp'),
     (Join-Path $imguiDir 'imgui_tables.cpp'), (Join-Path $imguiDir 'imgui_widgets.cpp'),

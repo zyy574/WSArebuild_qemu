@@ -18,6 +18,7 @@
 #include "amhelper.h"
 #include "catalog.h"
 #include "ctl.h"
+#include "files.h"
 #include "serial.h"
 
 namespace p0 {
@@ -67,6 +68,8 @@ struct VmConfig {
     // P0-浏览器内链直通：应用内 http/https 链接交给 Windows 默认浏览器（默认开，立即生效）
     bool browserPassThrough = true;
     bool browserDebugLog = false;   // 日志记录完整 URL（默认脱敏查询串）
+    // P0-文件系统共享：宿主文件服务 + 预设/自定义共享目录（默认仅「下载」开/rw）
+    FileShareConfig fileShare = DefaultFileShareConfig();
 };
 
 // QEMU 实例状态（管理器本体冷启不拉实例；仅起 APP（快捷方式/GUI 打开）或按“启动实例”时拉起）
@@ -118,6 +121,21 @@ struct BrowserCompanionSnapshot {
     uint64_t atMs = 0;
 };
 
+struct FileCompanionSnapshot {
+    bool checked = false;
+    bool apkInstalled = false;
+    bool cfgWritten = false;
+    std::string lastOp;      // auto / install / query / apply
+    std::string lastResult;  // ok / apk_missing / cfg_fail / skipped ...
+    /* p0fsd（guest root 用户态 FUSE 挂载）结果 */
+    bool fsdPushed = false;
+    std::string fsdArch;                   // x64 / arm64
+    std::string fsdResult;                 // ok / partial / mount_failed / no_root / binary_missing / push_failed / arch_unknown
+    std::vector<std::string> fsdMounted;   // 已验证挂载的 root id
+    std::vector<std::string> fsdFailed;    // 挂载验证失败的 root id
+    uint64_t atMs = 0;
+};
+
 // UI 通知消息
 #define WM_P0_REFRESH (WM_APP + 11)
 #define WM_P0_READY (WM_APP + 12)
@@ -138,7 +156,8 @@ public:
     void PostStartInstance();
     void PostStopInstance();
     void PostRestartInstance();
-    void ShutdownForHostExit(int timeoutMs);  /* graceful guest poweroff on Windows shutdown/logoff only (not GUI close) */
+    bool ShutdownForHostExit(int timeoutMs);  /* graceful guest poweroff on Windows shutdown/logoff only (not GUI close) */
+    void ClearExiting() { exiting_.store(false); }  /* host-exit was canceled: allow relaunch */
     bool StopInstanceAndWait(int timeoutMs, const char* reason, bool forceOnTimeout);
     bool HasRunningInstance();                /* 供托盘“彻底退出”确认：受管实例或本机 QEMU 存在即 true */
     void PostSetFreezeMask(bool on);   /* task 1: freeze presentation switch (persist + push to QEMU) */
@@ -152,6 +171,10 @@ public:
     void PostBrowserProvision(const std::string& op = "query"); /* query/add/remove ROLE_BROWSER + apk status */
     BrowserCompanionSnapshot GetBrowserCompanion();             /* UI 只读快照 */
     std::wstring ResolveBrowserApk() const;                     /* 打包/开发布局下 hostbrowser.apk 路径（空=未找到） */
+    void PostShareProvision(const std::string& op = "query");   /* 文件共享组件 com.p0.hostfiles：查询/安装/写配置 */
+    FileCompanionSnapshot GetFileCompanion();                   /* UI 只读快照 */
+    std::wstring ResolveHostFilesApk() const;                   /* hostfiles.apk 路径（空=未找到） */
+    std::wstring ResolveP0Fsd(const std::string& arch) const;  /* p0fsd-x64 / p0fsd-arm64 路径（空=未找到） */
     std::wstring ConsumeInfo();       /* worker -> UI toast/info text (cleared on read) */
 
     // --- UI 查询（加锁拷贝） ---
@@ -167,7 +190,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, ApplyDensity, Shutdown, BrowserProvision };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, ApplyDensity, Shutdown, BrowserProvision, ShareProvision };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -195,6 +218,7 @@ private:
     void DrainPendingLoading();
     void InstallApk(const std::string& pathUtf8);
     void BrowserProvision(const std::string& op);
+    void ShareProvision(const std::string& op);
     bool ScanTops(std::map<int, std::string>& tops, bool force = true); /* §40: force=false may reuse a <600ms cache */
     void SyncRotation(int disp); /* portrait app: push guest display rotation to QEMU (host maps it) */
     void PollRotationWatch();    /* fast post-launch rotation poll (cold start may rotate late) */
@@ -259,6 +283,7 @@ private:
     void ActivateApp(const std::string& pkg);
     bool EnsureCompatFill(const std::string& pkg); /* fixed-orientation pool: enable OVERRIDE_ANY_ORIENTATION_TO_USER before start */
     void ApplyFixedOrientation();                  /* attach: set-ignore-orientation-request true on pool displays */
+    bool EnsureGuestLocale();                      /* attach: align guest language with Windows host UI language (default) */
     /* 跨应用跳转：窗口不搬家，只搬 task（原窗口保留原应用，新应用去自己的窗口）。 */
     bool SwitchKeepOwner(int disp, const std::string& owner, const std::string& topPkg,
                          std::set<int>& skipExit);
@@ -302,6 +327,7 @@ private:
     std::atomic<bool> restarting_{false};  /* UI: restart = stop then start in flight -> "正在重启" + spinner */
     std::atomic<uint64_t> stopWatchdogSeq_{0}; /* invalidates old stop watchdog threads */
     bool freshColdBoot_ = false;           /* worker-only: current AttachAll follows a cold boot */
+    bool localeAttempted_ = false;         /* worker-only: 本次实例已尝试对齐 guest 语言（避免失败时反复重启 zygote） */
     std::atomic<bool> freezeMask_{true};  /* 默认勾选：true = 固定遮罩（不抓帧），false = 实时帧 */
     VmConfig vmConfig_;                    /* worker 写入/UI 拷贝；内存/CPU 下次冷启生效，模式/超时即时生效 */
     uint64_t idleSinceMs_ = 0;             /* worker-only: 首个“无任何应用窗口”的时刻；0=尚未进入空闲 */
@@ -375,6 +401,7 @@ std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display pow
     std::wstring lastError_;
     InstallSnapshot install_;   // 安装流程当前状态（受 mu_ 保护）
     BrowserCompanionSnapshot browserComp_;  // 浏览器直通配套组件状态（受 mu_ 保护）
+    FileCompanionSnapshot fileComp_;        // 文件共享配套组件状态（受 mu_ 保护）
     std::vector<CtlWindow> wins_;
     int rr_ = 0;  // 空闲屏轮转
 

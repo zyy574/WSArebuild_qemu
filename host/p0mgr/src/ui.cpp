@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -71,6 +72,13 @@ UINT g_taskbarCreatedMsg = 0;
 NOTIFYICONDATAW g_nid{};
 std::wstring g_trayTip;
 std::thread g_exitStopThread;
+// 宿主注销/关机（WM_QUERYENDSESSION）标准流程：先用 ShutdownBlockReason 阻塞系统，
+// 后台线程优雅停止实例，完成后销毁阻塞原因让系统自动继续；不阻塞窗口过程。
+bool g_hostExitBlocking = false;   // ShutdownBlockReasonCreate 已持有
+bool g_hostExitStopping = false;   // host-exit 后台停止线程在跑
+bool g_hostExitDone = false;       // host-exit 停止已完成（成功/失败）
+std::thread g_hostExitThread;
+const UINT_PTR kHostExitCancelTimer = 1;  // 释放阻塞 5s 后仍未收到 WM_ENDSESSION → 视为取消
 enum { ID_TRAY_OPEN = 1, ID_TRAY_EXIT = 2 };
 
 // 按需渲染：仅在输入/状态变化/动画期间出帧，空闲时不占 GPU。
@@ -1420,6 +1428,47 @@ void RenderHome() {
     ImGui::PopStyleVar();
 }
 
+// ---------------- 文件共享辅助（选项页「文件共享」段） ----------------
+static bool SameSharePreset(const SharePresetCfg& a, const SharePresetCfg& b) {
+    return a.enabled == b.enabled && a.mode == b.mode;
+}
+static bool SameFileShare(const FileShareConfig& a, const FileShareConfig& b) {
+    return a.enabled == b.enabled && a.recycleBin == b.recycleBin && a.debugLog == b.debugLog &&
+           SameSharePreset(a.downloads, b.downloads) && SameSharePreset(a.documents, b.documents) &&
+           SameSharePreset(a.pictures, b.pictures) && SameSharePreset(a.music, b.music) &&
+           SameSharePreset(a.videos, b.videos) && a.custom.enabled == b.custom.enabled &&
+           a.custom.name == b.custom.name && a.custom.hostPath == b.custom.hostPath &&
+           a.custom.mode == b.custom.mode;
+}
+
+static std::string g_sharePickMsg;
+static std::string g_sharePickReject;
+
+// 选择自定义共享目录：只允许用户目录下的子目录；盘符根/用户目录根/其上级直接拒绝
+static void PickShareFolder(std::string& hostPathOut, std::string& nameOut) {
+    g_sharePickReject.clear();
+    BROWSEINFOW bi{};
+    bi.hwndOwner = GetActiveWindow();
+    bi.lpszTitle = L"选择要共享给 Android 的文件夹（不能选盘符根或用户目录本身）";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t buf[MAX_PATH * 4] = {0};
+    bool ok = SHGetPathFromIDListW(pidl, buf) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok || !buf[0]) return;
+    std::wstring w = buf;
+    if (!ShareValidateCustomDir(w)) {
+        g_sharePickReject = "不能共享盘符根、用户目录根或其上级目录，请选择用户目录下的子目录。";
+        return;
+    }
+    hostPathOut = WideToUtf8(w);
+    if (nameOut.empty()) {
+        size_t p = hostPathOut.find_last_of("\\/");
+        nameOut = (p == std::string::npos) ? hostPathOut : hostPathOut.substr(p + 1);
+    }
+}
+
 // ---------------- 选项 ----------------
 void RenderOptions() {
     const float s = g_scale;
@@ -1448,6 +1497,7 @@ void RenderOptions() {
         bool browserDebug = false;  // 浏览器日志记录完整 URL
         float densityK = 0.65f;
         float fontScaleK = 1.05f;
+        FileShareConfig fileCfg;
     };
     static OptionsDraft d;
     auto reloadFromEngine = [&]() {
@@ -1469,6 +1519,7 @@ void RenderOptions() {
         d.logEnabled = c.logEnabled;
         d.browserPass = c.browserPassThrough;
         d.browserDebug = c.browserDebugLog;
+        d.fileCfg = c.fileShare;
         d.densityK = (float)c.densityK;
         d.fontScaleK = (float)c.fontScaleK;
         d.loaded = true;
@@ -1488,6 +1539,7 @@ void RenderOptions() {
                  d.workSet != c.workingSetTrim ||
                  d.vulkan != c.vulkanEnabled || d.logEnabled != c.logEnabled ||
                  d.browserPass != c.browserPassThrough || d.browserDebug != c.browserDebugLog ||
+                 !SameFileShare(d.fileCfg, c.fileShare) ||
                  fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
                  fabsf(d.fontScaleK - (float)c.fontScaleK) > 0.0005f);
     }
@@ -1749,6 +1801,112 @@ void RenderOptions() {
     ImGui::Spacing();
     ImGui::Separator();
 
+    // 文件共享（P0-文件系统共享）：Android 访问 Windows 用户目录
+    SectionHeader("文件共享（Android 访问 Windows 用户目录）");
+    {
+        ImGui::Checkbox("启用文件共享", &d.fileCfg.enabled);
+        DimWrapped("通过宿主文件服务（127.0.0.1:17007）与 guest 组件 com.p0.hostfiles 提供；"
+                   "打开某项即作为系统文件选择器的根（SAF），「下载」还会把宿主 Downloads 直接映射为设备 /sdcard/Download。");
+        ImGui::BeginDisabled(!d.fileCfg.enabled);
+        SharePresetCfg* pcfg[5] = {&d.fileCfg.downloads, &d.fileCfg.documents, &d.fileCfg.pictures, &d.fileCfg.music,
+                                   &d.fileCfg.videos};
+        for (size_t i = 0; i < SharePresetCount(); ++i) {
+            const SharePresetInfo& info = SharePresetAt(i);
+            ImGui::PushID((int)i);
+            ImGui::Checkbox("##fsOn", &pcfg[i]->enabled);
+            ImGui::SameLine(0, 8 * s);
+            ImGui::TextUnformatted(info.name);
+            ImGui::SameLine(0, 12 * s);
+            std::wstring hp = ResolveSharePresetPath(i);
+            ImGui::TextDisabled("%s", WideToUtf8(hp).c_str());
+            ImGui::SameLine(0, 12 * s);
+            bool rw = pcfg[i]->mode == "rw";
+            ImGui::SetNextItemWidth(90 * s);
+            if (ImGui::BeginCombo("##fsMode", rw ? "读写" : "只读")) {
+                if (ImGui::Selectable("只读", !rw)) pcfg[i]->mode = "ro";
+                if (ImGui::Selectable("读写", rw)) pcfg[i]->mode = "rw";
+                ImGui::EndCombo();
+            }
+            if (i == 0) {
+                DimWrapped("同目录共享：设备 /sdcard/Download 即此文件夹（双向：设备下载落在 Windows 下载，反之亦然）。");
+            }
+            ImGui::PopID();
+        }
+        ImGui::Spacing();
+        ImGui::Checkbox("自定义目录", &d.fileCfg.custom.enabled);
+        ImGui::SameLine(0, 8 * s);
+        char nameBuf[128] = {0};
+        strncpy_s(nameBuf, sizeof(nameBuf), d.fileCfg.custom.name.c_str(), _TRUNCATE);
+        ImGui::SetNextItemWidth(160 * s);
+        if (ImGui::InputText("##fsCustomName", nameBuf, sizeof(nameBuf))) d.fileCfg.custom.name = nameBuf;
+        ImGui::SameLine(0, 8 * s);
+        DimWrapped(d.fileCfg.custom.hostPath.empty() ? std::string("（未选择）") : d.fileCfg.custom.hostPath);
+        ImGui::SameLine(0, 8 * s);
+        if (ImGui::Button("选择文件夹…", ImVec2(110 * s, 0))) {
+            PickShareFolder(d.fileCfg.custom.hostPath, d.fileCfg.custom.name);
+        }
+        ImGui::SameLine(0, 8 * s);
+        bool crw = d.fileCfg.custom.mode == "rw";
+        ImGui::SetNextItemWidth(90 * s);
+        if (ImGui::BeginCombo("##fsCustomMode", crw ? "读写" : "只读")) {
+            if (ImGui::Selectable("只读", !crw)) d.fileCfg.custom.mode = "ro";
+            if (ImGui::Selectable("读写", crw)) d.fileCfg.custom.mode = "rw";
+            ImGui::EndCombo();
+        }
+        if (!g_sharePickReject.empty()) DimWrapped("已拒绝：" + g_sharePickReject);
+        DimWrapped("自定义目录只出现在系统文件选择器里（不映射到 /sdcard），不能选盘符根或用户目录本身。");
+        ImGui::Spacing();
+        ImGui::Checkbox("删除走 Windows 回收站", &d.fileCfg.recycleBin);
+        ImGui::SameLine(0, 16 * s);
+        ImGui::Checkbox("日志记录完整路径", &d.fileCfg.debugLog);
+        ImGui::Spacing();
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
+            FileCompanionSnapshot fc = g_eng->GetFileCompanion();
+            if (!fc.checked) {
+                DimWrapped("组件状态：尚未检查（实例就绪后会自动检测；也可点“重新检查状态”）。");
+            } else {
+                DimWrapped(std::string("组件 APK（com.p0.hostfiles）：") + (fc.apkInstalled ? "已安装" : "未安装") +
+                           "；配置：" + (fc.cfgWritten ? "已写入" : "未写入") + "；最近操作 " + fc.lastOp + " → " +
+                           fc.lastResult);
+                /* 同目录挂载（p0fsd）：逐项挂载/验证结果 */
+                std::string fsdLine;
+                const std::string& fr = fc.fsdResult;
+                if (fr.empty()) {
+                    fsdLine = "同目录挂载（p0fsd）：未执行";
+                } else if (fr == "ok") {
+                    fsdLine = "同目录挂载（p0fsd）：已挂载 ";
+                    for (size_t i = 0; i < fc.fsdMounted.size(); ++i) {
+                        if (i) fsdLine += "、";
+                        fsdLine += fc.fsdMounted[i];
+                    }
+                } else if (fr == "no_root") {
+                    fsdLine = "同目录挂载（p0fsd）：guest 无 root，未挂载（仅 SAF 可用）";
+                } else if (fr == "binary_missing") {
+                    fsdLine = "同目录挂载（p0fsd）：未找到 p0fsd 二进制文件";
+                } else if (fr == "push_failed") {
+                    fsdLine = "同目录挂载（p0fsd）：二进制推送失败";
+                } else if (fr == "partial") {
+                    fsdLine = "同目录挂载（p0fsd）：部分成功（已挂载 " + std::to_string(fc.fsdMounted.size()) +
+                              " 项，失败 " + std::to_string(fc.fsdFailed.size()) + " 项）";
+                } else {
+                    fsdLine = "同目录挂载（p0fsd）：失败（" + fr + "）";
+                }
+                if (!fc.fsdArch.empty()) fsdLine += "（架构 " + fc.fsdArch + "）";
+                DimWrapped(fsdLine);
+            }
+            const std::wstring hapk = g_eng->ResolveHostFilesApk();
+            if (!hapk.empty()) DimWrapped("组件 APK：" + WideToUtf8(hapk));
+            if (ImGui::Button("重新检查状态", ImVec2(120 * s, 30 * s))) g_eng->PostShareProvision("query");
+            ImGui::SameLine(0, 8 * s);
+            if (ImGui::Button("安装 / 更新并写配置", ImVec2(170 * s, 30 * s))) g_eng->PostShareProvision("apply");
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
     // 数据目录
     SectionHeader("数据目录");
     {
@@ -1825,6 +1983,7 @@ void RenderOptions() {
             c.logEnabled = d.logEnabled;
             c.browserPassThrough = d.browserPass;
             c.browserDebugLog = d.browserDebug;
+            c.fileShare = d.fileCfg;
             c.densityK = densityK;
             c.fontScaleK = fontScaleK;
             const VmConfig old = g_eng->GetVmConfig();
@@ -2471,7 +2630,7 @@ void RestoreMainWindow() {
     UpdateTrayStatusTip();
 }
 
-void HideToTray() {
+void HideToTray(const char* reason = nullptr) {
     if (!g_hwnd || g_windowHidden) return;
     g_windowHidden = true;
     ShowWindow(g_hwnd, SW_HIDE);
@@ -2479,7 +2638,7 @@ void HideToTray() {
     UpdateTrayStatusTip();
     /* Closing the manager must NOT stop the QEMU instance: keep worker and
      * self-pipe running while only the main window is hidden. */
-    LogLine("TRAY hide main window (instance left running)");
+    Logf("TRAY hide main window (%s)", (reason && reason[0]) ? reason : "instance left running");
 }
 
 void BeginTrayExit();
@@ -2546,6 +2705,24 @@ void BeginTrayExit() {
             if (hwnd) PostMessageW(hwnd, WM_P0_EXIT_STOP_DONE, ok ? 1 : 0, 0);
         });
     }
+}
+
+// 宿主注销/关机：后台线程优雅停止实例（串口 guest poweroff → QMP quit → 强杀兜底）。
+// 返回后由 WM_P0_HOST_EXIT_DONE 销毁阻塞原因，让 Windows 自动重发 WM_QUERYENDSESSION。
+void StartHostExitStop() {
+    if (g_hostExitStopping || g_hostExitDone) return;
+    if (!g_eng || !g_eng->HasRunningInstance()) {
+        g_hostExitDone = true;
+        return;
+    }
+    g_hostExitStopping = true;
+    LogLine("HOST_EXIT async stop start");
+    Engine* eng = g_eng;
+    HWND hwnd = g_hwnd;
+    g_hostExitThread = std::thread([eng, hwnd] {
+        const bool ok = eng && eng->ShutdownForHostExit(25000);
+        if (hwnd) PostMessageW(hwnd, WM_P0_HOST_EXIT_DONE, ok ? 1 : 0, 0);
+    });
 }
 
 // ---------------- 窗口过程 ----------------
@@ -2692,21 +2869,80 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        case WM_QUERYENDSESSION:
+        case WM_P0_HOST_EXIT_DONE: {
+            if (g_hostExitThread.joinable()) g_hostExitThread.join();
+            g_hostExitStopping = false;
+            g_hostExitDone = true;
+            Logf("HOST_EXIT async stop done ok=%d blocked=%d", (int)(w != 0), g_hostExitBlocking ? 1 : 0);
+            if (g_hostExitBlocking) {
+                ShutdownBlockReasonDestroy(h);
+                g_hostExitBlocking = false;
+                LogLine("HOST_EXIT block released; waiting for session end");
+                SetTimer(h, kHostExitCancelTimer, 5000, nullptr);
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (w == kHostExitCancelTimer) {
+                KillTimer(h, kHostExitCancelTimer);
+                if (g_hostExitDone && !g_exitRequested) {
+                    LogLine("HOST_EXIT session end canceled; re-enable relaunch");
+                    g_hostExitDone = false;
+                    if (g_eng) g_eng->ClearExiting();
+                }
+                return 0;
+            }
+            break;
+        case WM_QUERYENDSESSION: {
             Logf("UI WM_QUERYENDSESSION lparam=0x%llx", (unsigned long long)l);
-            if (g_eng) g_eng->ShutdownForHostExit(12000);
-            return TRUE;
+            if (g_hostExitDone) return TRUE;
+            if (!g_eng || !g_eng->HasRunningInstance()) {
+                g_hostExitDone = true;
+                return TRUE;
+            }
+            /* 标准做法：注册阻塞原因并返回 FALSE（不阻塞窗口过程），后台线程优雅停实例，
+             * 完成后 WM_P0_HOST_EXIT_DONE 里 ShutdownBlockReasonDestroy，系统会自动继续结束会话。 */
+            if (!g_hostExitBlocking) {
+                BOOL blk = ShutdownBlockReasonCreate(h, L"正在关闭 Android 实例，请稍候…");
+                g_hostExitBlocking = true;
+                Logf("HOST_EXIT block shutdown reason_create=%d", (int)blk);
+            }
+            StartHostExitStop();
+            return FALSE;
+        }
         case WM_ENDSESSION:
             Logf("UI WM_ENDSESSION ending=%d", (int)w);
             if (w) {
                 g_exitRequested = true;
                 g_exitWaitingStop = false;
+                if (g_hostExitBlocking) {
+                    ShutdownBlockReasonDestroy(h);
+                    g_hostExitBlocking = false;
+                }
+                KillTimer(h, kHostExitCancelTimer);
                 TrayRemove();
+                if (g_hostExitThread.joinable()) g_hostExitThread.join();
                 if (g_exitStopThread.joinable()) g_exitStopThread.join();
-                if (g_eng) g_eng->ShutdownForHostExit(12000);
+                /* 兜底：若未走过 WM_QUERYENDSESSION 阻塞流程，给一次短超时优雅停止 */
+                if (g_eng && g_eng->HasRunningInstance()) g_eng->ShutdownForHostExit(4000);
+                DestroyWindow(h);
+            } else {
+                if (g_hostExitBlocking) {
+                    ShutdownBlockReasonDestroy(h);
+                    g_hostExitBlocking = false;
+                }
+                KillTimer(h, kHostExitCancelTimer);
+                g_hostExitDone = false;
+                if (g_eng) g_eng->ClearExiting();
+                LogLine("HOST_EXIT session end canceled; block released");
             }
             return 0;
         case WM_DESTROY:
+            if (g_hostExitBlocking) {
+                ShutdownBlockReasonDestroy(h);
+                g_hostExitBlocking = false;
+            }
+            KillTimer(h, kHostExitCancelTimer);
             LogLine("UI WM_DESTROY (main window)");
             TrayRemove();
             g_touch = TouchState{};
@@ -2758,6 +2994,17 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     g_eng = eng;
     g_testMode = EnvFlag("P0MGR_TEST");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    /* 固定任务栏身份，避免 Explorer 拿快捷方式/其它进程的图标混用 */
+    SetCurrentProcessExplicitAppUserModelID(L"P0.WSArebuild.Manager");
+
+    /* 管理器图标：优先用 exe 内嵌图标资源（p0mgr.rc ID 101），失败才回退系统默认 */
+    const int cxBig = GetSystemMetrics(SM_CXICON), cyBig = GetSystemMetrics(SM_CYICON);
+    const int cxSm = GetSystemMetrics(SM_CXSMICON), cySm = GetSystemMetrics(SM_CYSMICON);
+    HICON iconBig = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON, cxBig, cyBig, LR_DEFAULTCOLOR);
+    HICON iconSmall = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON, cxSm, cySm, LR_DEFAULTCOLOR);
+    if (!iconBig) iconBig = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!iconSmall) iconSmall = iconBig;
+    g_appIcon = iconSmall;  // 托盘用 16x16 小图标
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -2767,9 +3014,8 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"P0MgrMainWnd";
-    g_appIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hIcon = g_appIcon;
-    wc.hIconSm = g_appIcon;
+    wc.hIcon = iconBig;
+    wc.hIconSm = iconSmall;
     RegisterClassExW(&wc);
     g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -2800,6 +3046,8 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         return 1;
     }
     g_hwnd = hwnd;
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)iconBig);
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)iconSmall);
     {
         UINT wdpi = QueryWindowEffectiveDpi(hwnd);
         if (wdpi >= 72 && wdpi != g_dpi) {
@@ -2851,9 +3099,17 @@ int RunGui(HINSTANCE inst, Engine* eng) {
     }
     ApplyStyleAndFonts(true);
     g_backendReady = true;
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
-    LogLine("UI main window shown");
+    /* 每次启动默认隐藏到托盘（不出窗、不抢焦点/不闪屏）；双击快捷方式等再次
+     * 启动会经单实例管道/窗口消息 WM_P0_SHOW 唤出主窗。需要直接可见时设
+     * P0MGR_START_SHOWN=1。 */
+    if (EnvStr("P0MGR_START_MINIMIZED", "1") != "0") {
+        HideToTray("startup to tray");
+        LogLine("UI start minimized to tray");
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        LogLine("UI main window shown");
+    }
 
     g_uiLoopStartMs = NowMs();
     g_frameCount = 0;
@@ -3046,6 +3302,7 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         CloseHandle(g_animWaitTimer);
         g_animWaitTimer = nullptr;
     }
+    if (g_hostExitThread.joinable()) g_hostExitThread.join();
     if (g_exitStopThread.joinable()) g_exitStopThread.join();
     TrayRemove();
     g_selfStop = true;

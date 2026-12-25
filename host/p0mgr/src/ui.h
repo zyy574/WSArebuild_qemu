@@ -8,6 +8,7 @@
 #define WM_P0_SHOW (WM_APP + 16)
 #define WM_P0_TRAY (WM_APP + 17)
 #define WM_P0_EXIT_STOP_DONE (WM_APP + 18)
+#define WM_P0_HOST_EXIT_DONE (WM_APP + 19)
 
 namespace p0 {
 

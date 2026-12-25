@@ -18,12 +18,12 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 
 图例：✅ 已实现并实测　◐ 已实现，仅部分路径验证　未测 对应硬件或路径尚未实测　计划中 尚未实现　— 不适用
 
-| 平台 / GPU | 异构 CPU 映射 | 空闲回收与停机 | 120Hz 上屏 | WGL → GLES | Vulkan 加速 | 零拷贝 GPU | 自由窗口 ≤3 | 输入法直输 | KernelSU | WoA 支持 | 任意 GSI 快速适配（计划） | 浏览器内链直通 | 文件系统共享（计划） | GLES/Vulkan 增强（计划） |
+| 平台 / GPU | 异构 CPU 映射 | 空闲回收与停机 | 120Hz 上屏 | WGL → GLES | Vulkan 加速 | 零拷贝 GPU | 自由窗口 ≤3 | 输入法直输 | KernelSU | WoA 支持 | 任意 GSI 快速适配（计划） | 浏览器内链直通 | 文件系统共享 | GLES/Vulkan 增强（计划） |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
-| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
-| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
-| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 未测 | 计划中 | 计划中 |
+| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | ✅（同目录挂载） | 计划中 |
+| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | ✅（同目录挂载） | 计划中 |
+| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 未测 | 计划中 |
+| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 未测 | 未测 | 计划中 |
 
 说明：
 
@@ -31,11 +31,12 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 - Intel 核显的 WGL → GLES、Vulkan 与零拷贝 GPU 路径尚未单独实测；x64 的通用能力由同一条 x64 主线提供。
 - ARM64 8cx Gen 3 已支持 GL 零拷贝路径与 120Hz 呈现，Vulkan 加速尚未实测。
 - 浏览器内链直通：应用内 `http/https` 链接通过配套的 `com.p0.hostbrowser` 组件转到宿主机默认浏览器打开（只拦截 VIEW Intent，WebView 内跳转不经过）；x64 种子镜像已预置组件与默认浏览器角色，ARM64 尚未实机验证；未覆盖 OAuth/Custom Tabs 回跳链路。
-- “计划中”功能尚未实现，包括：任意 GSI 快速适配、文件系统共享，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
+- 文件系统共享：默认只把宿主「下载」目录与 guest 的 `/sdcard/Download` 变成同一个目录（双向实时、可被 MediaStore 索引），由管理器里的宿主文件服务（127.0.0.1:17007）+ SAF 组件 `com.p0.hostfiles` + guest 侧 root FUSE 守护 `p0fsd`（挂到 `/data/media/0/Download`）组成；管理器可另行开启「文档 / 图片 / 音乐 / 视频」与 1 个自定义目录（默认关，走 SAF）。仅支持带 root 的环境（主线 x64 内核已集成 KernelSU）；无 root 环境不做镜像同步兜底；x64 已实机验证，ARM64 尚未实机验证。
+- “计划中”功能尚未实现，包括：任意 GSI 快速适配，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
 
 ## 快速开始
 
-1. 从 Releases 下载对应架构的发行包（`WSArebuild-V1.0.0beta-x64.zip` 或 `WSArebuild-V1.0.0beta-arm64.zip`）。
+1. 从 Releases 下载对应架构的发行包（`WSArebuild-V0.5.1-x64.zip` 或 `WSArebuild-V0.5.1-arm64.zip`）。
 2. 将压缩包完整解压到**可写**目录（例如 `D:\WSArebuild`，不要放在只读目录）。
 3. 运行根目录的 `WSArebuildSetup.exe`（或 `install.cmd`）。安装程序会：
    - 检测 Windows 虚拟机平台 / WHPX、WGL（OpenGL）与 Vulkan；
@@ -71,6 +72,8 @@ WSArebuild/
 │   ├── amhelper/                    AmHelper.java（guest 代理，编译为 p0am.dex）
 │   ├── hostime/                     HostIME / P0CatalogServer Android 应用源码
 │   ├── hostbrowser/                 HostBrowser（com.p0.hostbrowser）Android 应用源码
+│   ├── hostfiles/                   HostFiles（com.p0.hostfiles）SAF DocumentsProvider 源码
+│   ├── p0fsd/                       guest 侧用户态 FUSE 守护（同目录共享挂载，C 无 libc 双架构）
 │   └── scripts/
 │       ├── mainline/                x64 主线启动/联调脚本（launch/run/fhci/wifi-prep/net-boot/setdpi）
 │       ├── build/                   QEMU 构建脚本（build_msvc.ps1）、msvc-shim、补丁、DPI 清单、T3-lite 脚本
@@ -95,6 +98,9 @@ WSArebuild/
 | p0mgr | `host/p0mgr/` | 自有项目 | Win32/D3D11 管理器；内置第三方 Dear ImGui 1.91.8（MIT） |
 | AmHelper | `host/amhelper/` | 自有项目 | `AmHelper.java`，由 `app_process` 以 shell 身份运行 |
 | HostIME | `host/hostime/` | 自有项目 | `P0HostIme`、`P0CatalogServer/Service` 等 Android 源码与构建脚本 |
+| HostBrowser | `host/hostbrowser/` | 自有项目 | 浏览器内链直通 guest 组件（`com.p0.hostbrowser`，dex-only） |
+| HostFiles | `host/hostfiles/` | 自有项目 | 文件共享 SAF DocumentsProvider（`com.p0.hostfiles`，dex-only，经 17007 访问宿主 FileService） |
+| p0fsd | `host/p0fsd/` | 自有项目 | 无 libc freestanding C，raw FUSE + 17007 RPC；guest 内以 root 把宿主共享目录挂到 `/data/media/0/<Dir>` |
 | KernelSU | `guest/kernel-x64/src/KernelSU-3.3.2/` | KernelSU v3.3.2 | 内核集成源码；内核补丁/配置见 `guest/kernel-x64/` |
 | aemu | `third_party/aemu/` | `7e11d40d0aa8ee3cfa8012c5eeaee01e1e765ccd`（emu-36-1-release） | T3-lite 编译 `aemu-host-common.lib` 等静态库 |
 | abseil | `third_party/abseil/` | `000dabbd0c985dae5c40eb3a9531d4c8ee3f9d18` | 构建 qemu/gfxstream 所需头文件与库 |
@@ -129,14 +135,15 @@ WSArebuild/
 6. **AmHelper**：在 `host/amhelper/` 运行 `build-amhelper.ps1`，产出 `p0am.dex`。
 7. **HostIME**：在 `host/hostime/` 运行 `build-hostime.ps1`，产出 `hostime.apk`。
 8. **HostBrowser**：在 `host/hostbrowser/` 运行 `build-hostbrowser.ps1`，产出 `hostbrowser.apk`（纯 dex、架构无关；如需预置进种子可在 guest 内 `pm install` 并 `cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser`）。
-9. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
-10. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
+9. **HostFiles / p0fsd**：在 `host/hostfiles/` 运行 `build-hostfiles.ps1` 产出 `hostfiles.apk`；在 `host/p0fsd/` 运行 `build.ps1` 产出 `p0fsd-x64` / `p0fsd-arm64` 并复制到 `host/p0mgr/bin/<arch>/`（或用 VS 自带 LLVM 的 clang+ld.lld 自行交叉编译）。`hostfiles.apk` 放到 p0mgr 可发现的 `tools/`（与管理器 exe 同目录的上级 `tools/` 或 `bin/<arch>/..`），也可放进发行包 `tools/`；p0mgr attach 时按需自动安装 APK、写 `share.json`、授权 `MANAGE_EXTERNAL_STORAGE`、推送并挂载 p0fsd。不预置也能用（首次 attach 自动安装）。
+10. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
+11. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
 
 ## 四、未包含的内容
 
 以下内容不属于源码，需要按各自渠道获取或构建：
 
-- **编译产物**：`qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`、`libgfxstream_backend.dll`、`p0mgr.exe`、`p0am.dex`、`hostime.apk`、`hostbrowser.apk`、`KernelSU.apk`、`ksud`、guest 内核与各镜像（`system.img`、`vendor*.img`、`initrd*`、`userdata`、`metadata`、`ramdisk` 等）。
+- **编译产物**：`qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`、`libgfxstream_backend.dll`、`p0mgr.exe`、`p0am.dex`、`hostime.apk`、`hostbrowser.apk`、`hostfiles.apk`、`p0fsd-x64` / `p0fsd-arm64`、`KernelSU.apk`、`ksud`、guest 内核与各镜像（`system.img`、`vendor*.img`、`initrd*`、`userdata`、`metadata`、`ramdisk` 等）。
 - **Android Emulator 官方二进制**：官方 emulator 的运行时 DLL（如 `libandroid-emu-*.dll`、`libabseil_dll.dll`、`liblibprotobuf.dll`、ANGLE/SwiftShader 等），需自行下载官方 Android Emulator 并遵守其许可证与 NOTICE。
 - **系统镜像下载**：x64 主线使用 AOSP API 36 `default/x86_64` 镜像；arm64 分支使用 `google_apis;arm64-v8a` API 36 r07 镜像（含 Google 专有组件，**不可再分发**，须用户自行从 Android SDK 获取）。
 - **Linux 内核源码**：由构建脚本从 `android.googlesource.com/kernel/common` 下载指定 commit；本仓库只包含配置、补丁逻辑与构建脚本。
