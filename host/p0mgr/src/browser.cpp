@@ -288,7 +288,8 @@ bool SendFrameLimited(SOCKET s, const std::string& payload) {
 
 void HandleConn(SOCKET cs) {
     std::string req;
-    if (!ReadFrameLimited(cs, req, kBrowserMaxFrame, 3000)) {
+    /* Must outlast the guest's parallel candidate probe: it connects to every candidate first and may spend up to TOTAL_RESPONSE_BUDGET_MS (4.5s) on an earlier port before writing our frame. */
+    if (!ReadFrameLimited(cs, req, kBrowserMaxFrame, 8000)) {
         LogLine("BROWSER reject reason=bad_frame");
         closesocket(cs);
         g_conns.fetch_sub(1);
@@ -322,6 +323,7 @@ void AcceptLoop(int port) {
         }
         if (sel == 0) continue;
         SOCKET c = accept(g_listen, nullptr, nullptr);
+        SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
         if (c == INVALID_SOCKET) continue;
         int cur = g_conns.load();
         if (cur >= kBrowserMaxConns) {
@@ -341,29 +343,48 @@ void StartBrowserBridge() {
     std::lock_guard<std::mutex> lk(g_lifeMu);
     if (g_started.exchange(true)) return;
     NetInit();
-    int port = EnvInt("P0MGR_BROWSER_PORT", 17006);
     g_stop.store(false);
-    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (ls == INVALID_SOCKET) {
-        Logf("BROWSER listen fail port=%d err=%d", port, WSAGetLastError());
-        g_started.store(false);
+    /* Port candidates: must stay in sync with BrowserBridgeClient.java.
+     * Windows can reserve arbitrary excluded port ranges (e.g. winnat/Hyper-V
+     * grabbing 17002-17101 on ARM64). Try the preferred port first, then
+     * spaced fallbacks; the guest probes the same candidate list in parallel. */
+    std::vector<int> ports;
+    int envPort = EnvInt("P0MGR_BROWSER_PORT", 0);
+    if (envPort > 0) {
+        ports.push_back(envPort);
+    } else {
+        for (int i = 0; i < 50; ++i) ports.push_back(17006 + i * 10);
+    }
+    int lastErr = 0;
+    for (size_t pi = 0; pi < ports.size(); ++pi) {
+        int port = ports[pi];
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls == INVALID_SOCKET) {
+            lastErr = WSAGetLastError();
+            break;
+        }
+        int one = 1;
+        /* Never let QEMU (spawned after the bridge starts) inherit this socket, or a later
+         * p0mgr restart would see a ghost listener on a dead port. SO_EXCLUSIVEADDRUSE
+         * also makes an already-occupied port fail the bind instead of silently sharing it. */
+        SetHandleInformation((HANDLE)ls, HANDLE_FLAG_INHERIT, 0);
+        setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((u_short)port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(ls, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(ls, 8) == SOCKET_ERROR) {
+            lastErr = WSAGetLastError();
+            closesocket(ls);
+            continue;
+        }
+        g_listen = ls;
+        Logf("BROWSER listen ok=1 port=%d try_no=%d", port, (int)pi);
+        g_acceptThread = std::thread(AcceptLoop, port);
         return;
     }
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((u_short)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(ls, 8) == SOCKET_ERROR) {
-        Logf("BROWSER listen fail port=%d err=%d", port, WSAGetLastError());
-        closesocket(ls);
-        g_started.store(false);
-        return;
-    }
-    g_listen = ls;
-    Logf("BROWSER listen ok=1 port=%d", port);
-    g_acceptThread = std::thread(AcceptLoop, port);
+    Logf("BROWSER listen fail ports=%zu..%d err=%d", ports.size(), ports.empty() ? 0 : ports.back(), lastErr);
+    g_started.store(false);
 }
 
 void StopBrowserBridge() {
