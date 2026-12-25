@@ -24,7 +24,7 @@ p0mgr attach 后会自动安装本 APK 并把连接参数写入 app 私有文件
 pwsh -NoProfile -File .\build-hostfiles.ps1
 ```
 
-产出 `hostfiles.apk`（纯 dex、架构无关，首次构建会生成 `debug.keystore`）。放到管理器可发现的 `p0mgr/tools/hostfiles.apk`（或 `p0mgr/bin/<arch>/..` 等 search 路径）即可自动安装。
+产出 `hostfiles.apk`（纯 dex、架构无关，首次构建会生成 `debug.keystore`）。放到管理器可发现的 `tools/`（发行包根目录的 `tools/`，或管理器 exe 上级的 `tools/`）即可自动安装。
 
 ## 源码
 

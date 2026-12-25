@@ -11,6 +11,8 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 - **高刷流畅，3D 直通显卡**：支持 120Hz 上屏，应用画面通过 gfxstream 直接走宿主显卡（零拷贝），已打通 WGL → GLES 与 Vulkan 加速；NVIDIA、AMD 显卡均实测正常，Intel 核显的图形加速路径尚未实测。
 - **像桌面软件一样开应用**：最多同时打开 3 个独立应用窗口，支持拖动、缩放、最小化与关闭；可以直接使用 Windows 输入法向 Android 应用输入中文，无需在 Guest 内安装输入法。
 - **不依赖系统应用能力**：自由窗口、输入法直输等功能不依赖特定系统应用或厂商 ROM，理论上任何 GSI 都可以通过适配获得这些能力。
+- **浏览器内链直通**：应用内 `http/https` 链接通过配套组件 `com.p0.hostbrowser` 转到 Windows 默认浏览器打开（只拦截 VIEW Intent，WebView 内跳转不经过）；管理器可开关直通、检查/安装更新组件、设置或取消默认浏览器。x64 种子镜像已预置组件与默认浏览器角色，ARM64 尚未实机验证。
+- **下载目录与宿主同目录互通**：默认把宿主机「下载」目录与 Guest 的 `/sdcard/Download` 设为同一个目录，双向实时读写并可被 MediaStore 索引（由 Guest 侧 root 用户态 FUSE 守护 `p0fsd` 挂载到 `/data/media/0/Download`，不改 QEMU/镜像）；管理器还可按需开启文档、图片、音乐、视频与 1 个自定义共享目录（默认关闭，走 SAF），删除默认进入 Windows 回收站。同目录挂载需要 root（主线 x64/ARM64 内核已集成 KernelSU）。
 - **支持 Windows on ARM**：原生 ARM64 版本可在 Snapdragon 8cx Gen 3 等 WoA 设备上运行，已验证启动、120Hz 呈现、输入与内存回收；WoA 的 Vulkan 加速尚未实测。
 - **自带 KernelSU**：x64 与 ARM64 内核均集成 KernelSU，无需额外刷入即可使用 root 能力。
 
@@ -22,16 +24,16 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | ✅（同目录挂载） | 计划中 |
 | x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | ✅（同目录挂载） | 计划中 |
-| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 未测 | 计划中 |
+| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | ✅ | ✅（同目录挂载） | 计划中 |
 | ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 未测 | 未测 | 计划中 |
 
 说明：
 
 - x64 NVIDIA 与 AMD 已实测，AMD 结果与 NVIDIA 基本一致。
-- Intel 核显的 WGL → GLES、Vulkan 与零拷贝 GPU 路径尚未单独实测；x64 的通用能力由同一条 x64 主线提供。
-- ARM64 8cx Gen 3 已支持 GL 零拷贝路径与 120Hz 呈现，Vulkan 加速尚未实测。
-- 浏览器内链直通：应用内 `http/https` 链接通过配套的 `com.p0.hostbrowser` 组件转到宿主机默认浏览器打开（只拦截 VIEW Intent，WebView 内跳转不经过）；x64 种子镜像已预置组件与默认浏览器角色，ARM64 尚未实机验证；未覆盖 OAuth/Custom Tabs 回跳链路。
-- 文件系统共享：默认只把宿主「下载」目录与 guest 的 `/sdcard/Download` 变成同一个目录（双向实时、可被 MediaStore 索引），由管理器里的宿主文件服务（127.0.0.1:17007）+ SAF 组件 `com.p0.hostfiles` + guest 侧 root FUSE 守护 `p0fsd`（挂到 `/data/media/0/Download`）组成；管理器可另行开启「文档 / 图片 / 音乐 / 视频」与 1 个自定义目录（默认关，走 SAF）。仅支持带 root 的环境（主线 x64 内核已集成 KernelSU）；无 root 环境不做镜像同步兜底；x64 已实机验证，ARM64 尚未实机验证。
+- Intel 核显的 WGL → GLES、Vulkan 与零拷贝 GPU 路径尚未单独实测；x64 的通用能力（含浏览器内链直通、文件共享）由同一条 x64 主线提供。
+- ARM64 8cx Gen 3 已支持 GL 零拷贝路径与 120Hz 呈现，Vulkan 加速尚未实测；浏览器内链直通与文件共享尚未在 ARM64 实机验证。
+- 浏览器内链直通：应用内 `http/https` 的 VIEW Intent 由默认浏览器角色交给 `com.p0.hostbrowser`，经宿主 p0mgr 的 17006 端口桥接（占用时自动回退后续端口）转交 Windows 默认浏览器打开，Activity 随即结束；管理器内提供直通总开关、组件状态、重新检查、安装/更新组件、设为默认与取消默认。宿主不可达或超时约 1.5 秒时回退到 Guest 内其他浏览器（如有），否则 Toast 提示；`P0MGR_BROWSER=0` 可临时禁用。x64 种子镜像已预置组件与 BROWSER 角色，ARM64 尚未实机验证；只拦截 VIEW Intent，WebView 内跳转不经过，未覆盖 OAuth/Custom Tabs 回跳链路。
+- 文件系统共享：默认只把宿主「下载」目录与 Guest 的 `/sdcard/Download` 变成同一个目录（双向实时读写、可被 MediaStore 索引），由管理器里的宿主文件服务（127.0.0.1:17007）+ SAF 组件 `com.p0.hostfiles` + Guest 侧 root FUSE 守护 `p0fsd`（挂到 `/data/media/0/Download`）组成；管理器可另行开启「文档 / 图片 / 音乐 / 视频」与 1 个自定义目录（默认关，仅 SAF），删除默认进 Windows 回收站，只读目录的写入在宿主侧拒绝。仅支持带 root 的环境（主线内核已集成 KernelSU）；无 root 环境不做镜像同步兜底，不运行 p0fsd、仅保留可用 SAF；x64 已实机验证同目录挂载、双向读写、MediaStore 扫描与退出卸载，ARM64 尚未实机验证。
 - “计划中”功能尚未实现，包括：任意 GSI 快速适配，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
 
 ## 快速开始
@@ -49,6 +51,8 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 5. 卸载：运行根目录的 `uninstall.cmd`（或 `WSArebuildSetup.exe --uninstall`），会移除自启动 / 卸载注册表项，并询问是否删除生成的数据。
 
 运行时不需要 PowerShell 或 Python。
+
+发行包 `tools\` 已带 `hostbrowser.apk`、`hostfiles.apk` 与 `p0fsd-x64` / `p0fsd-arm64`：浏览器内链直通与默认的下载目录同目录共享在首次 attach 时自动完成组件安装/配置/挂载；其余共享目录可在管理器的「文件共享」选项中按需开启（需 root）。
 
 > 本仓库主要包含源码与构建脚本，不包含编译产物、系统镜像、Android Emulator 官方二进制和工具链，详见“未包含的内容”。
 
@@ -120,7 +124,7 @@ WSArebuild/
 | Python | 3.13 + meson 1.12.1 + pkgconf 3.0.11 | QEMU configure / meson、依赖构建 |
 | Git for Windows | 需要其 `usr/bin`（bash、sed 等） | QEMU configure |
 | WSL2 Ubuntu | Ubuntu clang 21 / LLD 21 / gcc 15 | 编译 Android 内核 |
-| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | 构建工具目录 | 编译 `hostime.apk` 与 `p0am.dex` |
+| JDK 8 + JRE 17 + Android build-tools 30 + platform-34 `android.jar` | 构建工具目录 | 编译 `hostime.apk`、`hostbrowser.apk`、`hostfiles.apk` 与 `p0am.dex` |
 | Android Emulator 36.1/37.4.2 官方包 | 官方 emulator 目录 | 提供运行时 DLL 与生成 import libs |
 
 以下构建路径为参考目录布局，实际使用时需要根据本机环境调整脚本中的路径参数。
@@ -134,8 +138,8 @@ WSArebuild/
 5. **p0mgr**：在 `host/p0mgr/` 运行 `build.ps1`，默认同时构建 x64 与 arm64，产物在 `bin/`。
 6. **AmHelper**：在 `host/amhelper/` 运行 `build-amhelper.ps1`，产出 `p0am.dex`。
 7. **HostIME**：在 `host/hostime/` 运行 `build-hostime.ps1`，产出 `hostime.apk`。
-8. **HostBrowser**：在 `host/hostbrowser/` 运行 `build-hostbrowser.ps1`，产出 `hostbrowser.apk`（纯 dex、架构无关；如需预置进种子可在 guest 内 `pm install` 并 `cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser`）。
-9. **HostFiles / p0fsd**：在 `host/hostfiles/` 运行 `build-hostfiles.ps1` 产出 `hostfiles.apk`；在 `host/p0fsd/` 运行 `build.ps1` 产出 `p0fsd-x64` / `p0fsd-arm64` 并复制到 `host/p0mgr/bin/<arch>/`（或用 VS 自带 LLVM 的 clang+ld.lld 自行交叉编译）。`hostfiles.apk` 放到 p0mgr 可发现的 `tools/`（与管理器 exe 同目录的上级 `tools/` 或 `bin/<arch>/..`），也可放进发行包 `tools/`；p0mgr attach 时按需自动安装 APK、写 `share.json`、授权 `MANAGE_EXTERNAL_STORAGE`、推送并挂载 p0fsd。不预置也能用（首次 attach 自动安装）。
+8. **HostBrowser**：在 `host/hostbrowser/` 运行 `build-hostbrowser.ps1`，产出 `hostbrowser.apk`（纯 dex、架构无关）。把 APK 放到 `tools/`（发行包根目录或管理器可发现的上级 `tools/`）；p0mgr attach 时会在直通总开关开启的情况下检查组件与默认浏览器角色并按需补齐（APK 缺失不自动安装；x64 种子镜像已预置组件与 BROWSER 角色，如需在种子中预置可执行 `pm install` 与 `cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser`）。
+9. **HostFiles / p0fsd**：在 `host/hostfiles/` 运行 `build-hostfiles.ps1` 产出 `hostfiles.apk`；在 `host/p0fsd/` 运行 `build.ps1` 产出 `p0fsd-x64` / `p0fsd-arm64` 并复制到 `host/p0mgr/bin/<arch>/`（或用 VS 自带 LLVM 的 clang+ld.lld 自行交叉编译）。`hostfiles.apk` 与 `p0fsd-*` 放到管理器可发现的 `tools/`（发行包根目录或管理器旁的上级 `tools/`）；p0mgr attach 时按需自动安装 APK、写 `share.json`、授权 `MANAGE_EXTERNAL_STORAGE`、推送 p0fsd，并仅为启用的预设挂载同目录共享（默认下载目录；需 root，不预置进种子也能用）。
 10. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
 11. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
 
