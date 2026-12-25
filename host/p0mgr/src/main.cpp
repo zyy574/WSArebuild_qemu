@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "browser.h"
 #include "catalog.h"
 #include "common.h"
 #include "engine.h"
@@ -108,7 +109,11 @@ int RunGuiMode(HINSTANCE inst, const std::wstring& pipeName) {
         return 0;
     }
     p0::Engine eng;
+    /* Browser pass-through listener (127.0.0.1:17006, guest dials 10.0.2.2).
+     * Independent from the Engine worker; survives tray hide like the rest. */
+    p0::StartBrowserBridge();
     int rc = p0::RunGui(inst, &eng);
+    p0::StopBrowserBridge();
     if (mtx) CloseHandle(mtx);
     return rc;
 }

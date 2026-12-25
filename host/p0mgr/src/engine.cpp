@@ -11,6 +11,7 @@
 #include <psapi.h>
 
 #include "apk_error.h"
+#include "browser.h"
 #include "common.h"
 #include "launcher.h"
 
@@ -423,6 +424,8 @@ static VmConfig LoadVmConfig() {
         c.smartIdleSec = j["smartIdleSec"].asInt(c.smartIdleSec);
         c.vulkanEnabled = j["vulkanEnabled"].asBool(c.vulkanEnabled);
         c.logEnabled = j["logEnabled"].asBool(c.logEnabled);
+        c.browserPassThrough = j["browserPassThrough"].asBool(c.browserPassThrough);
+        c.browserDebugLog = j["browserDebugLog"].asBool(c.browserDebugLog);
         c.densityK = j["densityK"].asNum(c.densityK);
         c.fontScaleK = j["fontScaleK"].asNum(c.fontScaleK);
         std::string rm = j["runMode"].asStr("");
@@ -496,6 +499,8 @@ static void StoreVmConfig(const VmConfig& c) {
     StoreSettingField("smartIdleSec", Json::Num(c.smartIdleSec));
     StoreSettingField("vulkanEnabled", Json::Bool(c.vulkanEnabled));
     StoreSettingField("logEnabled", Json::Bool(c.logEnabled));
+    StoreSettingField("browserPassThrough", Json::Bool(c.browserPassThrough));
+    StoreSettingField("browserDebugLog", Json::Bool(c.browserDebugLog));
     StoreSettingField("densityK", Json::Num(c.densityK));
     StoreSettingField("fontScaleK", Json::Num(c.fontScaleK));
 }
@@ -515,6 +520,8 @@ bool Engine::Start(HWND ui) {
     EnsureDir(SnapDir());
     freezeMask_ = LoadFreezeMaskSetting();
     vmConfig_ = LoadVmConfig();
+    SetBrowserPassThrough(vmConfig_.browserPassThrough);
+    SetBrowserDebugLog(vmConfig_.browserDebugLog);
     SetLogEnabled(vmConfig_.logEnabled);
     if (LogEnabled()) EnsureDir(LogDir());
     ApplyVmConfigAtBoot();  // 内存/CPU 写入进程环境，SpawnLauncher 冷启时继承给启动脚本
@@ -680,13 +687,13 @@ void Engine::PostSetVmConfig(const VmConfig& c) {
     if (n.densityK > 2.0) n.densityK = 2.0;
     if (n.fontScaleK < 0.5) n.fontScaleK = 0.5;
     if (n.fontScaleK > 2.0) n.fontScaleK = 2.0;
-    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores,workingSetTrim,smartIdleSec,zramPct,logEnabled
+    // 用简单文本载荷传递：maxMemMb,cpuCores,mode(0/1),idleSec,dataMaxGb,zramAlg,memPolicy,vulkan,densityK,fontScaleK,eCores,workingSetTrim,smartIdleSec,zramPct,logEnabled,browserPassThrough,browserDebugLog
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d,%d,%d,%.3f,%d", n.memMb, n.cpuCores,
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%s,%s,%d,%.4f,%.4f,%d,%d,%d,%.3f,%d,%d,%d", n.memMb, n.cpuCores,
              n.runMode == RunMode::Always ? 1 : 0, n.idleTimeoutSec, n.dataMaxGb,
              n.zramAlg.c_str(), MemPolicyName(n.memPolicy), n.vulkanEnabled ? 1 : 0,
              n.densityK, n.fontScaleK, n.eCores, n.workingSetTrim ? 1 : 0, n.smartIdleSec, n.zramPct,
-             n.logEnabled ? 1 : 0);
+             n.logEnabled ? 1 : 0, n.browserPassThrough ? 1 : 0, n.browserDebugLog ? 1 : 0);
     Enqueue(TaskKind::SetVmConfig, buf);
 }
 
@@ -1191,11 +1198,12 @@ void Engine::Handle(const Task& t) {
             VmConfig n = GetVmConfig();
             int mode = 0, vk = n.vulkanEnabled ? 1 : 0, ec = n.eCores;
             int wt = n.workingSetTrim ? 1 : 0, si = n.smartIdleSec, lg = n.logEnabled ? 1 : 0;
+            int bp = n.browserPassThrough ? 1 : 0, bd = n.browserDebugLog ? 1 : 0;
             double dk = n.densityK, fk = n.fontScaleK, zp = n.zramPct;
             char alg[16] = {0}, pol[16] = {0};
-            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d,%d,%d,%lf,%d",
+            int got = sscanf_s(t.arg.c_str(), "%d,%d,%d,%d,%d,%15[^,],%15[^,],%d,%lf,%lf,%d,%d,%d,%lf,%d,%d,%d",
                                &n.memMb, &n.cpuCores, &mode, &n.idleTimeoutSec, &n.dataMaxGb,
-                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec, &wt, &si, &zp, &lg);
+                               alg, (unsigned)sizeof(alg), pol, (unsigned)sizeof(pol), &vk, &dk, &fk, &ec, &wt, &si, &zp, &lg, &bp, &bd);
             if (got >= 5) {
                 n.runMode = mode == 1 ? RunMode::Always : RunMode::OnDemand;
                 if (got >= 6) n.zramAlg = NormalizeZramAlg(alg);
@@ -1208,6 +1216,8 @@ void Engine::Handle(const Task& t) {
                 if (got >= 13) n.smartIdleSec = si;
                 if (got >= 14) n.zramPct = zp;
                 if (got >= 15) n.logEnabled = lg != 0;
+                if (got >= 16) n.browserPassThrough = bp != 0;
+                if (got >= 17) n.browserDebugLog = bd != 0;
             } else {
                 n = GetVmConfig();
             }
@@ -1233,16 +1243,19 @@ void Engine::Handle(const Task& t) {
                 vmConfig_ = n;
             }
             StoreVmConfig(n);
+            SetBrowserPassThrough(n.browserPassThrough);
+            SetBrowserDebugLog(n.browserDebugLog);
             if (n.logEnabled) {
                 SetLogEnabled(true);
                 EnsureDir(LogDir());
             }
             ApplyVmConfigAtBoot();  // 下次冷启继承新的内存/CPU
             idleSinceMs_ = 0;
-            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f logEnabled=%d",
+            Logf("SETTINGS vm persisted maxMemMb=%d cpuCores=%d eCores=%d runMode=%s idleTimeoutSec=%d smartIdleSec=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d densityK=%.2f fontScaleK=%.2f logEnabled=%d browserPassThrough=%d browserDebugLog=%d",
                  n.memMb, n.cpuCores, n.eCores, n.runMode == RunMode::Always ? "always" : "ondemand",
                  n.idleTimeoutSec, n.smartIdleSec, n.dataMaxGb, n.zramAlg.c_str(), n.zramPct, MemPolicyName(n.memPolicy),
-                 n.workingSetTrim ? 1 : 0, n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK, n.logEnabled ? 1 : 0);
+                 n.workingSetTrim ? 1 : 0, n.vulkanEnabled ? 1 : 0, n.densityK, n.fontScaleK, n.logEnabled ? 1 : 0,
+                 n.browserPassThrough ? 1 : 0, n.browserDebugLog ? 1 : 0);
             if (!n.logEnabled) SetLogEnabled(false);
             /* 显示缩放倍率立即生效：清空缓存，已就绪则马上重算 density + font_scale。 */
             densityState_.clear();
@@ -1266,6 +1279,9 @@ void Engine::Handle(const Task& t) {
                 break;
             }
             ApplyAllDisplayDensities("host-dpi");
+            break;
+        case TaskKind::BrowserProvision:
+            BrowserProvision(t.arg);
             break;
         case TaskKind::InstallApk:
             if (vmPaused_ && !ResumeVm("install-apk")) {
@@ -1898,6 +1914,189 @@ void Engine::InstallApk(const std::string& pathUtf8) {
     Logf("INSTALL success");
     notify();
     PostRefreshCatalog(true);
+}
+
+std::wstring Engine::ResolveBrowserApk() const {
+    auto pick = [](const std::wstring& p) -> std::wstring {
+        return (!p.empty() && FileExists(p)) ? p : std::wstring();
+    };
+    const char* env = getenv("P0MGR_BROWSER_APK");
+    if (env && *env) {
+        std::wstring w = Utf8ToWide(env);
+        if (FileExists(w)) return w;
+    }
+    std::wstring exe = ExeDir();
+    std::wstring p = pick(exe + L"\\hostbrowser.apk");
+    if (!p.empty()) return p;
+    p = pick(exe + L"\\..\\tools\\hostbrowser.apk");
+    if (!p.empty()) return p;
+    /* F 实验区布局：output\p0\p0mgr\bin\x64 -> output\p0\hostbrowser\hostbrowser.apk */
+    p = pick(exe + L"\\..\\..\\..\\hostbrowser\\hostbrowser.apk");
+    if (!p.empty()) return p;
+    std::wstring root = FindPortableRoot();
+    if (!root.empty()) {
+        p = pick(root + L"\\tools\\hostbrowser.apk");
+        if (!p.empty()) return p;
+    }
+    return L"";
+}
+
+void Engine::PostBrowserProvision(const std::string& op) { Enqueue(TaskKind::BrowserProvision, op.empty() ? "query" : op); }
+
+BrowserCompanionSnapshot Engine::GetBrowserCompanion() {
+    std::lock_guard<std::mutex> g(mu_);
+    return browserComp_;
+}
+
+/* 浏览器直通配套组件（com.p0.hostbrowser）的串口辅助：
+ * pm/cmd 输出重定向到 guest 临时文件再 cat，避免 SELinux 拒 tty 的 read/write
+ * （AGENTS §6）；块标记便于从内核日志/prompt 噪声中截取。 */
+static std::string RunGuestBlock(SerialConsole& serial, const std::string& su, const std::string& inner, int timeoutMs,
+                                 int* rcOut) {
+    /* 标记在脚本里拆成单引号相邻字符串：终端回显的是 '__P0_BROWSER_''BEGIN__'，
+     * 只有真正执行后的 stdout 才是连续的 __P0_BROWSER_BEGIN__，避免把回显误当输出。 */
+    static const char* kBegin = "__P0_BROWSER_BEGIN__";
+    static const char* kEnd = "__P0_BROWSER_END__";
+    static const char* kRcPrefix = "__P0_BROWSER_RC__";
+    std::string script = "exec 0</dev/null; " + inner +
+                         " >/data/local/tmp/p0_browser.out 2>&1; rc=$?; echo '__P0_BROWSER_''BEGIN__'; "
+                         "cat /data/local/tmp/p0_browser.out; echo ''; echo '__P0_BROWSER_''END__'; "
+                         "echo '__P0_BROWSER_''RC__'${rc}'__'";
+    std::string raw = serial.Run(su + " sh -c \"" + script + "\"", timeoutMs, false, 0);
+    int rc = -1;
+    std::string body;
+    bool inBlock = false;
+    for (const auto& ln : SplitLines(raw)) {
+        std::string t = Trim(ln);
+        if (t.rfind(kRcPrefix, 0) == 0) {
+            rc = atoi(t.c_str() + strlen(kRcPrefix));
+            continue;
+        }
+        if (t == kBegin) {
+            inBlock = true;
+            continue;
+        }
+        if (t == kEnd) {
+            inBlock = false;
+            continue;
+        }
+        if (inBlock) {
+            if (!body.empty()) body += "\n";
+            body += ln;
+        }
+    }
+    if (rcOut) *rcOut = rc;
+    return body;
+}
+
+static void ParseRoleHolders(const std::string& block, std::vector<std::string>& holders, std::string& summary) {
+    holders.clear();
+    std::string one;
+    for (const auto& ln : SplitLines(block)) {
+        std::string t = Trim(ln);
+        if (t.empty()) continue;
+        if (t[0] == '[') continue;                        // kernel log 残留
+        if (t.find(' ') != std::string::npos) continue;   // prompt / 说明行 / 错误文本
+        if (t.find("console:") != std::string::npos || t.find("cmd:") != std::string::npos) continue;
+        bool ok = t.find('.') != std::string::npos && t.size() <= 100;
+        for (unsigned char c : t) {
+            if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        holders.push_back(t);
+        if (!one.empty()) one += ",";
+        one += t;
+    }
+    summary = one;
+}
+
+void Engine::BrowserProvision(const std::string& opIn) {
+    std::string op = opIn.empty() ? "query" : opIn;
+    if (!ready_ || !serial_.alive()) {
+        Logf("BROWSER provision op=%s skipped (not ready)", op.c_str());
+        return;
+    }
+    const std::string su = SuPrefix();
+    std::string pmOut = RunGuestBlock(serial_, su, "pm path com.p0.hostbrowser", 10000, nullptr);
+    bool apkInstalled = pmOut.find("package:") != std::string::npos;
+    std::string roleOut = RunGuestBlock(serial_, su, "cmd role get-role-holders --user 0 android.app.role.BROWSER",
+                                        10000, nullptr);
+    std::vector<std::string> holders;
+    std::string summary;
+    ParseRoleHolders(roleOut, holders, summary);
+    auto hasOurs = [&]() {
+        for (const auto& h : holders)
+            if (h == "com.p0.hostbrowser") return true;
+        return false;
+    };
+    std::string other;
+    for (const auto& h : holders)
+        if (h != "com.p0.hostbrowser" && other.empty()) other = h;
+    std::string result;
+    if (op == "auto") {
+        if (!apkInstalled) {
+            result = "apk_missing";
+        } else if (hasOurs()) {
+            result = "ok_held";
+        } else if (!other.empty()) {
+            result = "skip_other:" + other;
+        } else {
+            int rc = -1;
+            std::string addOut = RunGuestBlock(
+                serial_, su,
+                "cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser", 15000, &rc);
+            result = (rc == 0) ? "added" : ("add_failed_rc" + std::to_string(rc));
+            if (rc != 0) Logf("BROWSER provision add out=[%s]", addOut.substr(0, 300).c_str());
+        }
+    } else if (op == "add") {
+        if (!apkInstalled) {
+            result = "apk_missing";
+        } else {
+            int rc = -1;
+            std::string addOut = RunGuestBlock(
+                serial_, su,
+                "cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser", 15000, &rc);
+            result = (rc == 0) ? "added" : ("add_failed_rc" + std::to_string(rc));
+            if (rc != 0) Logf("BROWSER provision add out=[%s]", addOut.substr(0, 300).c_str());
+        }
+    } else if (op == "remove") {
+        int rc = -1;
+        std::string rmOut = RunGuestBlock(
+            serial_, su, "cmd role remove-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser", 15000,
+            &rc);
+        result = (rc == 0) ? "removed" : ("remove_failed_rc" + std::to_string(rc));
+        if (rc != 0) Logf("BROWSER provision remove out=[%s]", rmOut.substr(0, 300).c_str());
+    } else {
+        result = "queried";
+    }
+    if (op == "add" || op == "remove" || op == "auto") {
+        /* 重新查询，保证 UI 显示的是落盘后的真实持有者 */
+        roleOut = RunGuestBlock(serial_, su, "cmd role get-role-holders --user 0 android.app.role.BROWSER", 10000,
+                                nullptr);
+        ParseRoleHolders(roleOut, holders, summary);
+        if (summary.empty() && roleOut.size() > 0) {
+            std::string t = Trim(roleOut);
+            for (auto& c : t)
+                if (c == '\n' || c == '\r') c = ' ';
+            if (t.size() > 120) t = t.substr(0, 120);
+            summary = t;
+        }
+    }
+    Logf("BROWSER provision op=%s apk=%d holders=[%s] result=%s", op.c_str(), apkInstalled ? 1 : 0, summary.c_str(),
+         result.c_str());
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        browserComp_.checked = true;
+        browserComp_.apkInstalled = apkInstalled;
+        browserComp_.roleHolders = summary;
+        browserComp_.lastOp = op;
+        browserComp_.lastResult = result;
+        browserComp_.atMs = NowMs();
+    }
+    if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
 }
 
 // QMP 优雅关机（qemu 命令行 -qmp tcp:127.0.0.1:14466）；失败返回 false 供上层回退强杀
@@ -2579,6 +2778,8 @@ bool Engine::AttachAll() {
     ready_ = true;
     ApplyQemuMemoryPriority("attach");
     ApplyAllDisplayDensities("attach");
+    /* 浏览器直通配套：attach 完成后检查 APK 与默认浏览器角色（mock 测试不跑，避免污染串口断言） */
+    if (!EnvFlag("P0MGR_TEST") && BrowserPassThrough()) Enqueue(TaskKind::BrowserProvision, "auto");
     Logf("GUI_READY apps=%zu", Apps().size());
     if (ui_) PostMessageW(ui_, WM_P0_READY, 0, 0);
     return true;
@@ -3487,6 +3688,9 @@ static bool IsTransientTopPkg(const std::string& pkg) {
         "com.android.systemui",
         "com.android.certinstaller",
         "com.android.vpndialogs",
+        /* P0 浏览器直通代理：透明无界面 Activity，点链接时短暂成为顶屏，
+         * 用户关闭链接直通后也可能落到系统选择器；一律沿用当前窗口，不换窗/不判退。 */
+        "com.p0.hostbrowser",
         "com.android.printspooler",
         "com.android.providers.media.module",
         "com.google.android.providers.media.module",

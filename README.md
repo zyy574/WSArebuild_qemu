@@ -18,19 +18,20 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 
 图例：✅ 已实现并实测　◐ 已实现，仅部分路径验证　未测 对应硬件或路径尚未实测　计划中 尚未实现　— 不适用
 
-| 平台 / GPU | 异构 CPU 映射 | 空闲回收与停机 | 120Hz 上屏 | WGL → GLES | Vulkan 加速 | 零拷贝 GPU | 自由窗口 ≤3 | 输入法直输 | KernelSU | WoA 支持 | 任意 GSI 快速适配（计划） | 浏览器内链直通（计划） | 文件系统共享（计划） | GLES/Vulkan 增强（计划） |
+| 平台 / GPU | 异构 CPU 映射 | 空闲回收与停机 | 120Hz 上屏 | WGL → GLES | Vulkan 加速 | 零拷贝 GPU | 自由窗口 ≤3 | 输入法直输 | KernelSU | WoA 支持 | 任意 GSI 快速适配（计划） | 浏览器内链直通 | 文件系统共享（计划） | GLES/Vulkan 增强（计划） |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
-| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
-| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | 计划中 | 计划中 | 计划中 |
-| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 计划中 | 计划中 | 计划中 |
+| x64 + NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
+| x64 + AMD | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
+| x64 + Intel | ✅ | ✅ | ✅ | 未测 | 未测 | 未测 | ✅ | ✅ | ✅ | — | 计划中 | ✅ | 计划中 | 计划中 |
+| ARM64 + 8cx Gen 3 | ✅ | ✅ | ✅ | ✅ | 未测 | ✅（GL 路径） | ✅ | ✅ | ✅ | ✅（Vulkan 未测） | 计划中 | 未测 | 计划中 | 计划中 |
 
 说明：
 
 - x64 NVIDIA 与 AMD 已实测，AMD 结果与 NVIDIA 基本一致。
 - Intel 核显的 WGL → GLES、Vulkan 与零拷贝 GPU 路径尚未单独实测；x64 的通用能力由同一条 x64 主线提供。
 - ARM64 8cx Gen 3 已支持 GL 零拷贝路径与 120Hz 呈现，Vulkan 加速尚未实测。
-- “计划中”功能尚未实现，包括：任意 GSI 快速适配、应用内链直接打开 Windows 浏览器、文件系统共享，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
+- 浏览器内链直通：应用内 `http/https` 链接通过配套的 `com.p0.hostbrowser` 组件转到宿主机默认浏览器打开（只拦截 VIEW Intent，WebView 内跳转不经过）；x64 种子镜像已预置组件与默认浏览器角色，ARM64 尚未实机验证；未覆盖 OAuth/Custom Tabs 回跳链路。
+- “计划中”功能尚未实现，包括：任意 GSI 快速适配、文件系统共享，以及进一步的 GLES 优化与更全面的 Vulkan 覆盖。
 
 ## 快速开始
 
@@ -69,6 +70,7 @@ WSArebuild/
 │   ├── p0mgr/                       宿主管理器源码（C++20 + Dear ImGui 1.91.8）
 │   ├── amhelper/                    AmHelper.java（guest 代理，编译为 p0am.dex）
 │   ├── hostime/                     HostIME / P0CatalogServer Android 应用源码
+│   ├── hostbrowser/                 HostBrowser（com.p0.hostbrowser）Android 应用源码
 │   └── scripts/
 │       ├── mainline/                x64 主线启动/联调脚本（launch/run/fhci/wifi-prep/net-boot/setdpi）
 │       ├── build/                   QEMU 构建脚本（build_msvc.ps1）、msvc-shim、补丁、DPI 清单、T3-lite 脚本
@@ -126,14 +128,15 @@ WSArebuild/
 5. **p0mgr**：在 `host/p0mgr/` 运行 `build.ps1`，默认同时构建 x64 与 arm64，产物在 `bin/`。
 6. **AmHelper**：在 `host/amhelper/` 运行 `build-amhelper.ps1`，产出 `p0am.dex`。
 7. **HostIME**：在 `host/hostime/` 运行 `build-hostime.ps1`，产出 `hostime.apk`。
-8. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
-9. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
+8. **HostBrowser**：在 `host/hostbrowser/` 运行 `build-hostbrowser.ps1`，产出 `hostbrowser.apk`（纯 dex、架构无关；如需预置进种子可在 guest 内 `pm install` 并 `cmd role add-role-holder --user 0 android.app.role.BROWSER com.p0.hostbrowser`）。
+9. **Guest 镜像**：x64 使用 `guest/gsi-x64/` 与 `guest/kernel-x64/` 的脚本生成 GSI、内核、initrd/vendor；arm64 使用 `guest/arm64/` 下的 `build-ksu-kernel-arm64.sh`、`make-vendor-raw36.sh`、`make-gsi-userdata36.sh` 等脚本。
+10. **运行**：按实际布局放置 QEMU exe、`libgfxstream_backend.dll`、官方 emulator 依赖、BIOS、镜像与 initrd/vendor，运行 `p0mgr.exe`，或使用 `host/scripts/mainline/launch-36-s3f.ps1` 启动。
 
 ## 四、未包含的内容
 
 以下内容不属于源码，需要按各自渠道获取或构建：
 
-- **编译产物**：`qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`、`libgfxstream_backend.dll`、`p0mgr.exe`、`p0am.dex`、`hostime.apk`、`KernelSU.apk`、`ksud`、guest 内核与各镜像（`system.img`、`vendor*.img`、`initrd*`、`userdata`、`metadata`、`ramdisk` 等）。
+- **编译产物**：`qemu-system-x86_64.exe` / `qemu-system-aarch64.exe`、`libgfxstream_backend.dll`、`p0mgr.exe`、`p0am.dex`、`hostime.apk`、`hostbrowser.apk`、`KernelSU.apk`、`ksud`、guest 内核与各镜像（`system.img`、`vendor*.img`、`initrd*`、`userdata`、`metadata`、`ramdisk` 等）。
 - **Android Emulator 官方二进制**：官方 emulator 的运行时 DLL（如 `libandroid-emu-*.dll`、`libabseil_dll.dll`、`liblibprotobuf.dll`、ANGLE/SwiftShader 等），需自行下载官方 Android Emulator 并遵守其许可证与 NOTICE。
 - **系统镜像下载**：x64 主线使用 AOSP API 36 `default/x86_64` 镜像；arm64 分支使用 `google_apis;arm64-v8a` API 36 r07 镜像（含 Google 专有组件，**不可再分发**，须用户自行从 Android SDK 获取）。
 - **Linux 内核源码**：由构建脚本从 `android.googlesource.com/kernel/common` 下载指定 commit；本仓库只包含配置、补丁逻辑与构建脚本。

@@ -64,6 +64,9 @@ struct VmConfig {
     // 全局日志开关（默认关闭）：关闭时不写 p0mgr.log、p0mgr-crash.txt、QEMU/guest/gfx 日志；
     // 管理器自身日志立即生效，QEMU/guest 日志在下次启动实例时生效。
     bool logEnabled = false;
+    // P0-浏览器内链直通：应用内 http/https 链接交给 Windows 默认浏览器（默认开，立即生效）
+    bool browserPassThrough = true;
+    bool browserDebugLog = false;   // 日志记录完整 URL（默认脱敏查询串）
 };
 
 // QEMU 实例状态（管理器本体冷启不拉实例；仅起 APP（快捷方式/GUI 打开）或按“启动实例”时拉起）
@@ -105,6 +108,16 @@ struct InstallSnapshot {
     bool success = false;
 };
 
+// 浏览器直通配套组件状态（UI 只读快照）：com.p0.hostbrowser 安装与 ROLE_BROWSER 持有情况
+struct BrowserCompanionSnapshot {
+    bool checked = false;
+    bool apkInstalled = false;
+    std::string roleHolders;   // get-role-holders 摘要（单行）
+    std::string lastOp;        // auto / add / remove / query
+    std::string lastResult;    // ok / skipped / error 摘要
+    uint64_t atMs = 0;
+};
+
 // UI 通知消息
 #define WM_P0_REFRESH (WM_APP + 11)
 #define WM_P0_READY (WM_APP + 12)
@@ -136,6 +149,9 @@ public:
     VmConfig GetVmConfig() const;             /* 加锁拷贝，供 UI 显示 */
     void ApplyVmConfigAtBoot();               /* 把内存/CPU/ZRAM/内存偏好写入当前进程环境，供 SpawnLauncher 继承 */
     void PostInstallApk(const std::wstring& apkPath); /* install an APK into the guest and refresh catalog */
+    void PostBrowserProvision(const std::string& op = "query"); /* query/add/remove ROLE_BROWSER + apk status */
+    BrowserCompanionSnapshot GetBrowserCompanion();             /* UI 只读快照 */
+    std::wstring ResolveBrowserApk() const;                     /* 打包/开发布局下 hostbrowser.apk 路径（空=未找到） */
     std::wstring ConsumeInfo();       /* worker -> UI toast/info text (cleared on read) */
 
     // --- UI 查询（加锁拷贝） ---
@@ -151,7 +167,7 @@ public:
     InstallSnapshot GetInstallSnapshot();
 
 private:
-    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, ApplyDensity, Shutdown };
+    enum class TaskKind { Startup, Launch, Close, Refresh, StartInstance, StopInstance, SetFreezeMask, SetVmConfig, IdleStop, InstallApk, Reconcile, WindowVis, AppResize, ApplyDensity, Shutdown, BrowserProvision };
     struct Task {
         TaskKind kind;
         std::string arg;
@@ -178,6 +194,7 @@ private:
     bool Reconcile();
     void DrainPendingLoading();
     void InstallApk(const std::string& pathUtf8);
+    void BrowserProvision(const std::string& op);
     bool ScanTops(std::map<int, std::string>& tops, bool force = true); /* §40: force=false may reuse a <600ms cache */
     void SyncRotation(int disp); /* portrait app: push guest display rotation to QEMU (host maps it) */
     void PollRotationWatch();    /* fast post-launch rotation poll (cold start may rotate late) */
@@ -357,6 +374,7 @@ std::map<int, bool> dispPowerOn_;       // dispGuest -> last applied display pow
     std::map<std::string, SnapshotInfo> snaps_;
     std::wstring lastError_;
     InstallSnapshot install_;   // 安装流程当前状态（受 mu_ 保护）
+    BrowserCompanionSnapshot browserComp_;  // 浏览器直通配套组件状态（受 mu_ 保护）
     std::vector<CtlWindow> wins_;
     int rr_ = 0;  // 空闲屏轮转
 

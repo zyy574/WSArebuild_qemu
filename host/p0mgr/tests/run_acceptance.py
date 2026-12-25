@@ -193,6 +193,52 @@ def wait_trace(mark, pred, timeout=15.0, desc=''):
     return wait_for(lambda: any(pred(e) for e in trace_since(mark)), timeout, desc)
 
 
+# ---------- 浏览器直通桥接（17006 同构测试端口） ----------
+BROWSER_PORT = 17105
+BROWSER_OFF_PORT = 17106
+
+
+def browser_call_raw(raw, port=None, timeout=6.0):
+    """Send one frame (4B LE length + payload bytes); return parsed JSON dict or None."""
+    port = port or BROWSER_PORT
+    s = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall(struct.pack('<I', len(raw)) + raw)
+        hdr = b''
+        while len(hdr) < 4:
+            c = s.recv(4 - len(hdr))
+            if not c:
+                return None
+            hdr += c
+        n = struct.unpack('<I', hdr)[0]
+        body = b''
+        while len(body) < n:
+            c = s.recv(n - len(body))
+            if not c:
+                return None
+            body += c
+        return json.loads(body.decode('utf-8'))
+    finally:
+        s.close()
+
+
+def browser_call(obj, port=None):
+    return browser_call_raw(json.dumps(obj, ensure_ascii=False).encode('utf-8'), port)
+
+
+def browser_wait_port(port, timeout=15.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection(('127.0.0.1', port), timeout=0.5)
+            s.close()
+            return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
 # ---------- 进程 ----------
 def base_env(cold=False):
     e = dict(os.environ)
@@ -212,6 +258,9 @@ def base_env(cold=False):
         'P0MGR_MOVETASK_FAKE': '1',
         # 无返回键证据的退出静默确认时长（默认 8000；测试收短以控时长）
         'P0MGR_EXIT_SILENT_MS': '3500',
+        # 浏览器直通桥：测试端口 + dryrun（不真的拉起 Windows 浏览器）
+        'P0MGR_BROWSER_PORT': str(BROWSER_PORT),
+        'P0MGR_BROWSER_DRYRUN': '1',
     })
     if cold:
         e['P0MGR_FORCE_COLD'] = '1'
@@ -282,6 +331,32 @@ def main():
             return 2
     cleanup()
 
+    # ---------- 0. 浏览器直通：总开关关闭（P0MGR_BROWSER=0 → disabled） ----------
+    log('== 0. 浏览器直通桥：P0MGR_BROWSER=0 时返回 disabled')
+    env_off = base_env()
+    env_off['P0MGR_BROWSER'] = '0'
+    env_off['P0MGR_BROWSER_PORT'] = str(BROWSER_OFF_PORT)
+    offp = subprocess.Popen([EXE], env=env_off, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        ok = browser_wait_port(BROWSER_OFF_PORT, 20)
+        check(ok, 'P0MGR_BROWSER=0 时桥接仍监听（返回 disabled 而非拒绝连接）')
+        if ok:
+            r = browser_call({'v': 1, 'op': 'open', 'url': 'https://example.com/a', 'pkg': 'com.demo.alpha'},
+                             port=BROWSER_OFF_PORT)
+            check(r is not None and r.get('ok') is False and r.get('err') == 'disabled',
+                  '总开关关闭：open → disabled', r)
+            r2 = browser_call({'v': 1, 'op': 'open', 'url': 'ftp://example.com/x', 'pkg': 'com.demo.alpha'},
+                              port=BROWSER_OFF_PORT)
+            check(r2 is not None and r2.get('err') == 'disabled', '总开关关闭优先于 URL 校验（先回 disabled）', r2)
+    finally:
+        try:
+            offp.kill()
+        except Exception:
+            pass
+        time.sleep(0.5)
+    # 清掉 off 实例的日志，避免影响主实例的断言基线
+    open(LOG, 'w', encoding='utf-8').close()
+
     log('== 启动 mock 假服务端')
     mock_out = open(os.path.join(BIN, 'mock-stdout.txt'), 'w', encoding='utf-8', errors='replace')
     mock = subprocess.Popen([MOCK, '--agent-port', str(AGENT_PORT), '--serial-port', str(SERIAL_PORT),
@@ -329,6 +404,64 @@ def main():
         apps_in_catalog = log_has(r'CATALOG saved apps=5')
         check(apps_in_catalog, 'Agent LIST 拉取 5 个假应用并落 catalog')
         check(os.path.exists(os.path.join(BIN, 'data', 'icons', 'com.demo.alpha.ico')), '目录图标已生成 .ico')
+
+        # ---------- 1b. 浏览器直通桥：协议校验/透传/去重/异常不崩 ----------
+        log('== 1b. 浏览器直通桥（测试端口 %d；dryrun）' % BROWSER_PORT)
+        check(log_has(r'BROWSER listen ok=1 port=%d' % BROWSER_PORT), '桥接监听日志 BROWSER listen ok=1')
+        r = browser_call({'v': 1, 'op': 'open', 'url': 'https://example.com/a?b=1#c', 'pkg': 'com.demo.alpha'})
+        check(r is not None and r.get('ok') is True, 'https + 查询串 + fragment → ok', r)
+        r = browser_call({'v': 1, 'op': 'open', 'url': 'HTTP://Example.com/x?q=1', 'pkg': 'com.demo.alpha'})
+        check(r is not None and r.get('ok') is True, 'http 大写 scheme → ok', r)
+        exact = 'https://e.com/' + 'a' * (8192 - len('https://e.com/'))
+        r = browser_call({'v': 1, 'op': 'open', 'url': exact, 'pkg': 'com.demo.alpha'})
+        check(r is not None and r.get('ok') is True, '恰好 8192 字节 URL → ok（不截断）', r)
+        r = browser_call({'v': 1, 'op': 'open', 'url': exact + 'a', 'pkg': 'com.demo.alpha'})
+        check(r is not None and r.get('err') == 'too_long', '8193 字节 URL → too_long', r)
+        for u in ('file:///etc/passwd', 'javascript:alert(1)', 'mailto:a@b.c', 'intent://x#Intent;end'):
+            r = browser_call({'v': 1, 'op': 'open', 'url': u, 'pkg': 'com.demo.alpha'})
+            check(r is not None and r.get('err') == 'bad_scheme', '非 http(s) 拒绝：%s → bad_scheme' % u, r)
+        for label, u in (('CRLF', 'https://e.com/a\r\nb'), ('NUL', 'https://e.com/a\x00b'), ('空主机', 'https://')):
+            r = browser_call({'v': 1, 'op': 'open', 'url': u, 'pkg': 'com.demo.alpha'})
+            check(r is not None and r.get('err') == 'bad_url', '%s → bad_url' % label, r)
+        # 去重：500ms 内同 (pkg,url) 只 open 一次，第二次 ok+dup
+        dup_url = 'https://example.com/dedupe?' + str(int(time.time() * 1000))
+        before = log_count(r'BROWSER open ok=1')
+        r1 = browser_call({'v': 1, 'op': 'open', 'url': dup_url, 'pkg': 'com.demo.beta'})
+        r2 = browser_call({'v': 1, 'op': 'open', 'url': dup_url, 'pkg': 'com.demo.beta'})
+        after = log_count(r'BROWSER open ok=1')
+        check(r1 is not None and r1.get('ok') is True and r2 is not None and r2.get('dup') is True,
+              '同 (pkg,url) 500ms 内重复 → 第二次 dup:true', (r1, r2))
+        check(after - before == 1, '去重只触发一次 BROWSER open 记录', after - before)
+        r = browser_call({'v': 2, 'op': 'open', 'url': 'https://e.com/', 'pkg': 'x'})
+        check(r is not None and r.get('err') == 'bad_version', 'v=2 → bad_version', r)
+        r = browser_call({'v': 1, 'op': 'nope', 'url': 'https://e.com/'})
+        check(r is not None and r.get('err') == 'bad_op', 'op=nope → bad_op', r)
+        r = browser_call_raw(b'not-json')
+        check(r is not None and r.get('err') == 'bad_json', '坏 JSON → bad_json（不崩）', r)
+        # 畸形帧：len=0 与超大声明，连接被关，桥接继续服务
+        for bad in (b'\x00\x00\x00\x00', struct.pack('<I', 20000)):
+            try:
+                s = socket.create_connection(('127.0.0.1', BROWSER_PORT), timeout=3)
+                s.sendall(bad)
+                s.settimeout(3)
+                try:
+                    s.recv(16)
+                except Exception:
+                    pass
+                s.close()
+            except Exception:
+                pass
+        r = browser_call({'v': 1, 'op': 'open', 'url': 'https://example.com/after-bad-frames', 'pkg': 'com.demo.gamma'})
+        check(r is not None and r.get('ok') is True, '畸形帧后桥接仍可用', r)
+        # 并发 4 连接
+        import concurrent.futures
+        urls = ['https://example.com/conc%d?t=%d' % (i, int(time.time() * 1000)) for i in range(4)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            rs = list(ex.map(lambda u: browser_call({'v': 1, 'op': 'open', 'url': u, 'pkg': 'com.demo.alpha'}), urls))
+        check(all(x is not None and x.get('ok') is True for x in rs), '4 条并发请求全部 ok', rs)
+        check(log_has(r'BROWSER open ok=1 pkg=com\.demo\.alpha host=example\.com path=/a qlen=3 flen=1 len=27'),
+              '日志记录 host/path/qlen/flen/len（查询串脱敏）')
+        check(not log_has(r'qlen=3.*url=https://example\.com/a\?b=1'), '默认不记录完整 URL（未开 browserDebugLog）')
 
         rc2, out2 = run_cli([], base_env())
         time.sleep(1.0)

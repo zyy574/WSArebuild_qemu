@@ -1444,6 +1444,8 @@ void RenderOptions() {
         bool workSet = true;  // 清空 QEMU 宿主工作集总开关
         bool vulkan = true;
         bool logEnabled = false;  // 全局日志开关（默认关）
+        bool browserPass = true;  // 浏览器内链直通（默认开）
+        bool browserDebug = false;  // 浏览器日志记录完整 URL
         float densityK = 0.65f;
         float fontScaleK = 1.05f;
     };
@@ -1465,6 +1467,8 @@ void RenderOptions() {
         d.workSet = c.workingSetTrim;
         d.vulkan = c.vulkanEnabled;
         d.logEnabled = c.logEnabled;
+        d.browserPass = c.browserPassThrough;
+        d.browserDebug = c.browserDebugLog;
         d.densityK = (float)c.densityK;
         d.fontScaleK = (float)c.fontScaleK;
         d.loaded = true;
@@ -1483,6 +1487,7 @@ void RenderOptions() {
                  fabsf(d.zramPct - (float)c.zramPct) > 0.05f || draftPolicy != c.memPolicy ||
                  d.workSet != c.workingSetTrim ||
                  d.vulkan != c.vulkanEnabled || d.logEnabled != c.logEnabled ||
+                 d.browserPass != c.browserPassThrough || d.browserDebug != c.browserDebugLog ||
                  fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
                  fabsf(d.fontScaleK - (float)c.fontScaleK) > 0.0005f);
     }
@@ -1697,6 +1702,53 @@ void RenderOptions() {
     ImGui::Spacing();
     ImGui::Separator();
 
+    // 浏览器内链直通（P0-浏览器内链直通）：应用内 http/https 链接交给 Windows 默认浏览器
+    SectionHeader("浏览器内链直通");
+    {
+        ImGui::Checkbox("在 Windows 浏览器中打开应用内链接", &d.browserPass);
+        DimWrapped("开启后，应用内 http/https 链接由宿主默认浏览器打开（组件 com.p0.hostbrowser，"
+                   "经 127.0.0.1:17005 转发）；关闭后回退到其他 Android 浏览器或系统选择器。"
+                   "立即生效（应用设置后）。");
+        ImGui::Checkbox("日志记录完整链接（默认脱敏查询串）", &d.browserDebug);
+        DimWrapped("默认只记录 scheme/主机/路径与查询串长度；勾选后把完整 URL 写入管理器日志，便于排查。");
+
+        ImGui::Spacing();
+        if (!g_eng) {
+            DimWrapped("管理器引擎未就绪。");
+        } else {
+            BrowserCompanionSnapshot bc = g_eng->GetBrowserCompanion();
+            if (!bc.checked) {
+                DimWrapped("配套组件状态：尚未检查（实例就绪后会自动检测；也可点“重新检查状态”）。");
+            } else {
+                DimWrapped(std::string("配套 APK（com.p0.hostbrowser）：") +
+                           (bc.apkInstalled ? "已安装" : "未安装"));
+                DimWrapped(std::string("默认浏览器角色持有者：") +
+                           (bc.roleHolders.empty() ? "（无）" : bc.roleHolders) +
+                           "；最近操作 " + bc.lastOp + " → " + bc.lastResult);
+            }
+            const std::wstring apk = g_eng->ResolveBrowserApk();
+            if (apk.empty()) {
+                DimWrapped("未找到 hostbrowser.apk（可放到 exe 同目录、tools\\ 或开发树 output\\p0\\hostbrowser\\）。");
+            } else {
+                ImGui::TextUnformatted(("组件 APK：" + WideToUtf8(apk)).c_str());
+            }
+            if (ImGui::Button("重新检查状态", ImVec2(120 * s, 30 * s))) g_eng->PostBrowserProvision("query");
+            ImGui::SameLine(0, 8 * s);
+            ImGui::BeginDisabled(apk.empty());
+            if (ImGui::Button("安装 / 更新组件", ImVec2(130 * s, 30 * s))) g_eng->PostInstallApk(apk);
+            ImGui::EndDisabled();
+            ImGui::SameLine(0, 8 * s);
+            if (ImGui::Button("设为默认浏览器", ImVec2(130 * s, 30 * s))) g_eng->PostBrowserProvision("add");
+            ImGui::SameLine(0, 8 * s);
+            if (ImGui::Button("取消默认浏览器", ImVec2(130 * s, 30 * s))) g_eng->PostBrowserProvision("remove");
+            DimWrapped("默认不抢占其他 Android 浏览器：检测到第三方持有者时自动检测会跳过，只有点“设为默认浏览器”才接管。"
+                       "注意：若镜像里没有其他合格的 Android 浏览器，系统会把本组件自动加回为 fallback 角色持有者"
+                       "（“取消默认浏览器”可能不生效）；要彻底停用请卸载/停用组件，或直接关闭上方直通开关。");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+
     // 数据目录
     SectionHeader("数据目录");
     {
@@ -1771,6 +1823,8 @@ void RenderOptions() {
             c.workingSetTrim = d.workSet;
             c.vulkanEnabled = d.vulkan;
             c.logEnabled = d.logEnabled;
+            c.browserPassThrough = d.browserPass;
+            c.browserDebugLog = d.browserDebug;
             c.densityK = densityK;
             c.fontScaleK = fontScaleK;
             const VmConfig old = g_eng->GetVmConfig();
@@ -1788,10 +1842,11 @@ void RenderOptions() {
             if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
             if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
             if (c.logEnabled != old.logEnabled) addRestartField("日志开关");
-            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d logEnabled=%d densityK=%.2f fontScaleK=%.2f",
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d logEnabled=%d browserPassThrough=%d browserDebugLog=%d densityK=%.2f fontScaleK=%.2f",
                  d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.smartIdleSec, c.dataMaxGb,
                  c.zramAlg.c_str(), c.zramPct, c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.logEnabled ? 1 : 0, c.densityK, c.fontScaleK);
+                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.logEnabled ? 1 : 0,
+                 c.browserPassThrough ? 1 : 0, c.browserDebugLog ? 1 : 0, c.densityK, c.fontScaleK);
             g_eng->PostSetFreezeMask(d.freeze);
             g_eng->PostSetVmConfig(c);
             const InstanceSnapshot snap = g_eng->GetInstanceSnapshot();
