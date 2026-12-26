@@ -16,6 +16,8 @@
  12  零依赖自查：静态 CRT、无第三方 DLL 依赖；arm64 产物存在且为 ARM64
 用法： python tests/run_acceptance.py [--keep]
 """
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import re
@@ -910,6 +912,43 @@ def main():
                 f.seek(off + 4)
                 machine = struct.unpack('<H', f.read(2))[0]
             check(machine == 0xAA64, 'arm64 产物 PE 机器类型 = 0xAA64', hex(machine))
+
+        # ---------- 12. 宿主关机/注销（WM_QUERYENDSESSION / WM_ENDSESSION） ----------
+        log('== 12. 宿主关机：不返回 FALSE 阻止关机，在 WM_ENDSESSION 同步停实例并退出')
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        WM_QUERYENDSESSION = 0x0011
+        WM_ENDSESSION = 0x0016
+        hwnd = user32.FindWindowW('P0MgrMainWnd', None)
+        check(bool(hwnd), '找到管理器主窗口句柄')
+        if hwnd:
+            lm = len(read_log())
+            r = user32.SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0)
+            check(r == 1, 'WM_QUERYENDSESSION 返回 TRUE（不取消系统关机）', r)
+            check(wait_for(lambda: log_has(r'HOST_EXIT allow shutdown; cleanup deferred to WM_ENDSESSION', since=lm), 5),
+                  'WM_QUERYENDSESSION 仅注册阻塞原因、未提前停实例')
+            check(gui.poll() is None, 'WM_QUERYENDSESSION 后管理器仍在运行等待最终确认')
+            user32.PostMessageW(hwnd, WM_ENDSESSION, 0, 0)  # 其它应用取消关机
+            check(wait_for(lambda: log_has(r'HOST_EXIT session canceled before shutdown; block reason released',
+                                           since=lm), 5),
+                  'WM_ENDSESSION(FALSE) 释放阻塞原因、管理器继续驻留')
+            time.sleep(0.5)
+            check(gui.poll() is None, '会话取消后管理器未误退出')
+            lm = len(read_log())
+            r = user32.SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0)
+            check(r == 1, '再次 WM_QUERYENDSESSION 仍返回 TRUE', r)
+            user32.PostMessageW(hwnd, WM_ENDSESSION, 1, 0)  # 会话真正结束
+            ok = wait_for(lambda: gui.poll() is not None, 20, '宿主关机后管理器退出')
+            check(ok, 'WM_ENDSESSION(TRUE) 后管理器自动退出（不卡托盘）')
+            check(gui.poll() == 0, '管理器退出码 0', gui.poll())
+            check(log_has(r'HOST_EXIT block reason destroyed; exit manager', since=lm),
+                  'WM_ENDSESSION 同步停完实例后销毁阻塞原因')
+            check(log_has(r'UI exit', since=lm), '完成 UI/引擎清理退出')
 
     finally:
         log('== 清理')

@@ -1217,14 +1217,19 @@ void Engine::Handle(const Task& t) {
             if (restarting_.exchange(false)) LogLine("INSTANCE restart finished (stop + start)");
             if (ui_) PostMessageW(ui_, WM_P0_REFRESH, 0, 0);
             break;
-        case TaskKind::StopInstance:
-            StopQemu(t.arg.empty() ? "user" : t.arg.c_str(), 10000);
+        case TaskKind::StopInstance: {
+            const char* reason = t.arg.empty() ? "user" : t.arg.c_str();
+            /* 宿主关机走 WM_ENDSESSION 的 30s 窗口：串口宽限缩短到 6s，
+             * 给 QMP quit(5s)+Terminate(5s) 及收尾留足余量；普通停止维持 10s。 */
+            const int graceMs = (t.arg == "host-exit") ? 6000 : 10000;
+            StopQemu(reason, graceMs);
             {
                 std::lock_guard<std::mutex> lk(exitMu_);
                 exitStopDone_ = true;
             }
             exitCv_.notify_all();
             break;
+        }
         case TaskKind::SetFreezeMask: {
             bool on = (t.arg == "1");
             freezeMask_ = on;

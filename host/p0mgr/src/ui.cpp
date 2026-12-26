@@ -72,13 +72,15 @@ UINT g_taskbarCreatedMsg = 0;
 NOTIFYICONDATAW g_nid{};
 std::wstring g_trayTip;
 std::thread g_exitStopThread;
-// 宿主注销/关机（WM_QUERYENDSESSION）标准流程：先用 ShutdownBlockReason 阻塞系统，
-// 后台线程优雅停止实例，完成后销毁阻塞原因让系统自动继续；不阻塞窗口过程。
+// 宿主注销/关机（WM_QUERYENDSESSION / WM_ENDSESSION）：
+// 管理器默认隐藏到托盘（无可见顶层窗口），按 Windows 文档推荐做法：
+//   WM_QUERYENDSESSION 里 ShutdownBlockReasonCreate 后直接返回 TRUE（不阻止关机，
+//   同时让系统给 WM_ENDSESSION 30s 处理窗口，而不是隐藏窗口默认的 5s）；
+//   WM_ENDSESSION(TRUE) 里同步优雅停止实例（受总预算约束），完成后再销毁阻塞原因并退出。
+// 注意：不能返回 FALSE 后异步停实例——系统会紧接发送 WM_ENDSESSION(FALSE) 取消会话，
+// 并把管理器留在托盘（实例虽已停但管理器不退出）。
 bool g_hostExitBlocking = false;   // ShutdownBlockReasonCreate 已持有
-bool g_hostExitStopping = false;   // host-exit 后台停止线程在跑
-bool g_hostExitDone = false;       // host-exit 停止已完成（成功/失败）
-std::thread g_hostExitThread;
-const UINT_PTR kHostExitCancelTimer = 1;  // 释放阻塞 5s 后仍未收到 WM_ENDSESSION → 视为取消
+const wchar_t* kHostExitReason = L"正在关闭 Android 实例，请稍候…";
 enum { ID_TRAY_OPEN = 1, ID_TRAY_EXIT = 2 };
 
 // 按需渲染：仅在输入/状态变化/动画期间出帧，空闲时不占 GPU。
@@ -2707,24 +2709,6 @@ void BeginTrayExit() {
     }
 }
 
-// 宿主注销/关机：后台线程优雅停止实例（串口 guest poweroff → QMP quit → 强杀兜底）。
-// 返回后由 WM_P0_HOST_EXIT_DONE 销毁阻塞原因，让 Windows 自动重发 WM_QUERYENDSESSION。
-void StartHostExitStop() {
-    if (g_hostExitStopping || g_hostExitDone) return;
-    if (!g_eng || !g_eng->HasRunningInstance()) {
-        g_hostExitDone = true;
-        return;
-    }
-    g_hostExitStopping = true;
-    LogLine("HOST_EXIT async stop start");
-    Engine* eng = g_eng;
-    HWND hwnd = g_hwnd;
-    g_hostExitThread = std::thread([eng, hwnd] {
-        const bool ok = eng && eng->ShutdownForHostExit(25000);
-        if (hwnd) PostMessageW(hwnd, WM_P0_HOST_EXIT_DONE, ok ? 1 : 0, 0);
-    });
-}
-
 // ---------------- 窗口过程 ----------------
 LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (g_taskbarCreatedMsg && msg == g_taskbarCreatedMsg) {
@@ -2869,80 +2853,63 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        case WM_P0_HOST_EXIT_DONE: {
-            if (g_hostExitThread.joinable()) g_hostExitThread.join();
-            g_hostExitStopping = false;
-            g_hostExitDone = true;
-            Logf("HOST_EXIT async stop done ok=%d blocked=%d", (int)(w != 0), g_hostExitBlocking ? 1 : 0);
-            if (g_hostExitBlocking) {
-                ShutdownBlockReasonDestroy(h);
-                g_hostExitBlocking = false;
-                LogLine("HOST_EXIT block released; waiting for session end");
-                SetTimer(h, kHostExitCancelTimer, 5000, nullptr);
-            }
-            return 0;
-        }
-        case WM_TIMER:
-            if (w == kHostExitCancelTimer) {
-                KillTimer(h, kHostExitCancelTimer);
-                if (g_hostExitDone && !g_exitRequested) {
-                    LogLine("HOST_EXIT session end canceled; re-enable relaunch");
-                    g_hostExitDone = false;
-                    if (g_eng) g_eng->ClearExiting();
-                }
-                return 0;
-            }
-            break;
         case WM_QUERYENDSESSION: {
             Logf("UI WM_QUERYENDSESSION lparam=0x%llx", (unsigned long long)l);
-            if (g_hostExitDone) return TRUE;
             if (!g_eng || !g_eng->HasRunningInstance()) {
-                g_hostExitDone = true;
+                LogLine("HOST_EXIT no running instance; allow shutdown");
                 return TRUE;
             }
-            /* 标准做法：注册阻塞原因并返回 FALSE（不阻塞窗口过程），后台线程优雅停实例，
-             * 完成后 WM_P0_HOST_EXIT_DONE 里 ShutdownBlockReasonDestroy，系统会自动继续结束会话。 */
+            /* 不返回 FALSE：隐藏到托盘的窗口需要在 WM_ENDSESSION 中做数秒级收尾，
+             * 先注册阻塞原因（向用户展示进度，同时使系统给 30s 处理窗口），立即返回 TRUE。 */
             if (!g_hostExitBlocking) {
-                BOOL blk = ShutdownBlockReasonCreate(h, L"正在关闭 Android 实例，请稍候…");
+                BOOL blk = ShutdownBlockReasonCreate(h, kHostExitReason);
                 g_hostExitBlocking = true;
-                Logf("HOST_EXIT block shutdown reason_create=%d", (int)blk);
+                Logf("HOST_EXIT block shutdown reason_create=%d (allow shutdown; stop during WM_ENDSESSION)", (int)blk);
             }
-            StartHostExitStop();
-            return FALSE;
+            LogLine("HOST_EXIT allow shutdown; cleanup deferred to WM_ENDSESSION");
+            return TRUE;
         }
-        case WM_ENDSESSION:
+        case WM_ENDSESSION: {
             Logf("UI WM_ENDSESSION ending=%d", (int)w);
             if (w) {
+                const uint64_t budgetEndMs = NowMs() + 23000;  /* 总预算 < Windows 30s 处理窗口 */
                 g_exitRequested = true;
                 g_exitWaitingStop = false;
+                TrayRemove();
+                if (g_exitStopThread.joinable()) g_exitStopThread.join();
+                if (g_eng && g_eng->HasRunningInstance()) {
+                    if (!g_hostExitBlocking) {
+                        BOOL blk = ShutdownBlockReasonCreate(h, kHostExitReason);
+                        g_hostExitBlocking = true;
+                        Logf("HOST_EXIT block shutdown reason_create=%d (late)", (int)blk);
+                    }
+                    const int remainMs = (int)(budgetEndMs > NowMs() ? budgetEndMs - NowMs() : 0);
+                    Logf("HOST_EXIT sync stop begin budget=%dms", remainMs);
+                    g_eng->ShutdownForHostExit(remainMs > 1500 ? remainMs : 1500);
+                } else {
+                    LogLine("HOST_EXIT no running instance");
+                }
                 if (g_hostExitBlocking) {
                     ShutdownBlockReasonDestroy(h);
                     g_hostExitBlocking = false;
+                    LogLine("HOST_EXIT block reason destroyed; exit manager");
                 }
-                KillTimer(h, kHostExitCancelTimer);
-                TrayRemove();
-                if (g_hostExitThread.joinable()) g_hostExitThread.join();
-                if (g_exitStopThread.joinable()) g_exitStopThread.join();
-                /* 兜底：若未走过 WM_QUERYENDSESSION 阻塞流程，给一次短超时优雅停止 */
-                if (g_eng && g_eng->HasRunningInstance()) g_eng->ShutdownForHostExit(4000);
                 DestroyWindow(h);
             } else {
+                /* 还有其它应用阻止了注销/关机：本次不结束会话，也没动实例。 */
                 if (g_hostExitBlocking) {
                     ShutdownBlockReasonDestroy(h);
                     g_hostExitBlocking = false;
+                    LogLine("HOST_EXIT session canceled before shutdown; block reason released");
                 }
-                KillTimer(h, kHostExitCancelTimer);
-                g_hostExitDone = false;
-                if (g_eng) g_eng->ClearExiting();
-                LogLine("HOST_EXIT session end canceled; block released");
             }
             return 0;
+        }
         case WM_DESTROY:
             if (g_hostExitBlocking) {
                 ShutdownBlockReasonDestroy(h);
                 g_hostExitBlocking = false;
             }
-            KillTimer(h, kHostExitCancelTimer);
             LogLine("UI WM_DESTROY (main window)");
             TrayRemove();
             g_touch = TouchState{};
@@ -3302,7 +3269,6 @@ int RunGui(HINSTANCE inst, Engine* eng) {
         CloseHandle(g_animWaitTimer);
         g_animWaitTimer = nullptr;
     }
-    if (g_hostExitThread.joinable()) g_hostExitThread.join();
     if (g_exitStopThread.joinable()) g_exitStopThread.join();
     TrayRemove();
     g_selfStop = true;
