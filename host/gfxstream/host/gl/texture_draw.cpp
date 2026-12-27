@@ -555,10 +555,17 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
         indexShift = 6 * kIndicesPerDraw;
         break;
     }
-    td()->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    td()->glClear(GL_COLOR_BUFFER_BIT);
-
+    // Move the background check before the clear so the full-viewport opaque
+    // post path can skip the clear entirely.
     const bool drawBackground = wantOverlay && mBackgroundLayer.preDraw();
+    const bool wantMask = wantOverlay && mMaskLayer.isValid();
+    const bool fullViewportPost = !drawBackground && !wantMask && rotation == 0.0f &&
+                                  dx == 0.0f && dy == 0.0f && scaleX == 1.0f && scaleY == 1.0f &&
+                                  texture != 0;
+    if (!fullViewportPost) {
+        td()->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        td()->glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     if (drawBackground) {
         td()->glUniform2f(mScaleSlot, 1.0f, 1.0f);
@@ -579,12 +586,18 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
         td()->glUniform2f(mCoordScale, prevCoordScale[0], prevCoordScale[1]);
     }
 
-    td()->glEnable(GL_BLEND);
-
-    if (drawBackground) {
-        td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
-    }else {
-        td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    if (fullViewportPost) {
+        // The composed display texture covers the entire viewport 1:1, so
+        // alpha blending against a cleared back buffer is a no-op. Copy it
+        // directly instead of clear + full-screen blend.
+        td()->glDisable(GL_BLEND);
+    } else {
+        td()->glEnable(GL_BLEND);
+        if (drawBackground) {
+            td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+        }else {
+            td()->glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
     }
 
     const bool hasGuestDisplay = (scaleX > 0.0f && scaleY > 0.0f);
@@ -611,7 +624,7 @@ bool TextureDraw::drawImpl(GLuint texture, float rotation, float dx, float dy, f
         }
     }
 
-    if (wantOverlay) {
+    if (wantMask) {
         mMaskLayer.draw(mProgram, mScaleSlot, indexShift);
         // Reset to the "normal" texture
         if (hasGuestDisplay) {
@@ -724,12 +737,18 @@ void TextureDraw::preDrawLayer() {
 void TextureDraw::prepareForDrawLayer() {
     // clear color
     td()->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // A compose frame draws several layers with the same program/buffers/
+    // attribute layout. Bind them once here instead of once per layer.
+    preDrawLayer();
+    mLayerStateReady = true;
 }
 
 void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frameHeight, int cbWidth,
                             int cbHeight, GLuint texture,
                             const std::optional<std::array<float, 16>>& colorTransform) {
-    preDrawLayer();
+    if (!mLayerStateReady) {
+        preDrawLayer();
+    }
     switch(layer.composeMode) {
         case HWC2_COMPOSITION_DEVICE:
             td()->glBindTexture(GL_TEXTURE_2D, texture);
@@ -838,6 +857,7 @@ void TextureDraw::drawLayer(const ComposeLayer& layer, int frameWidth, int frame
 
 // Do Post right after drawing each layer, so keep using this program
 void TextureDraw::cleanupForDrawLayer() {
+    mLayerStateReady = false;
     td()->glUniform1f(mAlpha, 1.0);
     td()->glUniformMatrix4fv(mColorTransform, 1, GL_FALSE, kIdentityMatrix);
     td()->glUniform1i(mComposeMode, HWC2_COMPOSITION_DEVICE);
@@ -896,6 +916,11 @@ void TextureDraw::TexturedLayer::destroy() {
     }
 }
 
+bool TextureDraw::TexturedLayer::isValid() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mIsValid;
+}
+
 bool TextureDraw::TexturedLayer::preDraw() {
     std::lock_guard<std::mutex> lock(mMutex);
     if (mTextureDirty) {
@@ -941,11 +966,11 @@ bool TextureDraw::TexturedLayer::preDraw() {
 }
 
 void TextureDraw::TexturedLayer::draw(GLuint program, GLint scaleSlot, intptr_t indexShift) {
-    GLfloat prevScale[2];
-    td()->glGetUniformfv(program, scaleSlot, prevScale);
     bool shouldDrawMask = preDraw();
 
     if (shouldDrawMask) {
+        GLfloat prevScale[2];
+        td()->glGetUniformfv(program, scaleSlot, prevScale);
         td()->glEnable(GL_BLEND);
 
         GLfloat overlayScale[2];

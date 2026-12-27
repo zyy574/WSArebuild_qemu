@@ -448,6 +448,8 @@ void SetCommonEnv(ScopedEnv& env) {
     env.SetUtf8("P0_MULTI_INPUT", "1");
     env.SetUtf8("P0_HOSTIME", "1");
     env.SetUtf8("P0_POOL_HIDE_AT_BOOT", "1");
+    // GLES 3.0 收口：p0mgr 启动路径固定 QEMU 子进程的 GLES 上限，不依赖外部环境变量。
+    env.SetUtf8("P0_MAX_GLES", "30");
     env.Clear(L"ANDROID_EGL_ON_EGL");
     env.Clear(L"P0_INPUT_DEV");
     env.Clear(L"P0_GFX_DLL");
@@ -563,6 +565,7 @@ NativeLaunchResult LaunchNativeQemu() {
 
     ScopedEnv env;
     SetCommonEnv(env);
+    Logf("LAUNCH gles lock=3.0 P0_MAX_GLES=30");
     env.PrependPath(pathDirs);
     std::vector<std::wstring> args;
 
@@ -588,6 +591,19 @@ NativeLaunchResult LaunchNativeQemu() {
     std::string vk = EnvStr("P0_GFX_VULKAN", "0");
     if (vk.empty()) vk = "0";
     env.SetUtf8("P0_GFX_VULKAN", vk);
+    // 兼容包 Vulkan（Doze）兼容修复：仅在 Vulkan 开启且管理器配置开启 shim 时透传；原生 Vulkan 不需要。
+    const std::string vkShim = EnvStr("P0_VK_YCBCR_SHIM", "0");
+    const bool vkShimOn = (vk != "0" && vkShim == "1");
+    env.SetUtf8("P0_VK_YCBCR_SHIM", vkShimOn ? "1" : "0");
+    // 选中的 Vulkan ICD：仅给 QEMU 子进程设置 VK_DRIVER_FILES/VK_ICD_FILENAMES；空=交给系统 loader 自动选择。
+    const std::wstring vkIcdPath = Utf8ToWide(EnvStr("P0_VK_ICD_PATH", ""));
+    if (!vkIcdPath.empty() && FileExists(vkIcdPath)) {
+        env.Set(L"VK_DRIVER_FILES", vkIcdPath);
+        env.Set(L"VK_ICD_FILENAMES", vkIcdPath);
+    } else {
+        env.Clear(L"VK_DRIVER_FILES");
+        env.Clear(L"VK_ICD_FILENAMES");
+    }
 
     int smp = EnvInt("P0_QEMU_SMP_CORES", EnvInt("P0_SMP_CORES", HostDefaultCpuCores()));
     if (smp < 1) smp = HostDefaultCpuCores();
@@ -618,8 +634,9 @@ NativeLaunchResult LaunchNativeQemu() {
     } else {
         env.Clear(L"P0_GUEST_LITTLE_CAP");
     }
-    Logf("LAUNCH arm64 cpu split=%s smp=%d dual=%d p=%d e=%d",
-         clusterSplit.c_str(), smp, dualCluster ? 1 : 0, pCores, eCores);
+    Logf("LAUNCH arm64 cpu split=%s smp=%d dual=%d p=%d e=%d vulkan=%s shim=%d icd=%s",
+         clusterSplit.c_str(), smp, dualCluster ? 1 : 0, pCores, eCores, vk.c_str(), vkShimOn ? 1 : 0,
+         vkIcdPath.empty() ? "(auto)" : WideToUtf8(vkIcdPath).c_str());
     int memMb = EnvInt("P0_QEMU_MEM_MB", HostDefaultMemMb());
     if (memMb < 1024) memMb = 1024;
     std::string dispSize = EnvStr("P0_DISPLAY_SIZE", "1280x720");
@@ -629,8 +646,8 @@ NativeLaunchResult LaunchNativeQemu() {
             ? "androidboot.qemu.hwcodec.avcdec=2 androidboot.qemu.hwcodec.hevcdec=2 androidboot.qemu.hwcodec.vpxdec=2 "
             : "";
     const std::string vulkanPart =
-        vk == "0" ? "androidboot.hardware.vulkan=none androidboot.qemu.cpuvulkan.version=0 "
-                  : "androidboot.hardware.vulkan=ranchu androidboot.qemu.cpuvulkan.version=4206592 ";
+        vk == "0" ? "androidboot.hardware.vulkan=none androidboot.qemu.cpuvulkan.version=0 androidboot.debug.hwui.renderer=skiagl "
+                  : "androidboot.hardware.vulkan=ranchu androidboot.qemu.cpuvulkan.version=4206592 androidboot.debug.renderengine.backend=skiavk androidboot.debug.hwui.renderer=skiagl ";
     std::string app =
         "console=ttyAMA0 earlycon=pl011,0x9000000 clocksource=pit no_timer_check loop.max_part=7 "
         "ramoops.mem_address=0xff018000 ramoops.mem_size=0x10000 memmap=0x10000$0xff018000 printk.devkmsg=on "
@@ -638,7 +655,7 @@ NativeLaunchResult LaunchNativeQemu() {
         "androidboot.qemu.avd_name=p0a androidboot.qemu.skin=" + dispSize +
         " androidboot.qemu.vsync=120 androidboot.hardware.gltransport=pipe androidboot.qemu.gltransport.name=pipe "
         "androidboot.qemu.gltransport.drawFlushInterval=800 androidboot.opengles.version=196608 "
-        "androidboot.debug.hwui.renderer=skiagl androidboot.debug.sf.nobootanimation=1 "
+        "androidboot.debug.sf.nobootanimation=1 "
         "androidboot.dalvik.vm.heapsize=576m androidboot.logcat=*:I androidboot.serialno=EMULATOR37X4X2X0 "
         "mac80211_hwsim.radios=0 " + vulkanPart +
         "androidboot.qemu.virtiowifi=1 androidboot.qemu.settings.system.screen_off_timeout=2147483647 " +
@@ -722,6 +739,7 @@ NativeLaunchResult LaunchNativeQemu() {
 
 #else  // x64
     env.SetUtf8("P0_GFX_VULKAN", EnvStr("P0_GFX_VULKAN", "1").empty() ? "1" : EnvStr("P0_GFX_VULKAN", "1"));
+    env.Clear(L"P0_VK_YCBCR_SHIM");  // x64 原生 Vulkan 不需要兼容包 shim，保持原样不启用
     env.Set(L"ANDROID_AVD_HOME", JoinPath(root, L"avd"));
     if (loggingOn) {
         env.SetUtf8("P0_PRESENT_LOG", "1");

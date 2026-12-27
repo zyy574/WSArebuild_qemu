@@ -682,13 +682,6 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
 
         glStr += maxVersionToFeatureString(guestExtVer);
         glStr += " ";
-        static int extDiagCount = 0;
-        if (extDiagCount++ < 10 && fb->hasEmulationGl()) {
-            GFXSTREAM_ERROR("P0-DIAG guest GL_EXTENSIONS max=%d -> %s dynamic=%d",
-                            (int)fb->getMaxGlesVersion(),
-                            maxVersionToFeatureString(guestExtVer),
-                            (int)features.GlesDynamicVersion.enabled());
-        }
     }
 
     if (name == GL_VERSION) {
@@ -795,10 +788,6 @@ static uint32_t rcCreateContext(uint32_t config,
     }
 
     HandleType ret = fb->createEmulatedEglContext(config, share, (GLESApi)glVersion);
-    static int diagCount = 0;
-    if (diagCount++ < 40) {
-        GFXSTREAM_ERROR("P0-DIAG rcCreateContext config=%u share=%u glVersion=%u -> handle=%u", config, share, glVersion, ret);
-    }
     return ret;
 }
 

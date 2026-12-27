@@ -40,6 +40,11 @@ enum class PostCmd {
     Exit = 5,
     Block = 6,
     PaintMultiDisplay = 7,
+    // P0: primary-display compose that will be followed immediately by a
+    // Post command on the same PostWorker thread. Skip the SyncThread
+    // callback hop because the following Post wait already guarantees the
+    // compose has run to completion.
+    ComposeNoWait = 8,
 };
 
 struct Post {

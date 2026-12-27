@@ -27,6 +27,8 @@
 #include <vulkan/vulkan.h>
 
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #if !defined(_WIN32)
@@ -769,6 +771,7 @@ void VirtioGpuFrontend::detachResource(uint32_t contextId, uint32_t resourceId) 
     if (resourceAsgOpt) {
         FrameBuffer::getFB()->enqueueAsyncCleanup(
             [asgBlob = resource.ShareRingBlob(), asgHandle = *resourceAsgOpt]() {
+                (void)asgBlob;
                 get_gfxstream_address_space_ops().destroy_handle(asgHandle);
             });
     }

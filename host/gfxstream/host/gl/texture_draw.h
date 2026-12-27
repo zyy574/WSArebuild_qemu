@@ -114,6 +114,7 @@ public:
         void destroy();
 
         bool preDraw();
+        bool isValid();
 
         void draw(GLuint program, GLint scaleSlot, intptr_t indexShift);
     };
@@ -122,6 +123,10 @@ public:
     TexturedLayer mBackgroundLayer;
     float mBackgroundOffset[2];
     float mBackgroundSize[2];
+    // P0: prepareForDrawLayer() binds the shared program/buffers/attributes
+    // once for a whole compose frame; drawLayer() skips its per-layer
+    // preDrawLayer() while this is true. cleanupForDrawLayer() clears it.
+    bool mLayerStateReady = false;
 };
 
 }  // namespace gl

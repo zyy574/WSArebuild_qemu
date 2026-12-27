@@ -1487,11 +1487,6 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
 
     const bool ycbcrShimEnabled =
         gfxstream::base::getEnvironmentVariable("P0_VK_YCBCR_SHIM") == "1";
-    if (gfxstream::base::getEnvironmentVariable("P0_VK_FORCE_API11") == "1" &&
-        maxApiVersion > VK_API_VERSION_1_1) {
-        GFXSTREAM_INFO("P0-DIAG clamping guestVulkanMaxApiVersion to 1.1.0");
-        maxApiVersion = VK_API_VERSION_1_1;
-    }
     vk::VkEmulation::Features vkEmulationFeatures = {
         .glInteropSupported = false,  // Set later.
         .deferredCommands =
@@ -1832,6 +1827,11 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
                 composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
             }
             m_postWorker->compose(std::move(composeRequest), std::move(composeCallback));
+            break;
+        }
+        case PostCmd::ComposeNoWait: {
+            auto composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
+            m_postWorker->composeNoWait(std::move(composeRequest));
             break;
         }
         case PostCmd::PaintMultiDisplay: {
@@ -3589,6 +3589,39 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
 }
 
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
+    // P0 primary-display fast path: compose + subwindow post used to wait on
+    // the compose callback (and its SyncThread hop) and then enqueue/await a
+    // second Post task. Enqueue both in order on the PostWorker thread and
+    // wait only once for the Post: the worker runs commands FIFO, so the
+    // post cannot run before compose finishes. Strictly displayId 0 + GL
+    // path; other displays keep the existing behavior untouched.
+    ComposeDevice* header = (ComposeDevice*)buffer;
+    if (needPost && header->version == 2) {
+        ComposeDevice_v2* headerV2 = (ComposeDevice_v2*)buffer;
+        bool canCombine = false;
+        if (headerV2->displayId == 0 && !m_useVulkanComposition && m_displayVk == nullptr) {
+            AutoLock lock(m_lock);
+            canCombine = (m_subWin != (EGLNativeWindowType)0);
+        }
+        if (canCombine) {
+            Post composeCmd;
+            composeCmd.composeVersion = 2;
+            composeCmd.composeBuffer.resize(bufferSize);
+            memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
+            composeCmd.cmd = PostCmd::ComposeNoWait;
+            {
+                AutoLock lock(m_lock);
+                sendPostWorkerCmd(std::move(composeCmd));
+            }
+            PostResult res =
+                postImplSync(headerV2->targetHandle, true, /*repaint=*/false, headerV2->displayId);
+            if (res.postedToMainDisplay) {
+                setGuestPostedAFrame();
+            }
+            return true;
+        }
+    }
+
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
     auto composeRes =

@@ -27,6 +27,7 @@
 #include <GLES3/gl31.h>
 #include <math.h>
 #include <stdio.h>
+#include <cstdlib>
 
 #include <numeric>
 #include <optional>
@@ -3069,11 +3070,6 @@ GL_APICALL void  GL_APIENTRY glGetShaderSource(GLuint shader, GLsizei bufsize, G
 
 
 GL_APICALL const GLubyte* GL_APIENTRY glGetString(GLenum name){
-    static int p0GsCount = 0;
-    if ((name == GL_VENDOR || name == GL_RENDERER || name == GL_VERSION || name == GL_SHADING_LANGUAGE_VERSION) && p0GsCount++ < 80) {
-        GLEScontext* p0ctx = s_eglIface ? s_eglIface->getGLESContext() : nullptr;
-        GFXSTREAM_ERROR("P0-DIAG glGetString name=0x%x ctx=%p tls=%p", name, p0ctx, (void*)&s_eglIface);
-    }
     GET_CTX_RET(NULL)
     static const GLubyte SHADING[] = "OpenGL ES GLSL ES 1.0.17";
     static const GLubyte SHADING30[] = "OpenGL ES GLSL ES 3.00";

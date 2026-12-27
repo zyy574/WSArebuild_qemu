@@ -54,6 +54,11 @@ class PostWorker {
     void compose(std::unique_ptr<FlatComposeRequest> composeRequest,
                  std::unique_ptr<Post::CompletionCallback> composeCallback);
 
+    // P0: run compose without scheduling a completion callback. Used only
+    // when the next queued Post command will wait for the compose result on
+    // the same worker thread.
+    void composeNoWait(std::unique_ptr<FlatComposeRequest> composeRequest);
+
     // paintMultiDisplay: paint one external display's current color buffer
     // into its window on the post thread. Triggered by
     // setDisplayColorBuffer so external frames do not wait for the next

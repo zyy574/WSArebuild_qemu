@@ -17,6 +17,7 @@
 #include "gles_version_detector.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "gfxstream/strings.h"
@@ -103,15 +104,12 @@ GLESDispatchMaxVersion calcMaxVersionFromDispatch(const gfxstream::host::Feature
     GLESDispatchMaxVersion maxVersion =
        GLES_DISPATCH_MAX_VERSION_3_1;
     const char* forceMax = getenv("P0_MAX_GLES");
-    GFXSTREAM_ERROR("P0-DIAG calcMaxVersionFromDispatch P0_MAX_GLES=%s dynamic=%d",
-                    forceMax ? forceMax : "(null)", (int)features.GlesDynamicVersion.enabled());
     if (forceMax) {
         const int forced = atoi(forceMax);
         GLESDispatchMaxVersion forcedResult = GLES_DISPATCH_MAX_VERSION_3_1;
         if (forced == 2) forcedResult = GLES_DISPATCH_MAX_VERSION_2;
         else if (forced == 30) forcedResult = GLES_DISPATCH_MAX_VERSION_3_0;
         else if (forced == 31 || forced == 3) forcedResult = GLES_DISPATCH_MAX_VERSION_3_1;
-        GFXSTREAM_ERROR("P0-DIAG forced max gles -> %d", (int)forcedResult);
         return forcedResult;
     }
 

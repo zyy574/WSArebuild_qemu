@@ -196,6 +196,11 @@ struct Probe {
     int defaultMemMb = 0;
     int defaultCpu = 0;
     bool defaultVulkan = false;
+    bool vkCompat = false;      // ARM64：检测到兼容包 Vulkan（D3DMappingLayers / Doze）
+    bool vkNative = false;      // ARM64：检测到原生 Vulkan（非兼容包）
+    bool defaultShim = false;   // ARM64：默认开启兼容包 Vulkan 兼容修复（shim）
+    bool nativeTry = false;     // ARM64：用户在初始化提示中选择尝试原生 Vulkan
+    std::wstring defaultIcd;    // ARM64：默认 Vulkan ICD 选择（compat/native/路径）
     std::wstring warnings;
 };
 
@@ -328,16 +333,28 @@ Probe RunProbe() {
     Probe p;
     p.whpx = ProbeWhpx();
     p.wgl = ProbeWgl();
-    p.vulkan = ProbeVulkan(p.vulkanDevices);
     p.totalRamMb = p0::HostTotalMemMb();
     p.physicalCores = p0::HostPhysicalCoreCount();
     p.pCores = p0::HostPCoreCount();
     p.defaultMemMb = p0::HostDefaultMemMb();
     p.defaultCpu = p0::HostDefaultCpuCores();
 #if defined(_M_ARM64)
-    // ARM64 Vulkan 适配仍挂起，首发默认关闭；仅检测并提示。
-    p.defaultVulkan = false;
+    // 按宿主 Vulkan 提供方决定默认值：
+    //   兼容包 Vulkan（含既有原生又有兼容包）→ 默认开启 Vulkan + 兼容修复 shim，ICD 默认选兼容包；
+    //   仅原生 Vulkan → 默认关闭（setup 提示未测试并询问是否尝试），不启用 shim；
+    //   无 Vulkan → 默认关闭。
+    {
+        const p0::HostVulkanInfo vi = p0::HostVulkan();
+        p.vulkan = vi.devices > 0;
+        p.vulkanDevices = vi.devices;
+        p.vkCompat = vi.compatible;
+        p.vkNative = vi.native;
+        p.defaultVulkan = vi.compatible;
+        p.defaultShim = vi.compatible;
+        p.defaultIcd = p0::DefaultVulkanIcdSelection(vi);
+    }
 #else
+    p.vulkan = ProbeVulkan(p.vulkanDevices);
     p.defaultVulkan = p.vulkan;
 #endif
     if (!p.whpx) {
@@ -355,6 +372,17 @@ Probe RunProbe() {
     }
 #endif
     if (!p.vulkan) p.warnings += L"ℹ 未检测到 Vulkan 设备（vulkan-1.dll 或物理设备不可用）。\r\n";
+#if defined(_M_ARM64)
+    if (p.vkCompat) {
+        p.warnings += L"ℹ 检测到兼容包 Vulkan（Microsoft D3DMappingLayers / Doze）：默认开启 Vulkan 与兼容修复（shim），"
+                      L"Vulkan ICD 默认选择兼容包。\r\n";
+        if (p.vkNative)
+            p.warnings += L"ℹ 同时检测到原生 Vulkan：默认仍按兼容包 Vulkan 配置；可在管理器“选项”中选择 Vulkan ICD。\r\n";
+    } else if (p.vkNative) {
+        p.warnings += L"⚠ 检测到原生 Vulkan 驱动（非兼容包提供）：ARM64 原生 Vulkan 路径未测试，默认关闭且不使用 shim；"
+                      L"初始化时会询问是否尝试（也可稍后在管理器“选项”中手动开启）。\r\n";
+    }
+#endif
     return p;
 }
 
@@ -519,7 +547,18 @@ std::wstring WriteDefaults(const std::wstring& root, const Probe& p) {
     addStr("memPolicy", "smart");
     addBool("workingSetTrim", true);
     addNum("smartIdleSec", 90);
+    #if defined(_M_ARM64)
+    // 旧 settings.json 已有 vulkanEnabled 时不在此覆盖、也不写 vulkanDefaultV2 标记，
+    // 由 p0mgr 启动时按宿主 Vulkan 提供方一次性迁移（兼容包→开+shim，原生/无→关）。
+    if (j["vulkanEnabled"].isNull()) {
+        j.set("vulkanEnabled", Json::Bool(p.defaultVulkan));
+        j.set("vulkanShimEnabled", Json::Bool(p.defaultShim));
+        j.set("vulkanIcd", Json::Str(Narrow(p.defaultIcd)));
+        j.set("vulkanDefaultV2", Json::Bool(true));
+    }
+#else
     addBool("vulkanEnabled", p.defaultVulkan);
+#endif
     addBool("freezeMask", true);
     return p0::WriteFileAll(path, j.dump()) ? L"" : (L"写入 settings.json 失败: " + path);
 }
@@ -742,8 +781,35 @@ std::wstring ReadVersion(const std::wstring& root, std::wstring& manifestArch) {
 }
 
 std::wstring BuildReport(const std::wstring& root, const std::wstring& version, const Probe& p) {
-    wchar_t buf[2048];
+    wchar_t buf[4096];
     const bool hybrid = p.pCores != p.physicalCores;
+#if defined(_M_ARM64)
+    std::wstring defVkText;
+    if (p.defaultVulkan) {
+        if (p.defaultShim) {
+            std::wstring icdText;
+            if (p.defaultIcd == L"compat")
+                icdText = L"兼容包（D3DMappingLayers / Doze）";
+            else if (p.defaultIcd == L"auto")
+                icdText = L"自动";
+            else if (p.defaultIcd == L"native")
+                icdText = L"原生（系统默认）";
+            else {
+                size_t pos = p.defaultIcd.find_last_of(L"\\/");
+                icdText = L"原生（" + (pos == std::wstring::npos ? p.defaultIcd : p.defaultIcd.substr(pos + 1)) + L"）";
+            }
+            defVkText = L"开启（兼容包 Vulkan + 兼容修复 shim；ICD：" + icdText + L"）";
+        } else if (p.nativeTry) {
+            defVkText = L"开启（尝试原生 Vulkan，未测试；不启用 shim）";
+        } else {
+            defVkText = L"开启";
+        }
+    } else {
+        defVkText = (p.vkNative && !p.vkCompat) ? L"关闭（原生 Vulkan 未测试）" : L"关闭";
+    }
+#else
+    std::wstring defVkText = p.defaultVulkan ? L"开启" : L"关闭";
+#endif
     swprintf_s(buf, _countof(buf),
                L"WSArebuild 便携版初始化\r\n"
                L"版本/架构: v%s %s\r\n"
@@ -769,7 +835,7 @@ std::wstring BuildReport(const std::wstring& root, const std::wstring& version, 
                p.vulkan ? L"[OK]  " : L"[WARN]",
                p.vulkan ? (L"（设备数 " + std::to_wstring(p.vulkanDevices) + L"）").c_str() : L"（不可用）",
                p.physicalCores, p.pCores, hybrid ? L"异构" : L"非异构", p.defaultCpu, p.totalRamMb, p.defaultMemMb,
-               p.defaultVulkan ? L"开启" : L"关闭", p.warnings.empty() ? L"" : (L"\r\n" + p.warnings + L"\r\n").c_str());
+               defVkText.c_str(), p.warnings.empty() ? L"" : (L"\r\n" + p.warnings + L"\r\n").c_str());
     return buf;
 }
 
@@ -783,6 +849,24 @@ int DoInstall(const std::wstring& root, bool silent, int autostartOverride) {
     }
     Probe p = RunProbe();
     bool autostart = (autostartOverride >= 0) ? (autostartOverride != 0) : false;
+#if defined(_M_ARM64)
+    // 仅原生 Vulkan（无兼容包）：ARM64 原生 Vulkan 未测试，初始化时明确提示并询问是否尝试。
+    if (!silent && p.vkNative && !p.vkCompat) {
+        int r = MessageBoxW(
+            nullptr,
+            L"检测到原生 Vulkan 驱动（非兼容包提供）。\r\n\r\n"
+            L"ARM64 原生 Vulkan 路径尚未测试，开启后可能出现渲染异常、黑屏或应用崩溃。\r\n"
+            L"是否尝试启用 Vulkan 加速？\r\n\r\n"
+            L"点击“是”：尝试开启 Vulkan（原生驱动，不启用兼容包 shim）\r\n"
+            L"点击“否”：保持默认关闭（推荐）",
+            L"WSArebuild 便携版初始化 - 原生 Vulkan 提示", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (r == IDYES) {
+            p.defaultVulkan = true;
+            p.defaultShim = false;
+            p.nativeTry = true;
+        }
+    }
+#endif
     if (!silent) {
         std::wstring rep = BuildReport(root, version, p);
         UINT flags = MB_YESNOCANCEL | (p.warnings.empty() ? MB_ICONINFORMATION : MB_ICONWARNING);
@@ -818,15 +902,19 @@ int DoInstall(const std::wstring& root, bool silent, int autostartOverride) {
         step(93, L"正在写入卸载信息...", L"当前用户卸载注册表项");
         err = SetupUninstallKey(root, version);
     }
-    char head[512];
+    char head[1024];
     SYSTEMTIME st{};
     GetLocalTime(&st);
     snprintf(head, sizeof(head),
              "WSArebuild portable setup\r\nversion=%s arch=%s root=%s\r\nwhpx=%d wgl=%d vulkan=%d(%d) "
-             "ram_mb=%d phys=%d pcores=%d default_mem_mb=%d default_cpu=%d default_vulkan=%d autostart=%d\r\n",
+             "vk_compat=%d vk_native=%d default_vulkan=%d default_shim=%d default_icd=%s "
+             "ram_mb=%d phys=%d pcores=%d default_mem_mb=%d default_cpu=%d autostart=%d\r\n",
              p0::WideToUtf8(version).c_str(), p0::WideToUtf8(ArchName()).c_str(), p0::WideToUtf8(root).c_str(),
-             p.whpx ? 1 : 0, p.wgl ? 1 : 0, p.vulkan ? 1 : 0, p.vulkanDevices, p.totalRamMb, p.physicalCores,
-             p.pCores, p.defaultMemMb, p.defaultCpu, p.defaultVulkan ? 1 : 0, autostart ? 1 : 0);
+             p.whpx ? 1 : 0, p.wgl ? 1 : 0, p.vulkan ? 1 : 0, p.vulkanDevices,
+             p.vkCompat ? 1 : 0, p.vkNative ? 1 : 0, p.defaultVulkan ? 1 : 0, p.defaultShim ? 1 : 0,
+             p0::WideToUtf8(p.defaultIcd).c_str(),
+             p.totalRamMb, p.physicalCores,
+             p.pCores, p.defaultMemMb, p.defaultCpu, autostart ? 1 : 0);
     log = std::string(head) + "time=" + std::to_string(st.wYear) + "-" + std::to_string(st.wMonth) + "-" +
           std::to_string(st.wDay) + " " + std::to_string(st.wHour) + ":" + std::to_string(st.wMinute) + "\n";
     if (err.empty()) log += "shortcut=" + Narrow(kManagerShortcutName) + "\nresult=OK\n";

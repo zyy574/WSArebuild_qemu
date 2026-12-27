@@ -1604,10 +1604,6 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkCreateInstance(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                  const VkInstanceCreateInfo* pCreateInfo,
                                  const VkAllocationCallbacks*, VkInstance* pInstance) {
-        GFXSTREAM_ERROR("P0-DIAG on_vkCreateInstance ORIG appVersion=0x%x extCount=%u", pCreateInfo->pApplicationInfo ? pCreateInfo->pApplicationInfo->apiVersion : 0, pCreateInfo->enabledExtensionCount);
-        for (uint32_t oi = 0; oi < pCreateInfo->enabledExtensionCount && oi < 16; ++oi) {
-            GFXSTREAM_ERROR("P0-DIAG INST ext[%u]=%s", oi, pCreateInfo->ppEnabledExtensionNames[oi]);
-        }
         std::vector<const char*> finalExts = filteredInstanceExtensionNames(
             pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames);
 
@@ -2040,10 +2036,6 @@ class VkDecoderGlobalState::Impl {
     void on_vkGetPhysicalDeviceFeatures2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                          Boxed<VkPhysicalDevice> boxed_physicalDevice,
                                          VkPhysicalDeviceFeatures2* pFeatures) {
-        static int p0Feat2Count = 0;
-        if (p0Feat2Count++ < 100) {
-            GFXSTREAM_ERROR("P0-DIAG on_vkGetPhysicalDeviceFeatures2 #%d", p0Feat2Count);
-        }
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
@@ -2292,6 +2284,26 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
+        // Windows Doze (vulkan_dzn) dereferences the output VkExternalImageFormatProperties
+        // without a null check when the input pNext chain has
+        // VkPhysicalDeviceExternalImageFormatInfo. Observed crash: Chrome 159 GPU process
+        // queries R8G8B8A8_UNORM external image format properties without asking for the
+        // output struct. Attach a scratch output struct for the host call and drop it after.
+        VkExternalImageFormatProperties p0ScratchExtImageFormatProps = {
+            VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES, nullptr, {}};
+        const bool p0UseFormatProperties2 =
+            (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+             physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) ||
+            hasInstanceExtension(physdevInfo->instance,
+                                 VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+        const bool p0AddedScratchExtImageFormatProps =
+            p0UseFormatProperties2 && extImageFormatInfo != nullptr &&
+            vk_find_struct<VkExternalImageFormatProperties>(pImageFormatProperties) == nullptr;
+        if (p0AddedScratchExtImageFormatProps) {
+            p0ScratchExtImageFormatProps.pNext = pImageFormatProperties->pNext;
+            pImageFormatProperties->pNext = &p0ScratchExtImageFormatProps;
+        }
+
         if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
             physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
             res = vk->vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, pImageFormatInfo,
@@ -2317,6 +2329,9 @@ class VkDecoderGlobalState::Impl {
                 physicalDevice, pImageFormatInfo->format, pImageFormatInfo->type,
                 pImageFormatInfo->tiling, pImageFormatInfo->usage, pImageFormatInfo->flags,
                 &pImageFormatProperties->imageFormatProperties);
+        }
+        if (p0AddedScratchExtImageFormatProps) {
+            pImageFormatProperties->pNext = p0ScratchExtImageFormatProps.pNext;
         }
         if (res != VK_SUCCESS) {
             return res;
@@ -2346,10 +2361,6 @@ class VkDecoderGlobalState::Impl {
                                                 VkFormatProperties* pFormatProperties) {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
-        static int p0FmtCount = 0;
-        if (p0FmtCount++ < 200) {
-            GFXSTREAM_ERROR("P0-DIAG on_vkGetPhysicalDeviceFormatProperties fmt=%d", (int)format);
-        }
         getPhysicalDeviceFormatPropertiesCore<VkFormatProperties>(
             [vk](VkPhysicalDevice physicalDevice, VkFormat format,
                  VkFormatProperties* pFormatProperties) {
@@ -2444,7 +2455,6 @@ class VkDecoderGlobalState::Impl {
         vk->vkGetPhysicalDeviceProperties(physicalDevice, pProperties);
 
         m_vkEmulation->applyApiVersionLimits(pProperties->apiVersion);
-        GFXSTREAM_ERROR("P0-DIAG on_vkGetPhysicalDeviceProperties api=0x%x", pProperties->apiVersion);
     }
 
     void on_vkGetPhysicalDeviceProperties2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -2493,7 +2503,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         m_vkEmulation->applyApiVersionLimits(pProperties->properties.apiVersion);
-        GFXSTREAM_ERROR("P0-DIAG on_vkGetPhysicalDeviceProperties2 api=0x%x", pProperties->properties.apiVersion);
     }
 
     void on_vkGetPhysicalDeviceQueueFamilyProperties(
@@ -2657,11 +2666,6 @@ class VkDecoderGlobalState::Impl {
                                                      const char* pLayerName,
                                                      uint32_t* pPropertyCount,
                                                      VkExtensionProperties* pProperties) {
-        static int p0EnumDevExtCount = 0;
-        if (p0EnumDevExtCount++ < 200) {
-            GFXSTREAM_ERROR("P0-DIAG on_vkEnumerateDeviceExtensionProperties #%d countPtr=%d",
-                            p0EnumDevExtCount, pPropertyCount ? (int)*pPropertyCount : -1);
-        }
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
@@ -2688,6 +2692,27 @@ class VkDecoderGlobalState::Impl {
 
         if (m_vkEmulation->isShaderFloatControls2Disabled()) {
             allowedDeviceExtensions.erase(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+        }
+
+        // Chrome/Skia enables VkPhysicalDeviceSubgroupSizeControlFeatures::subgroupSizeControl
+        // whenever VK_EXT_subgroup_size_control is advertised, without checking that the host
+        // supports the feature. The guest driver (gfxstream embedded Mesa, vk_device_init)
+        // then rejects vkCreateDevice with VK_ERROR_FEATURE_NOT_PRESENT. Hide the extension
+        // from the guest when the host lacks the feature (same condition as the ycbcr shim
+        // in on_vkGetPhysicalDeviceFeatures2 / on_vkCreateDevice).
+        if (m_vkEmulation->isYcbcrEmulationEnabled() &&
+            !m_vkEmulation->supportsSamplerYcbcrConversion()) {
+            VkPhysicalDeviceSubgroupSizeControlFeatures supSg = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES, nullptr, VK_FALSE,
+                VK_FALSE};
+            VkPhysicalDeviceFeatures2 supF2 = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supSg, {}};
+            if (vk->vkGetPhysicalDeviceFeatures2) {
+                vk->vkGetPhysicalDeviceFeatures2(physicalDevice, &supF2);
+            }
+            if (!supSg.subgroupSizeControl) {
+                allowedDeviceExtensions.erase(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            }
         }
 
         properties.erase(
@@ -2787,11 +2812,6 @@ class VkDecoderGlobalState::Impl {
                                VkDevice* pDevice) {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
-
-        GFXSTREAM_ERROR("P0-DIAG on_vkCreateDevice ORIG extCount=%u", pCreateInfo->enabledExtensionCount);
-        for (uint32_t oi = 0; oi < pCreateInfo->enabledExtensionCount && oi < 32; ++oi) {
-            GFXSTREAM_ERROR("P0-DIAG ORIG ext[%u]=%s", oi, pCreateInfo->ppEnabledExtensionNames[oi]);
-        }
 
         if (m_vkEmulation->isShaderFloatControls2Disabled()) {
             VkResult validationRes = vk_util::validateShaderFloatControls2CreateInfo(pCreateInfo);
@@ -3369,10 +3389,6 @@ class VkDecoderGlobalState::Impl {
         if (mLogging) {
             GFXSTREAM_INFO("%s: (end)", __func__);
         }
-        GFXSTREAM_ERROR("P0-DIAG on_vkCreateDevice returning SUCCESS extCount=%u", createInfoFiltered.enabledExtensionCount);
-        for (uint32_t ei = 0; ei < createInfoFiltered.enabledExtensionCount && ei < 32; ++ei) {
-            GFXSTREAM_ERROR("P0-DIAG ext[%u]=%s", ei, createInfoFiltered.ppEnabledExtensionNames[ei]);
-        }
 
         return VK_SUCCESS;
     }
@@ -3380,7 +3396,6 @@ class VkDecoderGlobalState::Impl {
     void on_vkGetDeviceQueue(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                              Boxed<VkDevice> boxed_device, uint32_t queueFamilyIndex, uint32_t queueIndex,
                              VkQueue* pQueue) {
-        GFXSTREAM_ERROR("P0-DIAG on_vkGetDeviceQueue family=%u index=%u", queueFamilyIndex, queueIndex);
         VkDeviceQueueInfo2 info2 = {
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
             .pNext = nullptr,
@@ -4000,7 +4015,6 @@ class VkDecoderGlobalState::Impl {
 
     void on_vkDestroyDevice(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                             Boxed<VkDevice> boxed_device, const VkAllocationCallbacks*) {
-        GFXSTREAM_ERROR("P0-DIAG on_vkDestroyDevice called");
         auto device = unbox_VkDevice(boxed_device);
 
         processDelayedRemovesForDevice(device);
@@ -9795,7 +9809,6 @@ class VkDecoderGlobalState::Impl {
                                     Boxed<VkDevice> boxed_device,
                                     const VkCommandPoolCreateInfo* pCreateInfo,
                                     const VkAllocationCallbacks*, VkCommandPool* pCommandPool) {
-        GFXSTREAM_ERROR("P0-DIAG on_vkCreateCommandPool called");
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
         if (!pCreateInfo) {

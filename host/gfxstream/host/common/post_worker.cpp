@@ -186,6 +186,15 @@ void PostWorker::compose(std::unique_ptr<FlatComposeRequest> composeRequest,
     }));
 }
 
+void PostWorker::composeNoWait(std::unique_ptr<FlatComposeRequest> composeRequest) {
+    auto packagedComposeRequest = std::shared_ptr<FlatComposeRequest>(std::move(composeRequest));
+    runTask(std::packaged_task<void()>([packagedComposeRequest, this] {
+        auto completedFuture = composeImpl(*packagedComposeRequest);
+        m_composeTargetToComposeFuture.emplace(packagedComposeRequest->targetHandle,
+                                               completedFuture);
+    }));
+}
+
 void PostWorker::paintMultiDisplay(uint32_t displayId, uint32_t cbHandle) {
     runTask(std::packaged_task<void()>([this, displayId, cbHandle] {
         paintMultiDisplayImpl(displayId, cbHandle);

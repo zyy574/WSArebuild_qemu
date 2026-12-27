@@ -1494,6 +1494,8 @@ void RenderOptions() {
         int policy = 1;  // 0=最小化内存占用, 1=智能管理
         bool workSet = true;  // 清空 QEMU 宿主工作集总开关
         bool vulkan = true;
+        bool vkShim = false;       // ARM64：兼容包 Vulkan 兼容修复（P0_VK_YCBCR_SHIM）
+        std::string vkIcd;         // ARM64：选择的 Vulkan ICD（compat/native/auto/路径）
         bool logEnabled = false;  // 全局日志开关（默认关）
         bool browserPass = true;  // 浏览器内链直通（默认开）
         bool browserDebug = false;  // 浏览器日志记录完整 URL
@@ -1518,6 +1520,8 @@ void RenderOptions() {
         d.policy = (c.memPolicy == MemPolicy::Minimize) ? 0 : 1;
         d.workSet = c.workingSetTrim;
         d.vulkan = c.vulkanEnabled;
+        d.vkShim = c.vulkanShimEnabled;
+        d.vkIcd = c.vulkanIcd;
         d.logEnabled = c.logEnabled;
         d.browserPass = c.browserPassThrough;
         d.browserDebug = c.browserDebugLog;
@@ -1539,7 +1543,8 @@ void RenderOptions() {
                  d.mode != (int)c.runMode || d.zram != c.zramAlg ||
                  fabsf(d.zramPct - (float)c.zramPct) > 0.05f || draftPolicy != c.memPolicy ||
                  d.workSet != c.workingSetTrim ||
-                 d.vulkan != c.vulkanEnabled || d.logEnabled != c.logEnabled ||
+                 d.vulkan != c.vulkanEnabled || d.vkShim != c.vulkanShimEnabled || d.vkIcd != c.vulkanIcd ||
+                 d.logEnabled != c.logEnabled ||
                  d.browserPass != c.browserPassThrough || d.browserDebug != c.browserDebugLog ||
                  !SameFileShare(d.fileCfg, c.fileShare) ||
                  fabsf(d.densityK - (float)c.densityK) > 0.0005f ||
@@ -1705,10 +1710,77 @@ void RenderOptions() {
             ImGui::InputInt("##vmDataMax", &d.dataMax, 8, 0);
             DimWrapped("8–512；稀疏 qcow2，按实际写入占用宿主空间；下次启动实例时生效。");
 
+            #if defined(_M_ARM64)
+            {
+                const HostVulkanInfo vkHost = HostVulkan();
+                ImGui::Checkbox("启用 Vulkan 加速", &d.vulkan);
+                if (vkHost.compatible && vkHost.native)
+                    DimWrapped("检测到兼容包 Vulkan（Microsoft D3DMappingLayers / Doze）与原生 Vulkan；"
+                               "默认按兼容包 Vulkan 配置（开启 Vulkan + 兼容修复），可在下方选择 Vulkan ICD。");
+                else if (vkHost.compatible)
+                    DimWrapped("检测到兼容包 Vulkan（Microsoft D3DMappingLayers / Doze），默认开启 Vulkan 与兼容修复（shim）。");
+                else if (vkHost.native)
+                    DimWrapped("未检测到兼容包 Vulkan（当前为原生 Vulkan 驱动）。ARM64 原生 Vulkan 路径未测试，"
+                               "默认关闭；如要尝试可手动开启（原生 Vulkan 不需要兼容修复）。");
+                else
+                    DimWrapped("未检测到可用 Vulkan 设备；开启后 guest Vulkan 初始化可能失败。");
+
+                // Vulkan ICD 选择：兼容包 Doze / 原生驱动 JSON / 自动
+                auto IcdLabel = [](const std::string& val) -> std::string {
+                    if (val == "compat") return "兼容包 Vulkan（D3DMappingLayers / Doze）";
+                    if (val == "native") return "原生 Vulkan（系统默认）";
+                    if (val == "auto" || val.empty()) return "自动（系统默认）";
+                    std::wstring w = Utf8ToWide(val);
+                    size_t p = w.find_last_of(L"\\/");
+                    std::string fn = WideToUtf8(p == std::wstring::npos ? w : w.substr(p + 1));
+                    return "原生 Vulkan（" + fn + "）";
+                };
+                ImGui::TextUnformatted("Vulkan ICD（驱动）");
+                ImGui::SetNextItemWidth(380 * s);
+                if (ImGui::BeginCombo("##vkIcd", IcdLabel(d.vkIcd).c_str())) {
+                    if (vkHost.compatible &&
+                        ImGui::Selectable("兼容包 Vulkan（D3DMappingLayers / Doze）", d.vkIcd == "compat"))
+                        d.vkIcd = "compat";
+                    for (const auto& np : vkHost.nativeIcdPaths) {
+                        std::string val = WideToUtf8(np);
+                        std::string label = IcdLabel(val) + "##" + val;
+                        if (ImGui::Selectable(label.c_str(), d.vkIcd == val)) d.vkIcd = val;
+                    }
+                    if (vkHost.native && vkHost.nativeIcdPaths.empty() &&
+                        ImGui::Selectable("原生 Vulkan（系统默认）", d.vkIcd == "native"))
+                        d.vkIcd = "native";
+                    if (ImGui::Selectable("自动（系统默认）", d.vkIcd == "auto" || d.vkIcd.empty()))
+                        d.vkIcd = "auto";
+                    ImGui::EndCombo();
+                }
+                DimWrapped("下次启动实例时生效：通过 VK_DRIVER_FILES 强制指定该 ICD JSON 给 QEMU/gfxstream；"
+                           "“自动”则不强制，由系统 Vulkan loader 选择。");
+
+                const bool selCompat = VulkanIcdSelectionIsCompat(vkHost, d.vkIcd);
+                if (vkHost.compatible) {
+                    if (!selCompat) d.vkShim = false;
+                    const bool shimSelectable = d.vulkan && selCompat;
+                    if (!shimSelectable) ImGui::BeginDisabled();
+                    ImGui::Checkbox("启用兼容包 Vulkan 兼容修复（shim）", &d.vkShim);
+                    if (!shimSelectable) ImGui::EndDisabled();
+                    if (!selCompat)
+                        DimWrapped("兼容修复（shim）仅适用于兼容包提供的 Vulkan；当前选择的 ICD 不需要 shim。");
+                    else if (!d.vulkan)
+                        DimWrapped("需先开启 Vulkan 加速后才可选择兼容修复（shim）。");
+                    else
+                        DimWrapped("仅兼容包 Vulkan（Microsoft D3DMappingLayers / Doze）需要该兼容修复；原生 Vulkan 不需要。");
+                } else {
+                    d.vkShim = false;
+                }
+            }
+            DimWrapped("Vulkan 开关、Vulkan ICD 与兼容修复在下次启动实例时生效。");
+            DimWrapped("data 容量上限与 Vulkan 开关在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
+#else
             ImGui::Checkbox("启用 Vulkan 加速", &d.vulkan);
             DimWrapped("全局开关：关闭后启动 QEMU 时传入 P0_GFX_VULKAN=0，guest 不使用 gfxstream Vulkan；"
                        "下次启动实例时生效。用于对比排查应用是否依赖 Vulkan 或兼容性异常。");
             DimWrapped("data 容量上限与 Vulkan 开关在下次启动实例时生效（调大后 guest 启动自动扩容；缩小需重置数据盘）。");
+#endif
         }
     }
     ImGui::Spacing();
@@ -1982,6 +2054,22 @@ void RenderOptions() {
             c.memPolicy = (d.policy == 0) ? MemPolicy::Minimize : MemPolicy::Smart;
             c.workingSetTrim = d.workSet;
             c.vulkanEnabled = d.vulkan;
+#if defined(_M_ARM64)
+            {
+                const HostVulkanInfo vkHost = HostVulkan();
+                bool validIcd = d.vkIcd == "compat" || d.vkIcd == "native" || d.vkIcd == "auto" ||
+                                (!d.vkIcd.empty() && FileExists(Utf8ToWide(d.vkIcd)));
+                if (d.vkIcd == "compat" && !vkHost.compatible) validIcd = false;
+                if (!validIcd) d.vkIcd = WideToUtf8(DefaultVulkanIcdSelection(vkHost));
+                c.vulkanIcd = d.vkIcd;
+                const bool selCompat = VulkanIcdSelectionIsCompat(vkHost, c.vulkanIcd);
+                if (!selCompat) d.vkShim = false;
+                c.vulkanShimEnabled = d.vkShim && selCompat;
+            }
+#else
+            c.vulkanIcd = "auto";
+            c.vulkanShimEnabled = false;
+#endif
             c.logEnabled = d.logEnabled;
             c.browserPassThrough = d.browserPass;
             c.browserDebugLog = d.browserDebug;
@@ -2002,11 +2090,14 @@ void RenderOptions() {
             if (fabs(c.zramPct - old.zramPct) > 0.05) addRestartField("ZRAM 容量比例");
             if (c.dataMaxGb != old.dataMaxGb) addRestartField("data 容量上限");
             if (c.vulkanEnabled != old.vulkanEnabled) addRestartField("Vulkan 开关");
+            if (c.vulkanShimEnabled != old.vulkanShimEnabled) addRestartField("Vulkan 兼容修复");
+            if (c.vulkanIcd != old.vulkanIcd) addRestartField("Vulkan ICD");
             if (c.logEnabled != old.logEnabled) addRestartField("日志开关");
-            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d logEnabled=%d browserPassThrough=%d browserDebugLog=%d densityK=%.2f fontScaleK=%.2f",
+            Logf("UI options apply freeze=%d maxMem=%d cpu=%d eCpu=%d mode=%d idle=%d smartIdle=%d dataMaxGb=%d zramAlg=%s zramPct=%.2f memPolicy=%s workingSetTrim=%d vulkan=%d vkShim=%d vkIcd=%s logEnabled=%d browserPassThrough=%d browserDebugLog=%d densityK=%.2f fontScaleK=%.2f",
                  d.freeze ? 1 : 0, c.memMb, c.cpuCores, c.eCores, d.mode, c.idleTimeoutSec, c.smartIdleSec, c.dataMaxGb,
                  c.zramAlg.c_str(), c.zramPct, c.memPolicy == MemPolicy::Minimize ? "minimize" : "smart",
-                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.logEnabled ? 1 : 0,
+                 c.workingSetTrim ? 1 : 0, c.vulkanEnabled ? 1 : 0, c.vulkanShimEnabled ? 1 : 0,
+                 c.vulkanIcd.c_str(), c.logEnabled ? 1 : 0,
                  c.browserPassThrough ? 1 : 0, c.browserDebugLog ? 1 : 0, c.densityK, c.fontScaleK);
             g_eng->PostSetFreezeMask(d.freeze);
             g_eng->PostSetVmConfig(c);

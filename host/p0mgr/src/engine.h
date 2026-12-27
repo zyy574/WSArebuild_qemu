@@ -56,11 +56,19 @@ struct VmConfig {
     double densityK = 0.65;   // 默认：200% Windows 缩放时 213*2*0.65≈277（等比例锚定 277）
     double fontScaleK = 1.05;
     // 全局 Vulkan 开关（P0_GFX_VULKAN=1/0；下次启动实例生效）
-    // ARM64 上 Vulkan 适配暂时挂起，默认关闭；x64 默认开启。
+    // ARM64 默认值按宿主 Vulkan 提供方决定：兼容包 Vulkan（D3DMappingLayers/Doze）→ 开 + shim 开；
+    // 原生 Vulkan 或未检测到 → 关（原生 Vulkan 未测试，可在管理器手动开启尝试）；x64 默认开。
 #if defined(_M_ARM64)
     bool vulkanEnabled = false;
+    // 兼容包 Vulkan 兼容修复（P0_VK_YCBCR_SHIM；仅 ARM64 兼容包 Vulkan 使用，原生 Vulkan 不需要）
+    bool vulkanShimEnabled = false;
+    // 选择的 Vulkan ICD：L"compat"=兼容包 Doze ICD；L"native"/L"auto" 或原生 ICD JSON 完整路径
+    // （UTF-8 存储；仅 ARM64 使用，x64 不提供该选项）
+    std::string vulkanIcd = "auto";
 #else
     bool vulkanEnabled = true;
+    bool vulkanShimEnabled = false;  // x64 不提供 shim 选项，恒为 false
+    std::string vulkanIcd = "auto";  // x64 不提供 ICD 选项，忽略
 #endif
     // 全局日志开关（默认关闭）：关闭时不写 p0mgr.log、p0mgr-crash.txt、QEMU/guest/gfx 日志；
     // 管理器自身日志立即生效，QEMU/guest 日志在下次启动实例时生效。

@@ -720,6 +720,217 @@ bool IsPidAlive(DWORD pid) {
     return w == WAIT_TIMEOUT;  // 尚未退出
 }
 
+namespace {
+
+std::wstring LowerWide(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+bool PackageHasDznManifest(const std::wstring& root) {
+    if (root.empty()) return false;
+    return FileExists(root + L"\\dzn_icd.arm64.json") || FileExists(root + L"\\dzn_icd.x64.json");
+}
+
+// 当前用户已安装 Microsoft.D3DMappingLayers（OpenCL/OpenGL 兼容包自带的 Doze Vulkan）时，
+// HKCU AppModel Repository 里会有包项且 PackageRootFolder 下存在 dzn_icd.*.json。
+// 该路径普通用户可读（WindowsApps 目录本身不可枚举，但包根目录内文件可访问）。
+bool DetectCompatPackageDir(std::wstring& outDir) {
+    const wchar_t* kPath =
+        L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel"
+        L"\\Repository\\Packages";
+    HKEY base = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kPath, 0, KEY_READ, &base) != ERROR_SUCCESS) return false;
+    bool found = false;
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[512];
+        DWORD n = (DWORD)_countof(name);
+        LONG r = RegEnumKeyExW(base, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        if (LowerWide(name).rfind(L"microsoft.d3dmappinglayers", 0) != 0) continue;
+        HKEY sub = nullptr;
+        if (RegOpenKeyExW(base, name, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
+        wchar_t root[1024] = {};
+        DWORD bytes = sizeof(root);
+        DWORD type = 0;
+        if (RegQueryValueExW(sub, L"PackageRootFolder", nullptr, &type, reinterpret_cast<LPBYTE>(root), &bytes) ==
+                ERROR_SUCCESS &&
+            type == REG_SZ) {
+            std::wstring dir(root);
+            if (PackageHasDznManifest(dir)) {
+                outDir = dir;
+                found = true;
+            }
+        }
+        RegCloseKey(sub);
+        if (found) break;
+    }
+    RegCloseKey(base);
+    return found;
+}
+
+// 官方 Khronos ICD 注册（HKLM\SOFTWARE\Khronos\Vulkan\Drivers）里指向真实文件的非兼容包 JSON。
+std::vector<std::wstring> DetectNativeIcds() {
+    std::vector<std::wstring> out;
+    HKEY base = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\Vulkan\\Drivers", 0, KEY_READ, &base) !=
+        ERROR_SUCCESS)
+        return out;
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[1024];
+        DWORD n = (DWORD)_countof(name);
+        LONG r = RegEnumValueW(base, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        std::wstring path(name);
+        if (path.empty()) continue;
+        std::wstring low = LowerWide(path);
+        if (low.find(L"d3dmappinglayers") != std::wstring::npos) continue;
+        if (low.find(L"\\dzn_") != std::wstring::npos) continue;
+        if (FileExists(path)) out.push_back(path);
+    }
+    RegCloseKey(base);
+    return out;
+}
+
+struct alignas(8) VkAppInfoMin {
+    uint32_t sType;
+    const void* pNext;
+    const char* pApplicationName;
+    uint32_t applicationVersion;
+    const char* pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+};
+struct alignas(8) VkInstCreateInfoMin {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    const VkAppInfoMin* pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+};
+// VkPhysicalDeviceProperties 前缀（只读 deviceName）+ 足够大的尾部占位，避免按旧头文件尺寸写越界。
+struct alignas(8) VkPhysDevPropsMin {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char deviceName[256];
+    unsigned char extra[1028];  // 使整体 >= sizeof(VkPhysicalDeviceProperties)（约 824B）且 8 字节对齐
+};
+
+}  // namespace
+
+HostVulkanInfo ProbeHostVulkan() {
+    HostVulkanInfo info;
+    std::wstring pkgDir;
+    const bool pkgCompat = DetectCompatPackageDir(pkgDir);
+    if (pkgCompat) {
+        std::wstring armJson = pkgDir + L"\\dzn_icd.arm64.json";
+        std::wstring x64Json = pkgDir + L"\\dzn_icd.x64.json";
+        if (FileExists(armJson))
+            info.compatIcdPath = armJson;
+        else if (FileExists(x64Json))
+            info.compatIcdPath = x64Json;
+    }
+    info.nativeIcdPaths = DetectNativeIcds();
+    const bool regNative = !info.nativeIcdPaths.empty();
+
+    HMODULE vk = LoadLibraryW(L"vulkan-1.dll");
+    if (vk) {
+        using CreateFn = int32_t (*)(const VkInstCreateInfoMin*, const void*, void**);
+        using EnumFn = int32_t (*)(void*, uint32_t*, void**);
+        using PropsFn = void (*)(void*, VkPhysDevPropsMin*);
+        using DestroyFn = void (*)(void*, const void*);
+        auto create = reinterpret_cast<CreateFn>(GetProcAddress(vk, "vkCreateInstance"));
+        auto enumerate = reinterpret_cast<EnumFn>(GetProcAddress(vk, "vkEnumeratePhysicalDevices"));
+        auto props = reinterpret_cast<PropsFn>(GetProcAddress(vk, "vkGetPhysicalDeviceProperties"));
+        auto destroy = reinterpret_cast<DestroyFn>(GetProcAddress(vk, "vkDestroyInstance"));
+        if (create && enumerate) {
+            VkAppInfoMin app{};
+            app.sType = 0;  // VK_STRUCTURE_TYPE_APPLICATION_INFO
+            app.pApplicationName = "WSArebuild";
+            app.applicationVersion = 1;
+            app.pEngineName = "WSArebuild";
+            app.engineVersion = 1;
+            app.apiVersion = (1u << 22);  // 1.0
+            VkInstCreateInfoMin ci{};
+            ci.sType = 1;  // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+            ci.pApplicationInfo = &app;
+            void* inst = nullptr;
+            if (create(&ci, nullptr, &inst) == 0 && inst) {
+                uint32_t n = 0;
+                if (enumerate(inst, &n, nullptr) == 0) {
+                    info.enumerated = true;
+                    if (n > 0 && n <= 64) {
+                        void* devs[64] = {};
+                        uint32_t got = n;
+                        if (enumerate(inst, &got, devs) == 0) {
+                            for (uint32_t i = 0; i < got && i < 64; ++i) {
+                                std::string devName;
+                                if (props && devs[i]) {
+                                    VkPhysDevPropsMin p{};
+                                    props(devs[i], &p);
+                                    p.deviceName[255] = 0;
+                                    devName = p.deviceName;
+                                }
+                                info.devices++;
+                                info.deviceNames.push_back(Utf8ToWide(devName));
+                                if (LowerAscii(devName).rfind("microsoft direct3d12", 0) == 0)
+                                    info.compatDevices++;
+                                else
+                                    info.nativeDevices++;
+                            }
+                        }
+                    }
+                }
+                if (destroy) destroy(inst, nullptr);
+            }
+        }
+        FreeLibrary(vk);
+    }
+    info.compatible = info.compatDevices > 0 || pkgCompat;
+    info.native = info.nativeDevices > 0 || regNative;
+    return info;
+}
+
+const HostVulkanInfo& HostVulkan() {
+    static const HostVulkanInfo cached = ProbeHostVulkan();
+    return cached;
+}
+
+std::wstring DefaultVulkanIcdSelection(const HostVulkanInfo& info) {
+    // 既有兼容包 Vulkan 又有原生 Vulkan 时，默认配置按兼容包 Vulkan 算。
+    if (info.compatible) return L"compat";
+    if (!info.nativeIcdPaths.empty()) return info.nativeIcdPaths.front();
+    if (info.native) return L"native";
+    return L"auto";
+}
+
+std::wstring ResolveVulkanIcdPath(const HostVulkanInfo& info, const std::string& setting) {
+    if (setting.empty() || setting == "auto") return L"";
+    if (setting == "compat") return info.compatIcdPath;
+    if (setting == "native") return L"";
+    std::wstring p = Utf8ToWide(setting);
+    if (!p.empty() && FileExists(p)) return p;
+    // 记录的原生 ICD 路径已失效（驱动更新等）：按当前主机默认回退。
+    if (info.compatible) return info.compatIcdPath;
+    if (!info.nativeIcdPaths.empty()) return info.nativeIcdPaths.front();
+    return L"";
+}
+
+bool VulkanIcdSelectionIsCompat(const HostVulkanInfo& info, const std::string& setting) {
+    if (!info.compatible) return false;
+    if (setting == "compat") return true;
+    if (setting.empty() || setting == "auto") return !info.native && info.nativeIcdPaths.empty();
+    return false;
+}
+
 void MessageBoxInfo(const std::wstring& text) { MessageBoxW(nullptr, text.c_str(), L"P0 管理器", MB_OK | MB_ICONINFORMATION); }
 void MessageBoxErr(const std::wstring& text) { MessageBoxW(nullptr, text.c_str(), L"P0 管理器 - 错误", MB_OK | MB_ICONERROR); }
 
