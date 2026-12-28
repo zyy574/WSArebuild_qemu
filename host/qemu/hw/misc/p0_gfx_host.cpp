@@ -11,6 +11,8 @@
  */
 #include "qemu/osdep.h"
 #include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <dbghelp.h>   /* MiniDumpWriteDump：崩溃时落 minidump 供离线分析 */
 #include <algorithm>
 #include <atomic>
@@ -172,7 +174,8 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    (LPCSTR)addr, &mod);
                 if (mod) GetModuleFileNameA(mod, path, sizeof(path));
-                fprintf(f, "[p0-veh] av addr=%p info0=%llx module=%s off=0x%llx\n", addr,
+                fprintf(f, "[p0-veh] av addr=%p fault=%p info0=%llx module=%s off=0x%llx\n", addr,
+                        (void*)ep->ExceptionRecord->ExceptionInformation[1],
                         (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0], path,
                         (unsigned long long)((char*)addr - (char*)mod));
                 /* 走栈：扫 sp 起 2KB 范围内的字，凡是落在已加载模块映像里的都记下来
@@ -180,10 +183,34 @@ static LONG WINAPI p0_veh(EXCEPTION_POINTERS* ep)
                 CONTEXT* c = ep->ContextRecord;
                 if (c) {
 #if defined(_M_ARM64)
-                    /* ARM64 CONTEXT: Pc/Sp (no Rip/Rsp fields). */
+                    /* ARM64 CONTEXT: Pc/Sp (no Rip/Rsp fields).  Dump the full
+                     * integer register file: for the OpenGLOn12 memcpy AV we
+                     * need x0..x2 (dst/src/len), x30 (caller in OpenGLOn12),
+                     * x19/x21 (state-atom index/context in st_validate_state)
+                     * to tell a gfxstream state mismatch from a driver bug. */
                     uintptr_t spv = (uintptr_t)c->Sp;
                     fprintf(f, "[p0-veh] tid=%lu pc=%p sp=%p\n",
                             (unsigned long)GetCurrentThreadId(), (void*)c->Pc, (void*)c->Sp);
+                    fprintf(f, "[p0-veh] regs x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx\n",
+                            (unsigned long long)c->X[0], (unsigned long long)c->X[1],
+                            (unsigned long long)c->X[2], (unsigned long long)c->X[3],
+                            (unsigned long long)c->X[4], (unsigned long long)c->X[5],
+                            (unsigned long long)c->X[6], (unsigned long long)c->X[7]);
+                    fprintf(f, "[p0-veh] regs x8=%llx x9=%llx x10=%llx x11=%llx x12=%llx x13=%llx x14=%llx x15=%llx\n",
+                            (unsigned long long)c->X[8], (unsigned long long)c->X[9],
+                            (unsigned long long)c->X[10], (unsigned long long)c->X[11],
+                            (unsigned long long)c->X[12], (unsigned long long)c->X[13],
+                            (unsigned long long)c->X[14], (unsigned long long)c->X[15]);
+                    fprintf(f, "[p0-veh] regs x16=%llx x17=%llx x18=%llx x19=%llx x20=%llx x21=%llx x22=%llx x23=%llx\n",
+                            (unsigned long long)c->X[16], (unsigned long long)c->X[17],
+                            (unsigned long long)c->X[18], (unsigned long long)c->X[19],
+                            (unsigned long long)c->X[20], (unsigned long long)c->X[21],
+                            (unsigned long long)c->X[22], (unsigned long long)c->X[23]);
+                    fprintf(f, "[p0-veh] regs x24=%llx x25=%llx x26=%llx x27=%llx x28=%llx x29=%llx x30=%llx\n",
+                            (unsigned long long)c->X[24], (unsigned long long)c->X[25],
+                            (unsigned long long)c->X[26], (unsigned long long)c->X[27],
+                            (unsigned long long)c->X[28], (unsigned long long)c->X[29],
+                            (unsigned long long)c->X[30]);
 #else
                     uintptr_t spv = (uintptr_t)c->Rsp;
                     fprintf(f, "[p0-veh] tid=%lu rip=%p rsp=%p\n",
@@ -739,7 +766,7 @@ static int p0_slot_of_gfx_window(HWND h)
 }
 
 static P0AppFrame* p0_appframe_find(const std::string& pkg);
-static bool p0_loading_create(const std::string& pkg, const std::string& title, const std::string& icon);
+static bool p0_loading_create(const std::string& pkg, const std::wstring& title, const std::string& icon);
 static P0AppFrame* p0_appframe_ensure(const std::string& pkg, int slot, int dispGuest);
 static void p0_appframe_apply_icon(P0AppFrame* af, const std::string& iconPath);
 static void p0_appframe_bind(P0AppFrame* af, int slot, int dispGuest, bool holdReveal);
@@ -841,6 +868,16 @@ static std::wstring p0ctl_u8_to_wide(const std::string& s)
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
     return w;
 }
+static std::string p0ctl_wide_to_u8(const std::wstring& w)
+{
+    std::string s;
+    if (w.empty()) return s;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return s;
+    s.resize((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
 static std::string p0ctl_err(const char* e)
 {
     return std::string("{\"ok\":false,\"error\":\"") + e + "\"}";
@@ -903,7 +940,7 @@ static void p0ctl_exec_on_ui(P0CtlReq* req)
         if (pkgStr.empty()) {
             req->reply = p0ctl_err("pkg required");
         } else {
-            req->reply = p0_loading_create(pkgStr, title, iconPath) ? "{\"ok\":true}" : p0ctl_err("loading frame failed");
+            req->reply = p0_loading_create(pkgStr, p0ctl_u8_to_wide(title), iconPath) ? "{\"ok\":true}" : p0ctl_err("loading frame failed");
         }
     } else if (cmd == "ENUM") {
         std::string r = "{\"ok\":true,\"windows\":[";
@@ -2217,8 +2254,110 @@ static bool p0_hostime_enabled()
     return s_enabled > 0;
 }
 
+static void p0_post_ui(void (*fn)(void*), void* arg); /* defined below */
+static void p0_hostime_ui_event(void* arg);
+
 static std::mutex g_hostimeMx;
 static SOCKET g_hostimeClient = INVALID_SOCKET;
+
+/* S1 touch-input support: guest -> host control messages on the same
+ * HostIME TCP connection (reverse direction, same 4B LE length + UTF-8
+ * framing as host -> guest text commits):
+ *   FOCUS 1 <inputType> / FOCUS 0 0
+ *   ANCHOR x1 y1 x2 y2   (normalized 0..1 coarse editor rect, sent once)
+ * A reader thread owns the guest->host side; UI tidying (OSK, candidate
+ * anchoring) is posted to the UI thread because HWND/COM/IMM are UI-bound. */
+struct P0HostimeShared {
+    bool textFocused = false;
+    int inputType = 0;
+    bool hasAnchor = false;
+    float ax1 = 0, ay1 = 0, ax2 = 0, ay2 = 1;
+    ULONGLONG anchorTick = 0;
+};
+static P0HostimeShared g_hostimeShared;
+static std::mutex g_hostimeStateMx;
+
+/* UI-thread-only touch context: a guest text focus only auto-opens the
+ * Windows touch keyboard when it follows a recent non-caption touch. */
+static ULONGLONG g_hostimeLastTouchTick = 0;
+static POINT g_hostimeLastTouchScreen = {0, 0};
+static HWND g_hostimeLastTouchRoot = nullptr;
+/* Coarse touch point that produced the current guest text focus.  Used to
+ * decide whether a later tap in the same area may re-open a manually closed
+ * touch keyboard while the guest field is still focused. */
+static POINT g_hostimeFocusTouchScreen = {0, 0};
+static bool g_hostimeFocusTouchValid = false;
+static HWND g_hostimeFocusTouchRoot = nullptr;
+
+static void p0_hostime_note_touch(HWND h, POINT screenPt, bool caption)
+{
+    if (!p0_hostime_enabled() || caption || !h) return;
+    g_hostimeLastTouchTick = GetTickCount64();
+    g_hostimeLastTouchScreen = screenPt;
+    HWND root = GetAncestor(h, GA_ROOT);
+    g_hostimeLastTouchRoot = root ? root : h;
+}
+
+static void p0_hostime_handle_guest_msg(const std::string& rawIn)
+{
+    std::string msg = rawIn;
+    while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n' ||
+                            msg.back() == ' ' || msg.back() == '\t')) {
+        msg.pop_back();
+    }
+    if (msg.empty()) return;
+    if (msg.rfind("FOCUS ", 0) == 0) {
+        int on = 0, it = 0;
+        if (sscanf(msg.c_str(), "FOCUS %d %d", &on, &it) < 1) return;
+        {
+            std::lock_guard<std::mutex> lk(g_hostimeStateMx);
+            if (on) {
+                if (!g_hostimeShared.textFocused) {
+                    g_hostimeShared.hasAnchor = false;
+                    g_hostimeShared.anchorTick = 0;
+                }
+                g_hostimeShared.textFocused = true;
+                g_hostimeShared.inputType = it;
+            } else {
+                g_hostimeShared.textFocused = false;
+                g_hostimeShared.hasAnchor = false;
+                g_hostimeShared.anchorTick = 0;
+            }
+        }
+        LOGF_ALWAYS("[p0-hostime] guest focus=%d inputType=0x%x\n", on ? 1 : 0,
+                    on ? it : 0);
+        p0_post_ui(p0_hostime_ui_event, (void*)(intptr_t)(on ? 1 : 2));
+    } else if (msg.rfind("ANCHOR ", 0) == 0) {
+        float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (sscanf(msg.c_str(), "ANCHOR %f %f %f %f", &x1, &y1, &x2, &y2) != 4) return;
+        if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) ||
+            !std::isfinite(y2)) return;
+        auto clamp01 = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
+        x1 = clamp01(x1); y1 = clamp01(y1); x2 = clamp01(x2); y2 = clamp01(y2);
+        if (x2 < x1) std::swap(x1, x2);
+        if (y2 < y1) std::swap(y1, y2);
+        if (x2 - x1 < 0.002f) x2 = std::min(1.f, x1 + 0.002f);
+        if (y2 - y1 < 0.004f) y2 = std::min(1.f, y1 + 0.004f);
+        bool accepted = false;
+        {
+            std::lock_guard<std::mutex> lk(g_hostimeStateMx);
+            if (g_hostimeShared.textFocused) {
+                g_hostimeShared.ax1 = x1;
+                g_hostimeShared.ay1 = y1;
+                g_hostimeShared.ax2 = x2;
+                g_hostimeShared.ay2 = y2;
+                g_hostimeShared.hasAnchor = true;
+                g_hostimeShared.anchorTick = GetTickCount64();
+                accepted = true;
+            }
+        }
+        LOGF_ALWAYS("[p0-hostime] guest anchor %.4f,%.4f %.4f,%.4f%s\n",
+                    x1, y1, x2, y2, accepted ? "" : " (ignored: no text focus)");
+        if (accepted) p0_post_ui(p0_hostime_ui_event, (void*)(intptr_t)3);
+    } else {
+        LOGF("[p0-hostime] guest msg ignored: %s\n", msg.c_str());
+    }
+}
 
 static bool p0_hostime_send_all(SOCKET s, const char* data, int len)
 {
@@ -2285,11 +2424,45 @@ static void p0_hostime_listen_thread()
         {
             std::lock_guard<std::mutex> lk(g_hostimeMx);
             if (g_hostimeClient != INVALID_SOCKET) {
+                shutdown(g_hostimeClient, SD_BOTH);
                 closesocket(g_hostimeClient);
             }
             g_hostimeClient = c;
         }
-        LOGF("[p0-hostime] guest IME connected\n");
+        LOGF_ALWAYS("[p0-hostime] guest IME connected\n");
+        std::thread([](SOCKET s) {
+            std::vector<char> buf;
+            buf.reserve(256);
+            char tmp[512];
+            bool bad = false;
+            while (!bad) {
+                int r = recv(s, tmp, sizeof(tmp), 0);
+                if (r <= 0) break;
+                buf.insert(buf.end(), tmp, tmp + r);
+                size_t off = 0;
+                while (buf.size() - off >= 4) {
+                    const unsigned char* p = (const unsigned char*)buf.data() + off;
+                    uint32_t len = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                                   ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                    if (len == 0 || len > 4096) {
+                        LOGF_ALWAYS("[p0-hostime] bad guest frame len=%u\n", len);
+                        bad = true;
+                        break;
+                    }
+                    if (buf.size() - off < 4 + (size_t)len) break;
+                    std::string msg(buf.data() + off + 4, len);
+                    off += 4 + (size_t)len;
+                    p0_hostime_handle_guest_msg(msg);
+                }
+                if (off) buf.erase(buf.begin(), buf.begin() + (ptrdiff_t)off);
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_hostimeMx);
+                if (g_hostimeClient == s) g_hostimeClient = INVALID_SOCKET;
+            }
+            closesocket(s);
+            LOGF_ALWAYS("[p0-hostime] guest reader closed\n");
+        }, c).detach();
     }
 }
 
@@ -2310,6 +2483,7 @@ struct P0Imm {
     BOOL (WINAPI* releaseContext)(HWND, HIMC) = nullptr;
     LONG (WINAPI* getComp)(HIMC, DWORD, LPVOID, DWORD) = nullptr;
     BOOL (WINAPI* setCandidate)(HIMC, LPCANDIDATEFORM) = nullptr;
+    BOOL (WINAPI* setComposition)(HIMC, LPCOMPOSITIONFORM) = nullptr;
     bool ok = false;
 };
 
@@ -2329,6 +2503,8 @@ static const P0Imm& p0_imm()
                 GetProcAddress(h, "ImmGetCompositionStringW"));
             imm.setCandidate = reinterpret_cast<BOOL (WINAPI*)(HIMC, LPCANDIDATEFORM)>(
                 GetProcAddress(h, "ImmSetCandidateWindow"));
+            imm.setComposition = reinterpret_cast<BOOL (WINAPI*)(HIMC, LPCOMPOSITIONFORM)>(
+                GetProcAddress(h, "ImmSetCompositionWindow"));
             imm.ok = imm.getContext && imm.releaseContext && imm.getComp &&
                      imm.setCandidate;
         }
@@ -2339,9 +2515,445 @@ static const P0Imm& p0_imm()
     return imm;
 }
 
+/* ---- Host auto touch keyboard (Windows OSK) -----------------------------
+ * ITipInvocation::Toggle is what Explorer's taskbar button uses; it works
+ * even when the touch keyboard process is already running hidden.  COM /
+ * HWND calls happen on the UI thread only (via p0_post_ui). */
+struct P0ITipInvocation : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Toggle(HWND wnd) = 0;
+};
+static const GUID kP0CLSID_UIHostNoLaunch = {
+    0x4ce576fa, 0x83dc, 0x4f88, {0x95, 0x1c, 0x9d, 0x07, 0x82, 0xb4, 0xe3, 0x76}};
+static const GUID kP0IID_ITipInvocation = {
+    0x37c994e7, 0x432b, 0x4834, {0xa2, 0xf7, 0xdc, 0xe1, 0xf1, 0x3b, 0x83, 0x4b}};
+
+/* Win11's touch keyboard (TextInputHost) keeps a full-screen CoreWindow that
+ * stays IsWindowVisible==true even while hidden; hiding/showing is done via
+ * DWM cloaking.  The old IPTip_Main_Window check therefore reported "hidden"
+ * while the keyboard was actually on screen, so every new FOCUS toggled it
+ * back off.  Detect both the legacy IPTip window and the real Win11
+ * TextInputHost/TabTip CoreWindow (visible + uncloaked + sized). */
+struct P0HostimeOskEnumCtx {
+    bool found;
+    RECT rect;
+};
+
+static bool p0_hostime_proc_is_osk(DWORD pid)
+{
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[600] = {};
+    DWORD cap = 600;
+    BOOL ok = QueryFullProcessImageNameW(h, 0, path, &cap);
+    CloseHandle(h);
+    if (!ok) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    return _wcsicmp(base, L"TextInputHost.exe") == 0 ||
+           _wcsicmp(base, L"TabTip.exe") == 0 ||
+           _wcsicmp(base, L"osk.exe") == 0;
+}
+
+static int p0_hostime_dwm_cloaked(HWND w)
+{
+    typedef HRESULT(WINAPI* P0DwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
+    static P0DwmGetWindowAttribute s_fn = nullptr;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        HMODULE d = LoadLibraryW(L"dwmapi.dll");
+        if (d) {
+            s_fn = (P0DwmGetWindowAttribute)(void*)GetProcAddress(
+                d, "DwmGetWindowAttribute");
+        }
+    }
+    if (!s_fn) return 0;
+    int cloaked = 0;
+    /* DWMWA_CLOAKED = 14 */
+    if (FAILED(s_fn(w, 14, &cloaked, sizeof(cloaked)))) return 0;
+    return cloaked;
+}
+
+static BOOL CALLBACK p0_hostime_osk_enum_cb(HWND w, LPARAM lp)
+{
+    P0HostimeOskEnumCtx* ctx = (P0HostimeOskEnumCtx*)lp;
+    if (!ctx || !IsWindowVisible(w)) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(w, &r)) return TRUE;
+    const int ww = r.right - r.left;
+    const int hh = r.bottom - r.top;
+    if (ww < 80 || hh < 80) return TRUE;
+    wchar_t cls[64] = {};
+    GetClassNameW(w, cls, 64);
+    if (wcscmp(cls, L"IPTip_Main_Window") == 0) {
+        ctx->found = true;
+        ctx->rect = r;
+        return FALSE;
+    }
+    if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (!p0_hostime_proc_is_osk(pid)) return TRUE;
+    if (p0_hostime_dwm_cloaked(w) != 0) return TRUE;
+    ctx->found = true;
+    ctx->rect = r;
+    return FALSE;
+}
+
+static bool p0_hostime_osk_rect(RECT* out)
+{
+    P0HostimeOskEnumCtx ctx{};
+    EnumWindows(p0_hostime_osk_enum_cb, (LPARAM)&ctx);
+    if (!ctx.found) return false;
+    if (out) *out = ctx.rect;
+    return true;
+}
+
+static bool p0_hostime_osk_visible()
+{
+    return p0_hostime_osk_rect(nullptr);
+}
+
+static bool p0_hostime_tip_toggle()
+{
+    static bool s_comInited = false;
+    if (!s_comInited) {
+        s_comInited = true;
+        HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        LOGF_ALWAYS("[p0-hostime] CoInitializeEx -> 0x%08lx\n", (unsigned long)hrInit);
+    }
+    P0ITipInvocation* tip = nullptr;
+    HRESULT hr = CoCreateInstance(kP0CLSID_UIHostNoLaunch, nullptr,
+                                  CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
+                                  kP0IID_ITipInvocation, (void**)&tip);
+    if (FAILED(hr) || !tip) {
+        LOGF_ALWAYS("[p0-hostime] ITipInvocation CoCreateInstance failed hr=0x%08lx\n",
+                    (unsigned long)hr);
+        return false;
+    }
+    HRESULT hrToggle = tip->Toggle(GetDesktopWindow());
+    tip->Release();
+    LOGF_ALWAYS("[p0-hostime] ITipInvocation Toggle hr=0x%08lx\n", (unsigned long)hrToggle);
+    return SUCCEEDED(hrToggle);
+}
+
+/* A freshly-toggled-on touch keyboard can take a few hundred ms to uncloak;
+ * don't issue a second Toggle (which would close it again) while the first
+ * show is still animating in. */
+static ULONGLONG g_hostimeOskShowTick = 0;
+
+static void p0_hostime_osk_show(const char* why)
+{
+    if (p0_hostime_osk_visible()) {
+        LOGF_ALWAYS("[p0-hostime] osk already visible (%s)\n", why ? why : "?");
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (g_hostimeOskShowTick && now - g_hostimeOskShowTick < 900) {
+        LOGF_ALWAYS("[p0-hostime] osk show pending (%s, age=%llums)\n",
+                    why ? why : "?", (unsigned long long)(now - g_hostimeOskShowTick));
+        return;
+    }
+    bool ok = p0_hostime_tip_toggle();
+    g_hostimeOskShowTick = ok ? GetTickCount64() : 0;
+    if (!ok) {
+        wchar_t path[MAX_PATH] = {};
+        ExpandEnvironmentStringsW(
+            L"%CommonProgramFiles%\\microsoft shared\\ink\\TabTip.exe", path, MAX_PATH);
+        HINSTANCE hi = ShellExecuteW(nullptr, L"open", path, nullptr, nullptr, SW_SHOWNORMAL);
+        LOGF_ALWAYS("[p0-hostime] osk TabTip fallback path=%ls hr=%p\n", path, (void*)hi);
+    }
+    LOGF_ALWAYS("[p0-hostime] osk show why=%s toggle_ok=%d vis_after=%d\n",
+                why ? why : "?", ok ? 1 : 0, p0_hostime_osk_visible() ? 1 : 0);
+}
+
+static void p0_hostime_osk_hide(const char* why)
+{
+    if (!p0_hostime_osk_visible()) {
+        g_hostimeOskShowTick = 0;
+        return;
+    }
+    bool ok = p0_hostime_tip_toggle();
+    if (ok) g_hostimeOskShowTick = 0;
+    if (!ok) {
+        HWND w = FindWindowW(L"IPTip_Main_Window", nullptr);
+        if (w) PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0);
+    }
+    LOGF_ALWAYS("[p0-hostime] osk hide why=%s toggle_ok=%d vis_after=%d\n",
+                why ? why : "?", ok ? 1 : 0, p0_hostime_osk_visible() ? 1 : 0);
+}
+
 /* Window currently composing (UI thread only; only the focused window
  * can be composing at a time). */
 static HWND s_hostimeComposing = nullptr;
+static bool s_hostimeCandidateFromAnchor = false;
+
+static int p0_hostime_dpi(HWND h)
+{
+    typedef UINT (WINAPI* GetDpiForWindowFn)(HWND);
+    static GetDpiForWindowFn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE u = GetModuleHandleA("user32.dll");
+        fn = u ? (GetDpiForWindowFn)(void*)GetProcAddress(u, "GetDpiForWindow") : nullptr;
+    }
+    UINT dpi = (fn && h) ? fn(h) : 0;
+    return dpi >= 48 ? (int)dpi : 96;
+}
+
+/* Content rectangle of the root window (screen coords).  P0AppFrame and the
+ * main window have a caption strip at the top; GL child content starts below
+ * it and is exactly contentW x contentH. */
+static bool p0_hostime_root_content_screen(HWND h, RECT* out)
+{
+    if (!h || !out) return false;
+    HWND root = GetAncestor(h, GA_ROOT);
+    if (!root) root = h;
+    RECT cr{};
+    if (!GetClientRect(root, &cr)) return false;
+    POINT tl{cr.left, cr.top}, br{cr.right, cr.bottom};
+    ClientToScreen(root, &tl);
+    ClientToScreen(root, &br);
+    RECT r{tl.x, tl.y, br.x, br.y};
+    wchar_t cls[32] = {};
+    GetClassNameW(root, cls, 32);
+    if (wcscmp(cls, L"P0AppFrame") == 0) {
+        for (P0AppFrame* af : g_appFrames) {
+            if (!af || af->frame != root) continue;
+            const int cap = af->capH > 0 ? af->capH : 36;
+            const int cw = af->contentW > 0 ? af->contentW : (r.right - r.left);
+            const int ch = af->contentH > 0 ? af->contentH : (r.bottom - r.top - cap);
+            if (cw > 0 && ch > 0) {
+                r.left = tl.x;
+                r.top = tl.y + cap;
+                r.right = r.left + cw;
+                r.bottom = r.top + ch;
+            }
+            break;
+        }
+    } else if (root == g_hwnd) {
+        const int cap = g_capH[0] > 0 ? g_capH[0] : 36;
+        const int cw = g_clientW > 0 ? g_clientW : (r.right - r.left);
+        const int ch = g_clientH > 0 ? g_clientH : (r.bottom - r.top - cap);
+        if (cw > 0 && ch > 0) {
+            r.left = tl.x;
+            r.top = tl.y + cap;
+            r.right = r.left + cw;
+            r.bottom = r.top + ch;
+        }
+    } else if (wcscmp(cls, L"P0GfxFrame") == 0) {
+        const int slot = (int)(LONG_PTR)GetWindowLongPtr(root, GWLP_USERDATA) - 1;
+        if (p0_slot_valid(slot)) {
+            const int cap = g_capH[slot] > 0 ? g_capH[slot] : 36;
+            if (r.bottom - r.top > cap + 1) r.top = tl.y + cap;
+        }
+    }
+    if (r.right <= r.left || r.bottom <= r.top) return false;
+    *out = r;
+    return true;
+}
+
+/* Stable candidate anchor for this composition: prefer the one-shot coarse
+ * guest editor rect, fall back to the last touch point / cursor.  The point
+ * is placed just below the rect, flipped above when space is short (or the
+ * touch keyboard occupies the bottom), and clamped inside the app content. */
+static void p0_hostime_candidate_point(HWND h, POINT* outClient,
+                                       RECT* outAnchorScreen, bool* outFromAnchor)
+{
+    RECT cont{};
+    const bool hasCont = p0_hostime_root_content_screen(h, &cont);
+    RECT ar{};
+    bool fromAnchor = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hostimeStateMx);
+        if (g_hostimeShared.hasAnchor && hasCont) {
+            const int cw = cont.right - cont.left;
+            const int ch = cont.bottom - cont.top;
+            ar.left = cont.left + (int)lroundf(g_hostimeShared.ax1 * (float)cw);
+            ar.top = cont.top + (int)lroundf(g_hostimeShared.ay1 * (float)ch);
+            ar.right = cont.left + (int)lroundf(g_hostimeShared.ax2 * (float)cw);
+            ar.bottom = cont.top + (int)lroundf(g_hostimeShared.ay2 * (float)ch);
+            fromAnchor = true;
+        }
+    }
+    if (fromAnchor) {
+        ar.left = std::max(cont.left, std::min(cont.right - 1, ar.left));
+        ar.right = std::max(cont.left + 1, std::min(cont.right, ar.right));
+        ar.top = std::max(cont.top, std::min(cont.bottom - 1, ar.top));
+        ar.bottom = std::max(cont.top + 1, std::min(cont.bottom, ar.bottom));
+        if (ar.right <= ar.left) ar.right = std::min(cont.right, ar.left + 2);
+        if (ar.bottom <= ar.top) ar.bottom = std::min(cont.bottom, ar.top + 2);
+    } else {
+        POINT p{};
+        if (g_hostimeLastTouchTick) p = g_hostimeLastTouchScreen;
+        else GetCursorPos(&p);
+        if (hasCont) {
+            p.x = std::max(cont.left, std::min(cont.right - 1, p.x));
+            p.y = std::max(cont.top, std::min(cont.bottom - 1, p.y));
+        }
+        ar = {p.x - 1, p.y - 1, p.x + 1, p.y + 1};
+    }
+    RECT area = hasCont ? cont : ar;
+    const int dpi = p0_hostime_dpi(h);
+    const float scale = (float)dpi / 96.0f;
+    const int margin = std::max(8, (int)lroundf(10.0f * scale));
+    const int gap = std::max(4, (int)lroundf(8.0f * scale));
+    const int estW = (int)lroundf(340.0f * scale);
+    const int estH = (int)lroundf(220.0f * scale);
+    int safeTop = area.top + margin;
+    int safeBottom = area.bottom - margin;
+    RECT kr{};
+    if (p0_hostime_osk_rect(&kr)) {
+        const bool overlapsX = kr.left < area.right && kr.right > area.left;
+        if (overlapsX && kr.top > area.top && kr.top < area.bottom)
+            safeBottom = std::min(safeBottom, (int)kr.top - margin);
+    }
+    if (safeBottom < safeTop + estH / 2) safeBottom = area.bottom - margin;
+    const int estWc = std::min(estW, std::max(40, (int)(area.right - area.left) - 2 * margin));
+    int x = ar.left;
+    if (x + estWc > area.right - margin) x = area.right - margin - estWc;
+    if (x < area.left + margin) x = area.left + margin;
+    const int yBelow = ar.bottom + gap;
+    int y;
+    if (yBelow + estH <= safeBottom) {
+        y = yBelow;
+    } else {
+        const int yAbove = ar.top - gap - estH;
+        if (yAbove >= safeTop) {
+            y = yAbove;
+        } else {
+            y = safeBottom - estH;
+            if (y < safeTop) y = safeTop;
+        }
+    }
+    if (y + estH > area.bottom - margin) y = area.bottom - margin - estH;
+    if (y < area.top + margin) y = area.top + margin;
+    POINT pt{x, y};
+    ScreenToClient(h, &pt);
+    *outClient = pt;
+    *outAnchorScreen = ar;
+    *outFromAnchor = fromAnchor;
+}
+
+static void p0_hostime_apply_candidate(HWND h)
+{
+    const P0Imm& imm = p0_imm();
+    if (!imm.ok || !h || !IsWindow(h)) return;
+    HIMC himc = imm.getContext(h);
+    if (!himc) return;
+    POINT cpt{};
+    RECT ar{};
+    bool fromAnchor = false;
+    p0_hostime_candidate_point(h, &cpt, &ar, &fromAnchor);
+    CANDIDATEFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.dwIndex = 0;
+    cf.ptCurrentPos = cpt;
+    BOOL okCand = imm.setCandidate(himc, &cf);
+    BOOL okComp = TRUE;
+    if (imm.setComposition) {
+        COMPOSITIONFORM comp{};
+        comp.dwStyle = CFS_POINT;
+        comp.ptCurrentPos = cpt;
+        okComp = imm.setComposition(himc, &comp);
+    }
+    imm.releaseContext(h, himc);
+    s_hostimeCandidateFromAnchor = fromAnchor;
+    LOGF_ALWAYS("[p0-hostime] candidate src=%s client=%d,%d anchor_screen=%d,%d,%d,%d setCand=%d setComp=%d\n",
+                fromAnchor ? "guest-rect" : "fallback-touch", cpt.x, cpt.y,
+                ar.left, ar.top, ar.right, ar.bottom, okCand ? 1 : 0, okComp ? 1 : 0);
+}
+
+static void p0_hostime_ui_event(void* arg)
+{
+    const int ev = (int)(intptr_t)arg;
+    if (!p0_hostime_enabled()) return;
+    if (ev == 1) {
+        const ULONGLONG now = GetTickCount64();
+        const bool hasTouch = g_hostimeLastTouchTick != 0;
+        const ULONGLONG age = hasTouch ? now - g_hostimeLastTouchTick : 0;
+        const bool recentTouch = hasTouch && age <= 5000;
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+        const bool ours = fg && fgPid == GetCurrentProcessId();
+        LOGF_ALWAYS("[p0-hostime] ui focus=1 touch_age_ms=%lld recent_touch=%d fg_ours=%d\n",
+                    hasTouch ? (long long)age : -1LL, recentTouch ? 1 : 0, ours ? 1 : 0);
+        if (recentTouch && (ours || p0_hostime_osk_visible())) {
+            g_hostimeFocusTouchScreen = g_hostimeLastTouchScreen;
+            g_hostimeFocusTouchRoot = g_hostimeLastTouchRoot;
+            g_hostimeFocusTouchValid = (g_hostimeLastTouchRoot != nullptr);
+            p0_hostime_osk_show("guest-text-focus");
+        } else {
+            g_hostimeFocusTouchValid = false;
+            g_hostimeFocusTouchRoot = nullptr;
+            LOGF_ALWAYS("[p0-hostime] ui focus=1 skip osk (need recent touch in foreground)\n");
+        }
+    } else if (ev == 2) {
+        LOGF_ALWAYS("[p0-hostime] ui focus=0\n");
+        g_hostimeFocusTouchValid = false;
+        g_hostimeFocusTouchRoot = nullptr;
+        p0_hostime_osk_hide("guest-text-unfocus");
+    } else if (ev == 3) {
+        if (s_hostimeComposing && !s_hostimeCandidateFromAnchor) {
+            LOGF_ALWAYS("[p0-hostime] ui anchor arrived, reposition composition once\n");
+            p0_hostime_apply_candidate(s_hostimeComposing);
+        }
+    } else if (ev == 4) {
+        bool focused = false;
+        {
+            std::lock_guard<std::mutex> lk(g_hostimeStateMx);
+            focused = g_hostimeShared.textFocused;
+        }
+        if (!focused) return;
+        const ULONGLONG now = GetTickCount64();
+        const bool recentTouch =
+            g_hostimeLastTouchTick && now - g_hostimeLastTouchTick <= 2000;
+        if (!recentTouch) return;
+        if (!g_hostimeFocusTouchValid || !g_hostimeFocusTouchRoot) {
+            LOGF_ALWAYS("[p0-hostime] ui retap skip osk (no focus touch)\n");
+            return;
+        }
+        if (g_hostimeLastTouchRoot != g_hostimeFocusTouchRoot) {
+            LOGF_ALWAYS("[p0-hostime] ui retap skip osk (different window)\n");
+            return;
+        }
+        const int dpi = p0_hostime_dpi(g_hostimeFocusTouchRoot);
+        const float scale = (float)dpi / 96.0f;
+        const int dx = abs((int)g_hostimeLastTouchScreen.x -
+                           (int)g_hostimeFocusTouchScreen.x);
+        const int dy = abs((int)g_hostimeLastTouchScreen.y -
+                           (int)g_hostimeFocusTouchScreen.y);
+        const int maxDx = (int)lroundf(260.0f * scale);
+        const int maxDy = (int)lroundf(110.0f * scale);
+        if (dx > maxDx || dy > maxDy) {
+            LOGF_ALWAYS("[p0-hostime] ui retap skip osk (away dx=%d dy=%d max=%d,%d)\n",
+                        dx, dy, maxDx, maxDy);
+            return;
+        }
+        if (p0_hostime_osk_visible()) {
+            LOGF_ALWAYS("[p0-hostime] osk already visible (guest-retap)\n");
+            return;
+        }
+        p0_hostime_osk_show("guest-retap");
+    }
+}
+
+static void p0_hostime_note_tap(HWND h)
+{
+    if (!p0_hostime_enabled() || !h) return;
+    bool focused = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hostimeStateMx);
+        focused = g_hostimeShared.textFocused;
+    }
+    if (!focused) return;
+    HWND root = GetAncestor(h, GA_ROOT);
+    if (root) g_hostimeLastTouchRoot = root;
+    p0_post_ui(p0_hostime_ui_event, (void*)(intptr_t)4);
+}
 
 static bool p0_hostime_is_composing(HWND h)
 {
@@ -2361,21 +2973,9 @@ static bool p0_hostime_on_ime(HWND h, UINT msg, WPARAM /*wp*/, LPARAM lp)
     switch (msg) {
     case WM_IME_STARTCOMPOSITION: {
         s_hostimeComposing = h;
-        HIMC himc = imm.getContext(h);
-        if (himc) {
-            /* Anchor the candidate window at the mouse position so the
-             * user sees pinyin candidates next to the guest editor. */
-            CANDIDATEFORM cf{};
-            cf.dwStyle = CFS_POINT;
-            cf.dwIndex = 0;
-            POINT pt{};
-            GetCursorPos(&pt);
-            ScreenToClient(h, &pt);
-            cf.ptCurrentPos = pt;
-            imm.setCandidate(himc, &cf);
-            imm.releaseContext(h, himc);
-        }
-        LOGF("[p0-hostime] composition start hwnd=%p\n", (void*)h);
+        s_hostimeCandidateFromAnchor = false;
+        p0_hostime_apply_candidate(h);
+        LOGF_ALWAYS("[p0-hostime] composition start hwnd=%p\n", (void*)h);
         return true;
     }
     case WM_IME_COMPOSITION: {
@@ -2409,8 +3009,9 @@ static bool p0_hostime_on_ime(HWND h, UINT msg, WPARAM /*wp*/, LPARAM lp)
     case WM_IME_ENDCOMPOSITION:
         if (s_hostimeComposing == h) {
             s_hostimeComposing = nullptr;
+            s_hostimeCandidateFromAnchor = false;
         }
-        LOGF("[p0-hostime] composition end hwnd=%p\n", (void*)h);
+        LOGF_ALWAYS("[p0-hostime] composition end hwnd=%p\n", (void*)h);
         return true;
     default:
         return false;
@@ -3175,6 +3776,8 @@ struct P0TouchState {
     DWORD id = 0;
     int lastX = 0;
     int lastY = 0;
+    int downX = 0;
+    int downY = 0;
     ULONGLONG downTick = 0;
     ULONGLONG lastTick = 0;
     unsigned moves = 0;
@@ -3210,6 +3813,7 @@ static void p0_wm_touch_release(HWND h, P0TouchState& st, const char* why)
      * map entry this state may have come from.  Do not touch st after here. */
     const bool caption = st.caption;
     const int lx = st.lastX, ly = st.lastY;
+    const int downX = st.downX, downY = st.downY;
     const DWORD id = st.id;
     const unsigned moves = st.moves, msgs = st.msgs;
     const ULONGLONG downTick = st.downTick;
@@ -3219,6 +3823,10 @@ static void p0_wm_touch_release(HWND h, P0TouchState& st, const char* why)
         p0_caption_button_up(0, h, pt);
     } else {
         p0_wm_touch_route(h, lx, ly, 0, false);
+        const ULONGLONG dur = GetTickCount64() - downTick;
+        const bool smallMove = abs(lx - downX) <= 32 && abs(ly - downY) <= 32;
+        const bool normalUp = why && (strcmp(why, "up") == 0 || strcmp(why, "tap") == 0);
+        if (normalUp && dur <= 350 && smallMove) p0_hostime_note_tap(h);
     }
     LOGF_ALWAYS("[p0-touch] wm_touch up hwnd=%p id=%u moves=%u msgs=%u dur_ms=%llu caption=%d why=%s\n",
                 (void*)h, (unsigned)id, moves, msgs,
@@ -3313,6 +3921,8 @@ static LRESULT p0_wm_touch(HWND h, WPARAM wp, LPARAM lp)
         st.id = pick->dwID;
         st.lastX = pt.x;
         st.lastY = pt.y;
+        st.downX = pt.x;
+        st.downY = pt.y;
         st.downTick = now;
         st.lastTick = now;
         st.msgs = 1;
@@ -3321,6 +3931,9 @@ static LRESULT p0_wm_touch(HWND h, WPARAM wp, LPARAM lp)
             POINT cp = {pt.x, pt.y};
             p0_caption_button_down(0, h, cp);
         } else {
+            POINT spt = pt;
+            ClientToScreen(h, &spt);
+            p0_hostime_note_touch(h, spt, false);
             p0_wm_touch_route(h, pt.x, pt.y, 1, false);
         }
         LOGF_ALWAYS("[p0-touch] wm_touch down hwnd=%p id=%u x=%d y=%d caption=%d\n",
@@ -3337,6 +3950,9 @@ static LRESULT p0_wm_touch(HWND h, WPARAM wp, LPARAM lp)
                 POINT cp = {pt.x, pt.y};
                 p0_caption_mouse_move(0, h, cp);
             } else {
+                POINT spt = pt;
+                ClientToScreen(h, &spt);
+                p0_hostime_note_touch(h, spt, false);
                 p0_wm_touch_route(h, pt.x, pt.y, 1, true);
             }
         }
@@ -5393,7 +6009,7 @@ static void p0_paint_loading(P0AppFrame* af, HDC dc, const RECT& body, int dpi)
  * true) until reveal() clears it atomically with showing the live GL child --
  * so there is no dark gap.  Multiple apps opened during one cold boot each get
  * their own frame (cascaded so they do not sit exactly on top of each other). */
-static bool p0_loading_create(const std::string& pkg, const std::string& title, const std::string& icon)
+static bool p0_loading_create(const std::string& pkg, const std::wstring& title, const std::string& icon)
 {
     if (pkg.empty()) return false;
     if (P0AppFrame* existing = p0_appframe_find(pkg)) {
@@ -5404,8 +6020,7 @@ static bool p0_loading_create(const std::string& pkg, const std::string& title, 
     af->slot = -1; /* not bound to any screen yet */
     af->loading = true;
     af->hasApp = true;
-    std::string t = title.empty() ? pkg : title;
-    std::wstring wt = p0ctl_u8_to_wide(t);
+    std::wstring wt = title.empty() ? p0ctl_u8_to_wide(pkg) : title;
     wcsncpy_s(af->title, wt.c_str(), _TRUNCATE);
     SetWindowTextW(af->frame, wt.c_str());
     p0_appframe_apply_icon(af, icon.c_str());
@@ -5439,14 +6054,27 @@ static bool p0_loading_create(const std::string& pkg, const std::string& title, 
 }
 
 /* P0_LOADING_* (set by the manager for a cold shortcut launch): create the
- * first app's loading frame from the environment. */
+ * first app's loading frame from the environment.  p0mgr writes these with
+ * SetEnvironmentVariableW; reading them through narrow getenv() converts to
+ * the ANSI code page (GBK) and then decoding as UTF-8 garbles Chinese titles.
+ * Read wide and pass the title straight through as UTF-16. */
+static std::wstring p0ctl_get_env_w(const wchar_t* name)
+{
+    DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
+    if (n == 0) return std::wstring();
+    std::wstring s(n, L'\0');
+    DWORD got = GetEnvironmentVariableW(name, s.data(), n);
+    if (got == 0 || got >= n) return std::wstring();
+    s.resize(got);
+    return s;
+}
 static void p0_loading_create_from_env()
 {
-    const char* pkgEnv = getenv("P0_LOADING_PKG");
-    if (!pkgEnv || !pkgEnv[0]) return;
-    const char* titleEnv = getenv("P0_LOADING_TITLE");
-    const char* iconEnv = getenv("P0_LOADING_ICON");
-    p0_loading_create(pkgEnv, titleEnv && titleEnv[0] ? titleEnv : "", iconEnv && iconEnv[0] ? iconEnv : "");
+    const std::wstring pkgW = p0ctl_get_env_w(L"P0_LOADING_PKG");
+    if (pkgW.empty()) return;
+    const std::wstring titleW = p0ctl_get_env_w(L"P0_LOADING_TITLE");
+    const std::wstring iconW = p0ctl_get_env_w(L"P0_LOADING_ICON");
+    p0_loading_create(p0ctl_wide_to_u8(pkgW), titleW, p0ctl_wide_to_u8(iconW));
 }
 
 /* Shared fixed-mask body: blank theme background + centered app icon.
@@ -7315,14 +7943,18 @@ extern "C" int p0_gfx_host_init(void)
     features.HwcMultiConfigs.setEnabled(true);
     features.VulkanNullOptionalStrings.setEnabled(true);
     features.VulkanIgnoredHandles.setEnabled(true);
-    features.VulkanQueueSubmitWithCommands.setEnabled(true);
+    /* P0 Vulkan pipe fix: strict per-process seqno ordering wedges app-owned Vulkan
+     * pipes (VkEncoder sequence numbers vs ProcessResources sequence counter diverge
+     * across multiple streams in one process) and spins host RenderThreads forever.
+     * SurfaceFlinger remains fine without it; disable unconditionally. */
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
     /* 桌面 GPU 通常不暴露可选 Feature textureCompressionETC2，而 Android 应用/新版
      * Chromium Graphite(Dawn) 默认要求它。gfxstream 自带 GPU 解压仿真，官方 virtio
      * 路径默认开启；这里补齐，P0_VK_ETC2_EMU=0 可显式关闭对比。 */
     features.VulkanEtc2Emulation.setEnabled(getenv("P0_VK_ETC2_EMU") == nullptr ||
                                             atoi(getenv("P0_VK_ETC2_EMU")) != 0);
     features.YuvCache.setEnabled(true);
-    /* 通用优化：打开 gfxstream 的 async frame commands
+    /* P0 通用优化：打开 gfxstream 的 async frame commands
      * (ANDROID_EMU_async_frame_commands)。guest 侧 libEGL/Framework 已经支持：
      *   - HWC HostFrameComposer 的 rcCompose / rcDestroySyncKHR 走 async 版本，
      *     不再每帧对这两个命令做同步 write+read 往返（实测占 HWC 线程 ~55% CPU）；
