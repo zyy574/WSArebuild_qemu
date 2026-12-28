@@ -38,7 +38,7 @@ WSArebuild 是一套基于 QEMU 的开源 Android on Windows 运行环境，支�
 
 ## 快速开始
 
-1. 从 Releases 下载对应架构的发行包（`WSArebuild-V0.5.1-x64.zip` 或 `WSArebuild-V0.5.1-arm64.zip`）。
+1. 从 Releases 下载对应架构的发行包（`WSArebuild-V0.5.2-x64.zip` 或 `WSArebuild-V0.5.2-arm64.zip`）。
 2. 将压缩包完整解压到**可写**目录（例如 `D:\WSArebuild`，不要放在只读目录）。
 3. 运行根目录的 `WSArebuildSetup.exe`（或 `install.cmd`）。安装程序会：
    - 检测 Windows 虚拟机平台 / WHPX、WGL（OpenGL）与 Vulkan；

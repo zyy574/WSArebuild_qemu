@@ -38,7 +38,7 @@ Notes:
 
 ## Quick Start
 
-1. Download the release package for your architecture from Releases (`WSArebuild-V0.5.1-x64.zip` or `WSArebuild-V0.5.1-arm64.zip`).
+1. Download the release package for your architecture from Releases (`WSArebuild-V0.5.2-x64.zip` or `WSArebuild-V0.5.2-arm64.zip`).
 2. Extract the whole archive to a **writable** directory (for example `D:\WSArebuild`; do not use a read-only location).
 3. Run `WSArebuildSetup.exe` (or `install.cmd`) from the extracted root. The setup program will:
    - check Windows Hypervisor Platform / WHPX, WGL (OpenGL), and Vulkan;
