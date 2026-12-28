@@ -86,6 +86,42 @@ bool SpawnSelfGui() {
     return false;
 }
 
+// 便携发行包未完成初始化（未运行 WSArebuildSetup.exe）时拒绝启动管理器。
+// 返回 0 放行；9 未初始化。开发树（无 wsarebuild.json）不受影响。
+int CheckPortableSetup() {
+    std::wstring root = p0::FindPortableRoot();
+    if (root.empty()) return 0;
+    const std::wstring statePath = root + L"\\data\\setup-state.json";
+    const std::wstring settingsPath = root + L"\\data\\settings.json";
+    const std::wstring userdata = root + L"\\run\\ud-userdata.qcow2";
+    bool ok = false;
+    if (p0::FileExists(statePath)) {
+        std::string text;
+        p0::Json j = p0::Json::Obj();
+        bool parsed = false;
+        if (p0::ReadFileAll(statePath, text)) {
+            if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
+                (unsigned char)text[2] == 0xBF)
+                text.erase(0, 3);
+            parsed = p0::Json::parse(text, j);
+        }
+        ok = parsed && j.isObj() && j["result"].asStr("") == "ok" && p0::FileExists(userdata);
+    } else {
+        // 兼容旧版安装器（无 setup-state.json）：有配置且已展开 userdata 才视为已初始化
+        ok = p0::FileExists(settingsPath) && p0::FileExists(userdata);
+    }
+    if (ok) return 0;
+    p0::Logf("SETUP gate: portable root=%s not initialized, refuse to start", p0::WideToUtf8(root).c_str());
+    if (!p0::EnvFlag("P0MGR_TEST")) {
+        std::wstring msg =
+            L"WSArebuild 尚未完成初始设置，无法启动管理器。\r\n\r\n"
+            L"请先运行解压目录中的 WSArebuildSetup.exe（或 install.cmd）完成初始化，再重新打开管理器。\r\n\r\n"
+            L"解压目录: " + root;
+        MessageBoxW(nullptr, msg.c_str(), L"WSArebuild 管理器", MB_OK | MB_ICONERROR);
+    }
+    return 9;
+}
+
 int RunGuiMode(HINSTANCE inst, const std::wstring& pipeName) {
     // 单实例：已有驻留实例则唤醒/恢复其主窗（可能隐藏在托盘），只留一个 GUI
     HANDLE mtx = CreateMutexW(nullptr, FALSE, p0::kMutexName);
@@ -172,6 +208,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     p0::Logf("==== p0mgr start pid=%lu argc=%d ====", (unsigned long)GetCurrentProcessId(), argc);
 
     std::wstring pipeName = p0::Utf8ToWide(p0::EnvStr("P0MGR_SELF_PIPE", "\\\\.\\pipe\\p0mgr"));
+
+    {
+        std::wstring peek = argc >= 2 ? ArgAt(argc, argv, 1) : L"";
+        const bool gateExempt = (peek == L"--help" || peek == L"-h" || peek == L"--mk-link");
+        if (!gateExempt) {
+            int gate = CheckPortableSetup();
+            if (gate != 0) {
+                if (argv) LocalFree(argv);
+                return gate;
+            }
+        }
+    }
 
     if (argc >= 2) {
         std::wstring a1 = ArgAt(argc, argv, 1);
